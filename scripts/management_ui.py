@@ -1739,6 +1739,7 @@ def cascades_menu():
     return cascade_menu.view(sys.modules[__name__])
 
 def main(dns_menu,xray_menu):
+    from runtime_update_menu import view as runtime_update_view
     p=Path('/etc/dkbox2/management.json');role=json.loads(p.read_text()) if p.exists() else {}
     while True:
         title('🧰 DKBOX 2.0 · '+{'ru':'🇷🇺','fi':'🇫🇮','de':'🇩🇪','nl':'🇳🇱'}.get(role.get('node'),'🌐')+' '+role.get('node','?').upper()+' · '+('главная' if role.get('role')=='primary' else 'нода'),root=True,section='main')
@@ -1751,6 +1752,7 @@ def main(dns_menu,xray_menu):
         actions += [('☁ WARP',warp_menu),('🧭 Правила маршрутизации этой ноды',routing_menu),('🌐 DNS • состояние и проверки',dns_home_menu),('🛡️ DKBOX Guard',guard_menu),
             ('📊 Состояние и службы ноды',system_menu),('🩺 Проверить ноду',lambda:rpc('node-health')),
             ('💾 Резервные копии и восстановление',backup_menu),('🛠 Обслуживание служб',maintenance_menu),
+            ('⬆ Обновление всего DKBOX',lambda:runtime_update_view(sys.modules[__name__])),
             ('⬆ Обновления Xray',core_menu),('📋 История операций',history_menu)]
         if role.get('role')=='primary':actions.append(('📬 Центральные задания',jobs_menu))
         for index,(label,_) in enumerate(actions,1):menu(str(index)+'. '+label)

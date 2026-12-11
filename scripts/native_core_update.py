@@ -55,6 +55,9 @@ def recover_due():
 
 
 def ensure_idle():
+    for path in Path('/var/lib/dkbox2/runtime-updates').glob('*/state.json'):
+        if json.loads(path.read_text())['state'] in ('applying','awaiting_acceptance','rolling_back','recovery_needed'):
+            raise ValueError('Обновление DKBOX ожидает подтверждения или восстановления')
     for path in Path('/var/lib/dkbox2/warp-existing-entry/transactions').glob('*/state.json'):
         if json.loads(path.read_text())['state'] not in ('accepted','restored'):
             raise ValueError('Перевод каскада под управление WARP ожидает проверки или восстановления')

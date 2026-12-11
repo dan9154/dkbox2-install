@@ -1,0 +1,11 @@
+[Unit]
+Description=Persistent DKBOX runtime update recovery
+
+[Timer]
+OnBootSec=20s
+OnUnitActiveSec=15s
+AccuracySec=1s
+Unit=dkbox2-runtime-update-recovery.service
+
+[Install]
+WantedBy=timers.target

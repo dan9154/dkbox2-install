@@ -2,14 +2,14 @@
 set -euo pipefail
 umask 077
 
-VERSION='0.1.0-rc.1'
+RELEASE_VERSION='0.1.1-rc.1'
 REPOSITORY='dan9154/dkbox2-install'
 VERIFIER_SHA256='ee14be396e7691abe0fb4430cc00f78a220efc8482f6ba55778308655e996938'
 VERIFY_ONLY=0
 case "${1:-}" in
   --verify-only) VERIFY_ONLY=1 ;;
   --help|-h)
-    printf 'DKBOX %s: чистая Ubuntu 24.04 amd64, root, systemd, свои домены.\n' "$VERSION"
+    printf 'DKBOX %s: чистая Ubuntu 24.04 amd64, root, systemd, свои домены.\n' "$RELEASE_VERSION"
     printf 'Не обновляет существующий DKBOX. --verify-only проверяет загрузку без установки.\n'
     exit 0 ;;
   '') ;;
@@ -65,19 +65,19 @@ download() {
   curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error \
     --retry 3 --connect-timeout 15 --max-time 300 "$1" --output "$2"
 }
-base="https://github.com/${REPOSITORY}/releases/download/v${VERSION}"
-printf 'Загрузка и проверка DKBOX %s…\n' "$VERSION"
+base="https://github.com/${REPOSITORY}/releases/download/v${RELEASE_VERSION}"
+printf 'Загрузка и проверка DKBOX %s…\n' "$RELEASE_VERSION"
 download "${base}/dkbox2.tar.gz" "$temp_dir/dkbox2.tar.gz"
 download "${base}/release.json" "$temp_dir/release.json"
 download "${base}/release.sig" "$temp_dir/release.sig"
-download "https://raw.githubusercontent.com/${REPOSITORY}/v${VERSION}/scripts/release_bundle.py" "$temp_dir/release_bundle.py"
+download "https://raw.githubusercontent.com/${REPOSITORY}/v${RELEASE_VERSION}/scripts/release_bundle.py" "$temp_dir/release_bundle.py"
 printf '%s  %s\n' "$VERIFIER_SHA256" "$temp_dir/release_bundle.py" | sha256sum --check --status
 cat > "$temp_dir/release.pub" <<'DKBOX_RELEASE_KEY'
 -----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAvKY+Zv6YOfUbLPWz+b6DC8Fwucq4+wyQLaJXK6Q8xI8=
 -----END PUBLIC KEY-----
 DKBOX_RELEASE_KEY
-python3 - "$temp_dir" "$VERSION" <<'PY'
+python3 - "$temp_dir" "$RELEASE_VERSION" <<'PY'
 import pathlib,sys
 p=pathlib.Path(sys.argv[1]);sys.path.insert(0,str(p))
 from release_bundle import stage
@@ -95,3 +95,14 @@ mv -T -- "$temp_dir/tree" /opt/dkbox2
 printf 'Мастер запросит ваши домены, адрес VPS и параметры сервисов.\n'
 printf 'Нужно минимум 2 ГиБ RAM+swap и 4 ГиБ свободного места для установки.\n'
 python3 /opt/dkbox2/scripts/setup-native.py --apply
+if [[ -f /etc/dkbox2/management.json && -f /opt/dkbox2/scripts/runtime_update.py ]]; then
+  python3 /opt/dkbox2/scripts/install-runtime-updater.py
+  python3 - "$REPOSITORY" <<'PY'
+import json,pathlib,sys
+p=pathlib.Path('/etc/dkbox2-update/source.json')
+if not p.exists():
+    p.write_text(json.dumps({'repository':sys.argv[1]})+'\n');p.chmod(0o600)
+PY
+  install -d -m 0700 /var/lib/dkbox2/runtime-updates
+  python3 /opt/dkbox2/scripts/runtime_update.py enrol --package "$temp_dir" --allow-local-baseline > /var/lib/dkbox2/runtime-updates/initial-registration.json
+fi

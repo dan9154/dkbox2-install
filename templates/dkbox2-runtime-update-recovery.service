@@ -1,0 +1,8 @@
+[Unit]
+Description=Recover unaccepted DKBOX runtime update
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/dkbox2-updater/runtime_update.py recover
+UMask=0077

@@ -94,6 +94,7 @@ def main():
         subprocess.run(['systemctl','daemon-reload'],check=True)
         subprocess.run(['systemctl','enable','--now','dkbox2-torrserver-recovery.timer'],check=True)
     subprocess.run(['/usr/bin/python3',str(ROOT/'scripts/install-background-budget.py'),'--apply'],check=True)
+    subprocess.run(['/usr/bin/python3',str(ROOT/'scripts/install-runtime-updater.py')],check=True)
     print(json.dumps({'management':settings,'guardInstalled':result['installed'],'guardPolicy':'preserved; query dkbox-guard enforcement for actual state'}))
 
 if __name__=='__main__':main()

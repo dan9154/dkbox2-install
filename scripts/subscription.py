@@ -1,3 +1,5 @@
+# dkbox-client-dns-settings-v1
+from client_dns_settings import policy_for as client_dns_policy_for, render as client_dns_render
 #!/usr/bin/env python3
 """Standalone owner pilot subscription. No x-ui upstream or database dependency."""
 import base64
@@ -292,14 +294,16 @@ def main():
                 self.end_headers()
                 if not head:self.wfile.write(body)
                 return
-            try:key=dns_key_for(user_id)
+            try:
+                key=dns_key_for(user_id)
+                override=client_dns_policy_for(user_id,key)
             except (ValueError,OSError):
                 self.send_error(503,'DNS policy unavailable');return
             # Existing Incy links contain format=text: managed DNS requires a full
             # config. Other clients retain their text/Base64 contract.
-            managed=bool(key) and ('incy' in ua or full) and formats[0]!='base64'
+            managed=(bool(key) or override is not None) and ('incy' in ua or full) and formats[0]!='base64'
             if managed:full=True
-            body=json.dumps([apply_dns(full_config(item),key if managed else None) for item in selected],ensure_ascii=False).encode() if full else ('\n'.join(vless(item) for item in selected)+'\n').encode()
+            body=json.dumps([client_dns_render(full_config(item),key if managed else None,override if managed else None) for item in selected],ensure_ascii=False).encode() if full else ('\n'.join(vless(item) for item in selected)+'\n').encode()
             if formats[0]=='base64':body=base64.b64encode(body)
             self.send_response(200)
             self.send_header('Vary','Accept, User-Agent')
