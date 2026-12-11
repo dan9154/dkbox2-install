@@ -1,0 +1,8 @@
+[Unit]
+Description=Withdraw expired dedicated DKBOX relay identities
+After=dkbox2-config-recovery.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/dkbox2/scripts/relay_exit.py recover-due
+UMask=0077

@@ -1,0 +1,334 @@
+"""Primary coordinator for chains with any registered entry and 1-7 exits.
+
+Every downstream credential is leased separately. The entry is published last;
+uncertain replies are reconciled by durable operation IDs before recovery.
+"""
+import json
+from pathlib import Path
+import subprocess
+import time
+import uuid
+
+import chain_entry
+import connection_policy as policy
+import native_transaction as tx
+import relay_exit
+import relay_management as relays
+import relay_model
+from node_config import load_node
+
+BASE = Path('/var/lib/dkbox2/chain-management')
+
+
+def folder(token):
+    return BASE / relay_model.operation(token)
+
+
+def read(token):
+    return json.loads((folder(token) / 'state.json').read_text())
+
+
+def save(token, state):
+    tx.atomic(folder(token) / 'state.json', json.dumps(state).encode())
+
+
+def public(state):
+    return {key: state[key] for key in ('operation', 'intent', 'name', 'nodes', 'state', 'deadline', 'assignment_state', 'assignment_count', 'chain_operation', 'profile') if key in state}
+
+
+def pending():
+    return [public(json.loads(p.read_text())) for p in BASE.glob('*/state.json')
+            if json.loads(p.read_text())['state'] not in ('committed', 'rolled_back', 'removed')]
+
+
+def records():
+    return [public(json.loads(p.read_text())) for p in sorted(BASE.glob('*/state.json'))]
+
+
+def _local(node):
+    return node == load_node(required=True)['node']
+
+
+def relay_call(node, request):
+    if _local(node):
+        return relay_exit.handle(request)
+    return relays.call(node, request)
+
+
+def entry_call(node, request):
+    if request.get('action') in ('status','accept','recover') and request.get('operation') and (folder(request['operation'])/'state.json').exists():
+        if read(request['operation'])['intent']=='adopt':request={**request,'action':'existing-'+request['action']}
+    if _local(node):
+        return chain_entry.handle(request)
+    if node not in relays.peers():
+        raise ValueError('Entry has no registered restricted channel')
+    result = subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8',
+                             '-F', str(relays.SSH), 'dkbox2-' + node, 'chain-entry'],
+                            input=json.dumps(request), text=True, capture_output=True, timeout=150)
+    if result.returncode or len(result.stdout) > 65536:
+        raise RuntimeError('Entry did not confirm the chain operation')
+    data = json.loads(result.stdout)
+    if data.get('ok') is not True:
+        raise RuntimeError('Entry refused the chain operation')
+    return data
+
+
+def inventory(node=None):
+    local = load_node(required=True)['node']
+    nodes = sorted(set(relays.peers()) | {local})
+    if node is not None and node not in nodes:
+        raise ValueError('Node is not registered')
+    result = {'primary': True, 'nodes': nodes, 'operations': records()}
+    if node:
+        result['node'] = entry_call(node, {'action': 'inventory'})
+        if result['node']['node'] != node:
+            raise ValueError('Entry identity mismatch')
+        result['relay'] = relay_call(node, {'action': 'inventory'})
+        if result['relay']['node'] != node:
+            raise ValueError('Relay identity mismatch')
+    return result
+
+
+def validate_spec(spec):
+    if not isinstance(spec, dict) or not {'name','entry','source','hops'}<=set(spec) or set(spec)-{'name','entry','source','hops','users','warp'}:
+        raise ValueError('Invalid chain selection')
+    from chain_assignments import selection
+    selection(spec.get('users',[]))
+    name = policy.identifier(spec['name'])
+    nodes = [policy.identifier(spec['entry'])]
+    if not isinstance(spec['source'], str) or not spec['source']:
+        raise ValueError('Choose an entry transport')
+    hops = spec['hops']
+    if not isinstance(hops, list) or not 1 <= len(hops) < 8:
+        raise ValueError('Select 2 to 8 distinct nodes')
+    for hop in hops:
+        if not isinstance(hop, dict) or set(hop) != {'node', 'source', 'family', 'ipv6'}:
+            raise ValueError('Invalid chain hop')
+        node = policy.identifier(hop['node'])
+        if node in nodes:
+            raise ValueError('A chain cannot revisit a node')
+        nodes.append(node)
+        if not isinstance(hop['source'], str) or not hop['source']:
+            raise ValueError('Choose a transport for each hop')
+        if hop['family'] not in ('v4', 'v6') or (hop['family'] == 'v4' and hop['ipv6'] is not None):
+            raise ValueError('Choose IPv4 or a specific IPv6 for each hop')
+    if 'warp' in spec:
+        from warp_chain_model import choices
+        choices(spec['warp'],nodes)
+    return name, nodes
+
+
+def create(spec):
+    with relays.locked():
+        if pending() or relays.pending():
+            raise ValueError('Recover the pending cascade operation first')
+        from native_core_update import ensure_idle
+        ensure_idle()
+        name, nodes = validate_spec(spec)
+        if not set(nodes) <= set(inventory()['nodes']):
+            raise ValueError('Register every selected node before creating a chain')
+        entry = inventory(nodes[0])['node']
+        if spec['source'] not in {source['id'] for source in entry['sources']}:
+            raise ValueError('Entry transport unavailable')
+        if not set(spec.get('users',[]))<={u['id'] for u in entry.get('users',[])}:raise ValueError('Пользователь отсутствует на входной ноде')
+        details = []
+        for hop in spec['hops']:
+            info = inventory(hop['node'])['relay']
+            if hop['source'] not in {source['id'] for source in info['sources']}:
+                raise ValueError('Hop transport unavailable')
+            if hop['family'] == 'v6' and hop['ipv6'] not in info['ipv6']:
+                raise ValueError('Hop IPv6 address unavailable')
+            details.append(info)
+        token = uuid.uuid4().hex
+        leases = [uuid.uuid4().hex for _ in spec['hops']]
+        BASE.mkdir(parents=True, exist_ok=True, mode=0o700)
+        BASE.chmod(0o700)
+        folder(token).mkdir(mode=0o700)
+        state = {'operation': token, 'intent': 'create', 'name': name, 'nodes': nodes,
+                 'spec': spec, 'leases': leases, 'state': 'preparing',
+                 'deadline': time.time() + 480, 'created': time.time(),
+                 'assignment_state':'pending' if spec.get('users') else 'not_requested',
+                 'assignment_count':len(spec.get('users',[]))}
+        save(token, state)
+        try:
+            offers = []
+            lease_deadlines = []
+            for index, hop in enumerate(spec['hops']):
+                node = hop['node']
+                ipv6 = hop['ipv6'] if hop['family'] == 'v6' else None
+                relay_call(node, {'action': 'prepare', 'operation': leases[index],
+                                  'entry': nodes[index], 'source': hop['source'], 'ipv6': ipv6})
+                reply = relay_call(node, {'action': 'offer', 'operation': leases[index]})
+                offer = reply['offer']
+                if (offer['exit'] != node or offer['operation'] != leases[index] or
+                        offer['profile']['dial_ipv4'] != details[index]['ipv4'] or
+                        offer.get('ipv6') != ipv6):
+                    raise ValueError('Hop offer differs from preview')
+                offers.append({'offer': offer, 'family': hop['family']})
+                lease_deadlines.append(reply['deadline'])
+                if time.time() + 330 >= reply['deadline']:
+                    raise ValueError('Hop lease has insufficient acceptance time')
+            if time.time() + 330 >= min(lease_deadlines):
+                raise ValueError('Earlier hop lease expires before entry acceptance')
+            if 'warp' in spec:
+                # Prepare downstream policies while the entry is unpublished.
+                # A failed creation withdraws only these dedicated leases.
+                for index in reversed(range(len(offers))):
+                    following=offers[index+1] if index+1<len(offers) else None
+                    relay_call(nodes[index+1],{'action':'configure','operation':leases[index],
+                        'choice':spec['warp'][nodes[index+1]],
+                        'next':following['offer'] if following else None,
+                        'family':following['family'] if following else 'v4'})
+            if time.time() + 330 >= min(lease_deadlines):
+                raise ValueError('Подготовка WARP заняла срок аренды ступеней; создание отменено')
+            result = entry_call(nodes[0], {'action': 'create', 'operation': token,
+                                            'entry': nodes[0], 'name': name,
+                                            'source': spec['source'], 'hops': offers,
+                                            **({'users':spec['users']} if spec.get('users') else {}),
+                                            **({'warp':spec['warp']} if 'warp' in spec else {})})
+            if result['state'] != 'awaiting_acceptance' or time.time() + 30 >= result['deadline']:
+                raise ValueError('Entry did not publish an accept-ready profile')
+            state.update(state='awaiting_acceptance', deadline=result['deadline'])
+            save(token, state)
+        except BaseException:
+            try:
+                recover(token)
+            except Exception:
+                pass
+            raise
+        return {**public(state), 'external_test_required': True,
+                'existing_users_unchanged': True}
+
+
+def recover(token):
+    state = read(token)
+    if state['state'] in ('committed', 'rolled_back', 'removed'):
+        return public(state)
+    entry = state['nodes'][0]
+    if state['intent'] == 'remove':
+        entry_state = entry_call(entry, {'action': 'status', 'operation': token})
+        if entry_state['state'] == 'absent':
+            state['state'] = 'rolled_back'
+            save(token, state)
+            return public(state)
+        if entry_state['state'] == 'committed':
+            for node, lease in zip(state['nodes'][1:], state['leases']):
+                relay_call(node, {'action': 'withdraw', 'operation': lease})
+            state['state'] = 'removed'
+            save(token, state)
+            return public(state)
+        entry_call(entry, {'action': 'recover', 'operation': token})
+        state['state'] = 'rolled_back'
+        save(token, state)
+        return public(state)
+    entry_state = entry_call(entry, {'action': 'status', 'operation': token})
+    if entry_state['state'] == 'committed':
+        for node, lease in zip(state['nodes'][1:], state['leases']):
+            if relay_call(node, {'action': 'status', 'operation': lease})['state'] != 'committed':
+                raise ValueError('Committed entry has an uncommitted hop; manual recovery required')
+        state['state'] = 'committed'
+        save(token, state)
+        return public(state)
+    if entry_state['state'] != 'absent':
+        entry_call(entry, {'action': 'recover', 'operation': token})
+    for node, lease in zip(state['nodes'][1:], state['leases']):
+        relay_call(node, {'action': 'withdraw', 'operation': lease})
+    state['state'] = 'rolled_back'
+    save(token, state)
+    return public(state)
+
+
+def accept(token, external_tested):
+    if external_tested is not True:
+        raise ValueError('Test the new chain and existing subscriptions externally first')
+    with relays.locked():
+        state = read(token)
+        if state['state']=='committed':
+            return finish_assignments(token)
+        if state['state'] != 'awaiting_acceptance' or state['deadline'] <= time.time():
+            raise ValueError('Acceptance window closed')
+        try:
+            if state['intent'] in ('create','adopt'):
+                for node, lease in zip(state['nodes'][1:], state['leases']):
+                    relay_call(node, {'action': 'accept', 'operation': lease})
+            entry_call(state['nodes'][0], {'action': 'accept', 'operation': token})
+            recover(token)
+            return finish_assignments(token)
+        except BaseException:
+            try:
+                recover(token)
+            except Exception:
+                pass
+            raise
+
+
+def finish_assignments(token):
+    state=read(token)
+    if state['intent'] in ('create','adopt') and state['state']=='committed' and 'warp' in state.get('spec',{}):
+        __import__('chain_warp').sync_label(token)
+    if state.get('assignment_state')=='assigned' or state['intent']!='create' or not state.get('spec',{}).get('users'):
+        return public(state)
+    if state['state']!='committed':raise ValueError('Каскад ещё не подтверждён')
+    # Assignment is a separate atomic registry+Xray transaction. A lost reply
+    # is retried additively; never roll back an already accepted working chain.
+    state['assignment_state']='pending';save(token,state)
+    try:
+        result=entry_call(state['nodes'][0],{'action':'assign-users','operation':token})
+        if result.get('state')!='assigned' or result.get('count')!=len(state['spec']['users']):
+            raise ValueError('Назначения не подтверждены')
+        state['assignment_state']='assigned';save(token,state)
+    except Exception:
+        state['assignment_state']='needs_retry';save(token,state)
+    return public(state)
+
+
+def remove(name):
+    with relays.locked():
+        if pending() or relays.pending():
+            raise ValueError('Recover the pending cascade operation first')
+        name = policy.identifier(name)
+        matches = [read(p.parent.name) for p in BASE.glob('*/state.json')
+                   if json.loads(p.read_text()).get('intent') == 'create' and
+                   json.loads(p.read_text()).get('name') == name and
+                   json.loads(p.read_text()).get('state') == 'committed']
+        retired = {json.loads(p.read_text()).get('chain_operation') for p in BASE.glob('*/state.json')
+                   if json.loads(p.read_text()).get('intent') == 'remove' and
+                   json.loads(p.read_text()).get('state') == 'removed'}
+        matches = [item for item in matches if item['operation'] not in retired]
+        if len(matches) != 1:
+            raise ValueError('No unique active managed chain found')
+        previous = matches[0]
+        token = uuid.uuid4().hex
+        folder(token).mkdir(mode=0o700)
+        state = {'operation': token, 'intent': 'remove', 'name': name,
+                 'nodes': previous['nodes'], 'leases': previous['leases'],
+                 'chain_operation': previous['operation'],
+                 'state': 'preparing', 'deadline': time.time() + 300}
+        save(token, state)
+        try:
+            result = entry_call(state['nodes'][0], {'action': 'remove', 'operation': token,
+                                                    'entry': state['nodes'][0], 'name': name})
+            if result['state'] != 'awaiting_acceptance':
+                raise ValueError('Entry removal not ready for confirmation')
+            state.update(state='awaiting_acceptance', deadline=result['deadline'])
+            save(token, state)
+        except BaseException:
+            try:
+                recover(token)
+            except Exception:
+                pass
+            raise
+        return public(state)
+
+
+def recover_due():
+    result = []
+    with relays.locked():
+        for item in pending():
+            if item['deadline'] > time.time():
+                continue
+            try:
+                result.append(recover(item['operation']))
+            except Exception:
+                result.append({'operation': item['operation'], 'state': 'recovery_needed'})
+    return result

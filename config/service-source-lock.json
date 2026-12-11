@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "sources": {
+    "torrserver": {
+      "release": "MatriX.150",
+      "asset": "TorrServer-linux-amd64",
+      "asset_size": 63479968,
+      "release_asset_sha256": "2326559e5047fe0cbea8fd36168d3c9da1243466640f8ee55051640b154788ae",
+      "release_asset_url": "https://github.com/YouROK/TorrServer/releases/download/MatriX.150/TorrServer-linux-amd64",
+      "repository": "https://github.com/YouROK/TorrServer"
+    }
+  }
+}

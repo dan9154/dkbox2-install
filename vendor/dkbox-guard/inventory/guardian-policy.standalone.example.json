@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "mode": "observe",
+  "profile": "audit",
+  "modules": {},
+  "node": {
+    "id": "standalone-node",
+    "role": "standalone"
+  },
+  "thresholds": {
+    "window_seconds": 60,
+    "max_events_per_ip": 120,
+    "max_auth_failures": 8,
+    "max_distinct_paths": 40,
+    "temporary_block_seconds": 3600
+  },
+  "trusted": {
+    "allow_cidrs": [],
+    "management_cidrs": []
+  },
+  "inline_lists": {
+    "allow_cidrs": [],
+    "deny_cidrs": []
+  },
+  "services": [
+    {
+      "id": "public-web",
+      "kind": "http",
+      "ports": [
+        80,
+        443
+      ],
+      "enabled": true
+    },
+    {
+      "id": "ssh",
+      "kind": "auth",
+      "ports": [
+        22
+      ],
+      "enabled": true
+    }
+  ],
+  "lists": {
+    "sources": [
+      {
+        "effect": "observe",
+        "format": "cidr-lines",
+        "id": "ipsum-level-3",
+        "license": "Unlicense",
+        "max_age_hours": 48,
+        "max_entries": 500000,
+        "min_entries": 100,
+        "module": "threat_feeds",
+        "url": "https://raw.githubusercontent.com/stamparm/ipsum/master/levels/3.txt"
+      },
+      {
+        "id": "ru-government-networks",
+        "url": "https://raw.githubusercontent.com/C24Be/AS_Network_List/main/blacklists/blacklist.txt",
+        "format": "cidr-lines",
+        "license": "BSD-2-Clause",
+        "effect": "observe",
+        "enabled": true,
+        "module": "government_networks",
+        "min_entries": 100,
+        "max_entries": 500000,
+        "max_age_hours": 48
+      }
+    ]
+  }
+}

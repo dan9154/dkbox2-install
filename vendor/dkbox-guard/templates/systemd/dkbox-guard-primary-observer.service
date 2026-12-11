@@ -1,0 +1,16 @@
+[Unit]
+Description=Import external primary-node observation from a registered node
+After=network-online.target dkbox-node-enrollment.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/dkbox-infra/scripts/guard-primary-observer-sync.py --apply
+User=root
+Group=root
+TimeoutStartSec=75s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/dkbox-installer /var/lib/dkbox-guard
+RestrictAddressFamilies=AF_UNIX AF_NETLINK

@@ -1,0 +1,16 @@
+[Unit]
+Description=Probe DKBOX project nodes externally and queue Guard observations
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/dkbox-infra/scripts/guard-external-sync.py
+User=root
+Group=root
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/dkbox-installer
+ReadOnlyPaths=-/etc/dkbox-guard/external-observers.json
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

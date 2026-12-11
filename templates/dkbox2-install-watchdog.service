@@ -1,0 +1,9 @@
+[Unit]
+Description=Close unaccepted fresh DKBOX installation after deadline or reboot
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/dkbox2/scripts/accept-native-install.py recover-due
+UMask=0077
+TimeoutStartSec=5min

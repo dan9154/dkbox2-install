@@ -1,0 +1,11 @@
+[Unit]
+Description=Recover interrupted Guard standard activation
+After=local-fs.target
+ConditionPathExists=/var/lib/dkbox-guard/standard-activation.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/dkbox-guard/guard-standard-activate.py --recover
+User=root
+UMask=0077
+TimeoutStartSec=120

@@ -1,0 +1,9 @@
+[Unit]
+Description=Reconcile unfinished DKBOX chain entry transactions
+After=network-online.target dkbox2-connections-recovery.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/dkbox2/scripts/chain_entry.py recover-due
+UMask=0077
+TimeoutStartSec=10min

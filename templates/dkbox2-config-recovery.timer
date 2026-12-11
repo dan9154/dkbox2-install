@@ -1,0 +1,11 @@
+[Unit]
+Description=Check unfinished DKBOX configuration changes after boot
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=1min
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,30 @@
+[Unit]
+Description=DKBOX native MTProto (mtg-multi)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dkbox2-mtproto
+Group=dkbox2-mtproto
+ExecStart=/opt/dkbox2-mtproto/mtg-multi run /etc/dkbox2-mtproto/config.toml
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/dkbox2-mtproto
+LimitNOFILE=65536
+TasksMax=128
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

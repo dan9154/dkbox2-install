@@ -1,0 +1,17 @@
+[Unit]
+Description=Recover unfinished DKBOX Guard exception changes
+After=fail2ban.service dkbox-guard-firewall.service
+ConditionPathIsDirectory=/var/lib/dkbox-guard/exception-transactions
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+ExecStart=/usr/bin/python3 /usr/local/lib/dkbox-guard/guard-user-exceptions.py recover
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/dkbox-guard /etc/dkbox-guard /etc/fail2ban/jail.d
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+TimeoutStartSec=120

@@ -1,0 +1,15 @@
+[Unit]
+Description=Recover interrupted Guard rule settings
+After=local-fs.target
+ConditionPathIsDirectory=/var/lib/dkbox-guard/rule-transactions
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/dkbox-guard/guard-rule-plan.py recover
+User=root
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/dkbox-guard
+TimeoutStartSec=120

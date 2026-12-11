@@ -1,0 +1,11 @@
+[Unit]
+Description=Retry unfinished DKBOX Guard releases after boot
+
+[Timer]
+OnBootSec=30s
+OnUnitInactiveSec=60s
+AccuracySec=5s
+Unit=dkbox-guard-release-recovery.service
+
+[Install]
+WantedBy=timers.target

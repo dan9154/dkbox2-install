@@ -1,0 +1,27 @@
+[Unit]
+Description=DKBOX standalone TorrServer public API filter
+After=dkbox2-torrserver.service
+Requires=dkbox2-torrserver.service
+
+[Service]
+Type=simple
+DynamicUser=yes
+Environment=DKBOX_TS_BACKEND_PORT=9086
+Environment=DKBOX_TS_GUARD_PORT=9087
+ExecStart=/usr/bin/python3 /opt/dkbox2/scripts/torrserver-guard.py
+Restart=on-failure
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+MemoryMax=128M
+TasksMax=256
+
+[Install]
+WantedBy=multi-user.target

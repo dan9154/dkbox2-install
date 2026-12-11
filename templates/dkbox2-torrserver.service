@@ -1,0 +1,32 @@
+[Unit]
+Description=DKBOX standalone TorrServer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dkbox2-torrserver
+Group=dkbox2-torrserver
+WorkingDirectory=/var/lib/dkbox2-torrserver
+# HTTP management stays private. DHT/uTP share the peer socket and cannot reach
+# external peers when that socket is bound to loopback.
+ExecStart=/opt/dkbox2-torrserver/TorrServer-linux --httpauth --ip 127.0.0.1 --port 9086 --path /var/lib/dkbox2-torrserver --torrentaddr :32086
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/dkbox2-torrserver
+LimitNOFILE=16384
+TasksMax=256
+
+[Install]
+WantedBy=multi-user.target

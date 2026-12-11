@@ -1,0 +1,8 @@
+[Unit]
+Description=Process approved DKBOX central operations
+[Timer]
+OnBootSec=30s
+OnUnitInactiveSec=15s
+Unit=dkbox2-management-jobs.service
+[Install]
+WantedBy=timers.target

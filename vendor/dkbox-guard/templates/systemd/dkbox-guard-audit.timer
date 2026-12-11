@@ -1,0 +1,13 @@
+[Unit]
+Description=Run DKBOX Guard observation audit
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+RandomizedDelaySec=30s
+AccuracySec=10s
+Persistent=true
+Unit=dkbox-guard-audit.service
+
+[Install]
+WantedBy=timers.target

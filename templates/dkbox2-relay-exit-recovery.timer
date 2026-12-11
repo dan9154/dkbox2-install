@@ -1,0 +1,11 @@
+[Unit]
+Description=Check unaccepted DKBOX relay identities
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=1min
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

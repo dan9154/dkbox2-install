@@ -1,0 +1,8 @@
+[Unit]
+Description=Recover unfinished DKBOX standalone TorrServer changes
+After=dkbox2-torrserver.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/dkbox2/scripts/torrserver_native.py --due
+UMask=0077

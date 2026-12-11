@@ -1,0 +1,12 @@
+[Unit]
+Description=Recover unfinished Guard web owner release
+After=nginx.service
+ConditionPathIsDirectory=/var/lib/dkbox-guard/web-release-transactions
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/dkbox-guard/guard-web-release.py recover
+User=root
+UMask=0077
+NoNewPrivileges=true
+TimeoutStartSec=120

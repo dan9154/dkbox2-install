@@ -1,0 +1,8 @@
+[Unit]
+Description=Check YouTube for enabled WARP reserves
+[Timer]
+OnBootSec=45s
+OnUnitInactiveSec=10s
+AccuracySec=1s
+[Install]
+WantedBy=timers.target

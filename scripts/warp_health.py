@@ -1,0 +1,105 @@
+"""Bounded application probes and separately budgeted recovery decisions."""
+import subprocess
+import time
+import json
+from pathlib import Path
+PORTS={19491,19492,19640,19660,19680}
+API_STATE=Path('/var/lib/dkbox2/warp-reserve-health.json')
+
+def fresh_api(sample, now=None):
+    now=time.time() if now is None else now
+    return isinstance(sample,dict) and isinstance(sample.get('checked_at'),(int,float)) and 0<=now-sample['checked_at']<300
+
+def saved_api(port, previous=None):
+    """Share the observer's bounded probes with the menu and slot recovery.
+
+    Read failures/stale data mean unknown, never healthy. No network request
+    is made by this accessor; a fresher rejection supersedes an older success.
+    """
+    if int(port) not in PORTS:raise ValueError('Unknown WARP listener')
+    samples=[previous]
+    try:samples.append(json.loads(API_STATE.read_text()).get('api_checks',{}).get(str(port)))
+    except (OSError,ValueError,TypeError,AttributeError):pass
+    valid=[s for s in samples if fresh_api(s)]
+    return max(valid,key=lambda s:s['checked_at']) if valid else None
+
+def with_api(check, sample):
+    result=dict(check)
+    result['api']=sample
+    basic=all(r.get('ok') for r in check['checks']) if check.get('checks') else bool(check.get('ok'))
+    result['ok']=bool(basic and sample and sample.get('ok'))
+    return result
+
+def youtube_api(port, *, ephemeral=False):
+    """Detect API rejection that generate_204 misses; no cookies or user data.
+
+    A valid next response is an API check, not an authenticated phone test.
+    Callers must rate-limit this probe; it must never trigger tunnel restarts.
+    """
+    if int(port) not in PORTS and not (ephemeral and 1024<=int(port)<=65535):raise ValueError('Unknown WARP listener')
+    body={'context':{'client':{'clientName':'WEB','clientVersion':'2.20261207.01.00','hl':'en'}},'videoId':'jNQXAC9IVRw'}
+    result={'name':'YouTube API','ok':False,'http_code':0,'checked_at':time.time()}
+    try:
+        p=subprocess.run(['curl','--noproxy','','-sS','--connect-timeout','3','--max-time','10',
+            '--max-filesize','2097152','--proxy','socks5h://127.0.0.1:'+str(port),
+            '-H','Content-Type: application/json','--data-binary','@-',
+            '-w','\n%{http_code}','https://www.youtube.com/youtubei/v1/next'],
+            input=json.dumps(body),capture_output=True,text=True,timeout=12)
+        payload,code=p.stdout.rsplit('\n',1);result['http_code']=int(code)
+        if p.returncode==0 and code=='200':
+            data=json.loads(payload)
+            result['ok']=isinstance(data,dict) and isinstance(data.get('contents'),dict) and 'error' not in data
+        result['reason']='ok' if result['ok'] else ('rejected' if code in ('403','429') else 'unavailable_or_schema_changed')
+    except (OSError,ValueError,subprocess.SubprocessError):result['reason']='probe_failed'
+    return result
+
+def youtube(port, *, api=False):
+    if int(port) not in PORTS:raise ValueError('Unknown WARP listener')
+    checks=[]
+    for name,url,expected in [('YouTube','https://www.youtube.com/generate_204',204),('YouTube CDN','https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg',200)]:
+        try:
+            p=subprocess.run(['curl','--noproxy','','-sS','--connect-timeout','2','--max-time','4','--max-filesize','1048576','--proxy','socks5h://127.0.0.1:'+str(port),'-o','/dev/null','-w','%{http_code}',url],capture_output=True,text=True,timeout=6)
+            code=int(p.stdout.strip()) if p.stdout.strip().isdigit() else 0
+            checks.append({'name':name,'ok':p.returncode==0 and code==expected,'http_code':code})
+        except (OSError,ValueError,subprocess.SubprocessError):checks.append({'name':name,'ok':False,'http_code':0})
+    result={'ok':all(c['ok'] for c in checks),'checked_at':time.time(),'checks':checks}
+    if api:
+        result['api']=youtube_api(port);result['ok']=result['ok'] and result['api']['ok']
+    return result
+
+def annotate(state,transport,port):
+    # The transport recovery decision is already complete. An application error
+    # is diagnostic only and never consumes a restart budget.
+    result=youtube(port) if not transport.get('failed') else {'ok':False,'checked_at':time.time(),'checks':[]}
+    state['youtube']=result
+    if not result['ok'] and state.get('status')=='healthy':state['status']='application_degraded'
+    return state
+
+def application_recovery(previous, check, now, eligible=True):
+    """One restart per ten minutes, only two-target network failure for >=30s."""
+    rows=check.get('checks',[])
+    failure=len(rows)==2 and all(r.get('ok') is False and r.get('http_code')==0 for r in rows)
+    last=previous.get('application_last_restart',0)
+    count=previous.get('application_failures',0)+1 if failure else 0
+    first=previous.get('application_first_failure',now) if failure and previous.get('application_failures',0) else now
+    attempts=0 if check.get('ok') is True else previous.get('application_attempts',0)
+    restart=eligible and failure and count>=3 and now-first>=30 and now-last>=600 and attempts<2
+    return {'application_failures':count,'application_first_failure':first,
+            'application_last_restart':now if restart else last,'application_attempts':attempts+int(restart)},restart
+
+
+def transport_restart_budget(previous, now, age, eligible=True):
+    """Do not destroy a warming tunnel or loop forever on a bad peer.
+
+    This is a restart limit, not a successful connectivity check. A missing
+    monotonic service age is fail-closed. Persist returned state before action.
+    """
+    times=[t for t in previous.get('transport_restarts',[]) if isinstance(t,(int,float)) and now-t<3600]
+    reason=None
+    if not eligible:reason='ineligible'
+    elif age is None or age<0:reason='unknown_start_time'
+    elif age<180:reason='starting'
+    elif len(times)>=4 or (times and now-max(times)<180):reason='restart_budget'
+    restart=reason is None
+    if restart:times.append(now)
+    return {'transport_restarts':times,'recovery_wait':reason},restart

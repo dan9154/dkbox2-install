@@ -1,0 +1,15 @@
+[Unit]
+Description=DKBOX YouTube reserve health
+After=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/dkbox2/scripts/warp_reserve_health.py
+TimeoutStartSec=120
+Nice=10
+CPUQuota=10%
+MemoryMax=256M
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/dkbox2
+ProtectHome=true
+PrivateTmp=true

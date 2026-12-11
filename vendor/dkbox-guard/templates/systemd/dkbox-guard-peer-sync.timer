@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh DKBOX Guard exceptions for registered nodes
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=1min
+Persistent=true
+Unit=dkbox-guard-peer-sync.service
+
+[Install]
+WantedBy=timers.target

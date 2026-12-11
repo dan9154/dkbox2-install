@@ -1,0 +1,9 @@
+[Unit]
+Description=Reconcile unfinished DKBOX multi-node chains
+After=network-online.target dkbox2-relay-exit-recovery.service dkbox2-chain-entry-recovery.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/dkbox2/scripts/manage-chains.py recover-due
+UMask=0077
+TimeoutStartSec=10min

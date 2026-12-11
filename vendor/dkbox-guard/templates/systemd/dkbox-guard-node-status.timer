@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh remote Guard status every minute
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=1min
+Unit=dkbox-guard-node-status.service
+
+[Install]
+WantedBy=timers.target

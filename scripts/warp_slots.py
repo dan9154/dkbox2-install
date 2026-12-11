@@ -1,0 +1,407 @@
+"""Independent WARP slots. Fixed paths/units, dedicated registrations, no OS routes.
+
+Provision explicitly; observation/recovery never registers accounts. Existing
+node-wide WARP and owner test services are outside this module's write scope.
+"""
+import argparse
+import configparser
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import time
+
+import warp_settings
+import warp_health
+import warp_masque
+import warp_auto
+from warp_transaction import atomic
+from warp_slot_model import FAMILIES,PORTS,validate
+
+ROOT=Path('/var/lib/dkbox2/warp-slots')
+REGISTRATIONS=Path('/var/lib/dkbox-warp-lab/slots')
+BINARY=Path('/var/lib/dkbox-warp-lab/wgcf')
+XRAY='/usr/local/lib/dkbox-xray/xray'
+
+
+def unit(family):
+    validate(family)
+    if family=='node':raise ValueError('Общий туннель управляется отдельно')
+    return 'dkbox2-warp-slot-'+family+'.service'
+
+
+def run(args,timeout=30,**kwargs):
+    p=subprocess.run(args,capture_output=True,timeout=timeout,**kwargs)
+    if p.returncode:raise RuntimeError('Операция WARP не подтверждена: '+str(args[0]))
+    return p
+
+
+def ipv6_available():
+    return subprocess.run(['ip','-6','route','get','2606:4700:d0::a29f:c001'],capture_output=True,timeout=5).returncode==0
+
+
+def probe(family):
+    validate(family)
+    try:
+        p=run(['curl','--noproxy','','-fsS','--connect-timeout','2','--max-time','4',
+               '--proxy','socks5h://127.0.0.1:'+str(PORTS[family]),'https://1.1.1.1/cdn-cgi/trace'],timeout=6)
+        values=dict(line.split('=',1) for line in p.stdout.decode().splitlines() if '=' in line)
+        return values.get('warp') in ('on','plus')
+    except (RuntimeError,subprocess.TimeoutExpired):return False
+
+
+def config(profile, family, endpoint):
+    unit(family)
+    if warp_settings.endpoint_family(endpoint) not in ({4} if family=='ipv4-only' else {6} if family=='ipv6-only' else {4,6}):
+        raise ValueError('Семейство конечной точки не соответствует режиму')
+    cp=configparser.ConfigParser();cp.read(profile)
+    address=[a.strip() for a in cp['Interface']['Address'].split(',')]
+    if not any(':' not in a for a in address):raise ValueError('В регистрации отсутствует внутренний IPv4')
+    return {'log':{'loglevel':'warning','access':'none'},
+            'dns':{'servers':['1.1.1.1'],'queryStrategy':'UseIPv4'},
+            'inbounds':[{'tag':'slot','listen':'127.0.0.1','port':PORTS[family],'protocol':'socks','settings':{'auth':'noauth','udp':True}}],
+            'outbounds':[{'tag':'warp','protocol':'wireguard','settings':{
+                'secretKey':cp['Interface']['PrivateKey'],'address':address,'noKernelTun':True,
+                'mtu':1280,'reserved':[0,0,0],'remoteDNS':['1.1.1.1'],
+                'peers':[{'publicKey':cp['Peer']['PublicKey'],'endpoint':endpoint,'allowedIPs':['0.0.0.0/0']+(['::/0'] if any(':' in a for a in cp['Interface']['Address'].split(',')) else [])}]}}],
+            'routing':{'rules':[{'type':'field','inboundTag':['slot'],'outboundTag':'warp'}]}}
+
+
+def service(family):
+    name=unit(family)
+    return f'''[Unit]
+Description=DKBOX independent WARP {family}
+After=network-online.target
+[Service]
+DynamicUser=yes
+LoadCredential=config.json:{ROOT/family/'config.json'}
+ExecStart={XRAY} run -config %d/config.json
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=96M
+CPUQuota=15%
+CPUWeight=10
+TasksMax=48
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=5
+[Install]
+WantedBy=multi-user.target
+'''
+
+
+def status(family):
+    name=unit(family);folder=ROOT/family;path=folder/'config.json'
+    result={'family':family,'installed':path.exists(),'port':PORTS[family],'healthy':False,'stale':True}
+    if not path.exists():return result
+    result['active']=subprocess.run(['systemctl','is-active','--quiet',name],capture_output=True,timeout=5).returncode==0
+    state=json.loads((folder/'health.json').read_text()) if (folder/'health.json').exists() else {}
+    result.update(checked_at=state.get('checked_at'),stale=time.time()-state.get('checked_at',0)>45,
+                  healthy=bool(state.get('healthy')) and result['active'])
+    result['healthy'] = result['healthy'] and not result['stale']
+    result['recovery_wait']=state.get('recovery_wait')
+    result['youtube']=state.get('youtube') if not result['stale'] else None
+    if result['youtube']:
+        result['youtube']=warp_health.with_api(result['youtube'],warp_health.saved_api(
+            PORTS[family],result['youtube'].get('api')))
+    result['transport_healthy']=result['healthy']
+    # A single successful trace immediately after startup is not acceptance.
+    # Require the subsequent application requests too, on the same tunnel.
+    result['healthy']=result['healthy'] and bool(result['youtube'] and result['youtube'].get('ok'))
+    current=json.loads(path.read_text())
+    if family=='auto' and warp_auto.managed(current):
+        warp_auto.validate(current)
+        selected=json.loads((folder/'selection.json').read_text()) if (folder/'selection.json').exists() else {}
+        result['selection']=selected
+        result['transport']='selector'
+        result['endpoint']='WARP IPv4 → WARP IPv6'
+        result['healthy']=result['healthy'] and bool(selected.get('applied') and selected.get('status')=='healthy' and 0<=time.time()-selected.get('checked_at',0)<45)
+        return result
+    outbound=current['outbounds'][0]
+    result['transport']=outbound.get('protocol','wireguard')
+    settings=outbound['settings']
+    result['endpoint']=('['+settings['address']+']:'+str(settings['port'])) if result['transport']=='masque' else settings['peers'][0]['endpoint']
+    return result
+
+
+def register(family):
+    """Never reuse another running WARP instance's account/private key."""
+    import pwd
+    owner=pwd.getpwnam('dkbox-warp-lab')
+    if not BINARY.is_file():raise ValueError('Сначала установите базовый WARP и проверенный wgcf')
+    REGISTRATIONS.mkdir(mode=0o700,parents=False,exist_ok=True)
+    os.chown(REGISTRATIONS,owner.pw_uid,owner.pw_gid)
+    folder=REGISTRATIONS/family;folder.mkdir(mode=0o700,exist_ok=True);os.chown(folder,owner.pw_uid,owner.pw_gid)
+    # Output can contain keys/tokens. Never include it in public errors/audit.
+    if not (folder/'wgcf-account.toml').exists():
+        __import__('warp_registration').execute(folder,BINARY,'register')
+    if not (folder/'wgcf-profile.conf').exists():
+        __import__('warp_registration').execute(folder,BINARY,'generate')
+    profile=folder/'wgcf-profile.conf'
+    cp=configparser.ConfigParser();cp.read(profile);key=cp['Interface']['PrivateKey']
+    for other in [REGISTRATIONS.parent/'wgcf-profile.conf',*REGISTRATIONS.glob('*/wgcf-profile.conf')]:
+        if other==profile or not other.exists():continue
+        previous=configparser.ConfigParser();previous.read(other)
+        if previous['Interface']['PrivateKey']==key:raise ValueError('Повтор регистрации WARP: установка запрещена')
+    return profile
+
+
+def service_age(family):
+    try:
+        result=subprocess.run(['systemctl','show',unit(family),'-p','ActiveEnterTimestampMonotonic','--value'],capture_output=True,text=True,timeout=5)
+        if result.returncode:return None
+        started=float(result.stdout.strip())/1e6
+        return float(Path('/proc/uptime').read_text().split()[0])-started if started>0 else None
+    except (OSError,ValueError,TypeError,subprocess.SubprocessError):return None
+
+
+def write_health(folder,healthy,failures=0,*,force_api=False):
+    old=json.loads((folder/'health.json').read_text()) if (folder/'health.json').exists() else {}
+    check=warp_health.youtube(PORTS[folder.name]) if healthy else None
+    if check:
+        sample=None if force_api else warp_health.saved_api(PORTS[folder.name],(old.get('youtube') or {}).get('api'))
+        if sample is None:sample=warp_health.youtube_api(PORTS[folder.name])
+        check=warp_health.with_api(check,sample)
+    age=service_age(folder.name) if healthy and check and not check.get('ok') else None
+    application,restart=warp_health.application_recovery(old,check or {},time.time(),eligible=age is not None and age>=180)
+    state={**{k:old[k] for k in ('transport_restarts','recovery_wait') if k in old},'checked_at':time.time(),'healthy':healthy,'failures':failures,'youtube':check,**application}
+    if healthy:state['recovery_wait']=None
+    # Persist the budget before restarting, including failed/lost-reply paths.
+    atomic(folder/'health.json',json.dumps(state).encode())
+    if healthy and restart:
+        run(['systemctl','restart',unit(folder.name)])
+        state['healthy']=probe(folder.name)
+        state['youtube']=warp_health.youtube(PORTS[folder.name],api=True) if state['healthy'] else None;state['checked_at']=time.time()
+        atomic(folder/'health.json',json.dumps(state).encode())
+
+
+def watcher():
+    definitions={
+        'dkbox2-warp-slots-health.service':'''[Unit]
+Description=DKBOX independent WARP recovery
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/dkbox2/scripts/warp_slots.py observe
+CPUQuota=10%
+MemoryMax=96M
+TimeoutStartSec=90
+''',
+        'dkbox2-warp-slots-health.timer':'''[Unit]
+Description=Observe independent WARP slots
+[Timer]
+OnBootSec=30
+OnUnitInactiveSec=15
+RandomizedDelaySec=3
+[Install]
+WantedBy=timers.target
+'''}
+    for name,value in definitions.items():
+        p=Path('/etc/systemd/system')/name
+        if p.exists() and p.read_text()!=value:raise ValueError('Служба наблюдения изменена вне управления')
+    for name,value in definitions.items():
+        p=Path('/etc/systemd/system')/name
+        if not p.exists():atomic(p,value.encode());p.chmod(0o644)
+    run(['systemctl','daemon-reload'])
+    run(['systemctl','enable','--now','dkbox2-warp-slots-health.timer'])
+    run(['systemctl','is-active','--quiet','dkbox2-warp-slots-health.timer'])
+
+
+def install(family):
+    name=unit(family);folder=ROOT/family;unit_path=Path('/etc/systemd/system')/name
+    if (folder/'config.json').exists() or unit_path.exists():raise ValueError('Выход уже существует; переустановка запрещена')
+    if family=='auto':return install_auto()
+    options=warp_settings.endpoints({'outer_mode':family},ipv6_available())
+    if not options:raise ValueError('На ноде нет маршрута IPv6; строгий IPv6 недоступен')
+    for kind in (socket.SOCK_STREAM,socket.SOCK_DGRAM):
+        with socket.socket(socket.AF_INET,kind) as s:s.bind(('127.0.0.1',PORTS[family]))
+    watcher()
+    profile=register(family);folder.mkdir(mode=0o700,parents=True,exist_ok=True)
+    candidate=config(profile,family,options[0]);atomic(folder/'config.json',json.dumps(candidate).encode())
+    run([XRAY,'run','-test','-c',str(folder/'config.json')])
+    atomic(unit_path,service(family).encode());unit_path.chmod(0o644)
+    run(['systemctl','daemon-reload']);run(['systemctl','enable','--now',name])
+    for endpoint in options:
+        candidate['outbounds'][0]['settings']['peers'][0]['endpoint']=endpoint
+        atomic(folder/'config.json',json.dumps(candidate).encode());run(['systemctl','restart',name])
+        for attempt in range(3):
+            if probe(family):
+                write_health(folder,True,force_api=True)
+                result=status(family)
+                if result['healthy']:return result
+            time.sleep(1)
+    if family=='ipv6-only':
+        try:return enable_masque(family)
+        except Exception:pass
+    write_health(folder,False)
+    run(['systemctl','disable','--now',name])
+    raise ValueError('Выход не прошёл проверку и остановлен. Рабочие назначения сохранены.')
+
+
+def install_auto():
+    """Fresh AUTO: independent IPv4/IPv6 sources, no duplicate WARP identity."""
+    folder=ROOT/'auto';name=unit('auto');unit_path=Path('/etc/systemd/system')/name
+    if (folder/'config.json').exists() or unit_path.exists():raise ValueError('AUTO уже установлен; требуется отдельный переход')
+    for p in (PORTS['auto'],19681):
+        with socket.socket() as sock:sock.bind(('127.0.0.1',p))
+    if not status('ipv4-only')['installed']:install('ipv4-only')
+    if ipv6_available() and not status('ipv6-only')['installed']:
+        try:install('ipv6-only')
+        except (OSError,RuntimeError,ValueError,subprocess.SubprocessError):pass
+    if not any(warp_health.fresh_api(s) and s.get('ok') for s in warp_auto.source_samples().values()):
+        raise ValueError('Нет проверенного WARP-выхода для AUTO')
+    watcher();folder.mkdir(mode=0o700,parents=True,exist_ok=True)
+    atomic(folder/'config.json',json.dumps(warp_auto.build()).encode())
+    run([XRAY,'run','-test','-c',str(folder/'config.json')])
+    atomic(unit_path,service('auto').encode());unit_path.chmod(0o644)
+    run(['systemctl','daemon-reload']);run(['systemctl','enable','--now',name])
+    try:
+        for _ in range(30):
+            try:
+                with socket.create_connection(('127.0.0.1',19681),timeout=.1):break
+            except OSError:time.sleep(.1)
+        warp_auto.tick(folder)
+        write_health(folder,probe('auto'),force_api=True)
+        result=status('auto')
+        if not result['healthy']:raise ValueError('AUTO не прошёл прикладную проверку')
+        return result
+    except Exception:
+        run(['systemctl','disable','--now',name]);raise
+
+
+def enable_masque(family):
+    """Explicit strict-IPv6 repair; preserve original config and registrations."""
+    if family!='ipv6-only' or not ipv6_available():raise ValueError('Нужен маршрут IPv6')
+    folder=ROOT/family;previous=(folder/'config.json').read_bytes()
+    registration=warp_masque.register(REGISTRATIONS/family/'masque')
+    candidate=warp_masque.config(registration,PORTS[family])
+    atomic(folder/'masque-candidate.json',json.dumps(candidate).encode())
+    run([XRAY,'run','-test','-c',str(folder/'masque-candidate.json')])
+    if not (folder/'before-masque.json').exists():atomic(folder/'before-masque.json',previous)
+    try:
+        atomic(folder/'config.json',json.dumps(candidate).encode())
+        run(['systemctl','restart',unit(family)])
+        time.sleep(1)
+        for attempt in range(3):
+            write_health(folder,probe(family))
+            if not status(family)['healthy']:raise ValueError('MASQUE не прошёл прикладную проверку')
+            time.sleep(1)
+        return status(family)
+    except Exception:
+        atomic(folder/'config.json',previous)
+        run(['systemctl','restart',unit(family)])
+        write_health(folder,False)
+        raise
+
+
+def observe(family):
+    name=unit(family);folder=ROOT/family
+    if not (folder/'config.json').exists():return status(family)
+    # Failed installation/explicitly stopped slots must not be re-enabled.
+    if subprocess.run(['systemctl','is-enabled','--quiet',name],capture_output=True,timeout=5).returncode:
+        write_health(folder,False);return status(family)
+    if subprocess.run(['systemctl','is-active','--quiet',name],capture_output=True,timeout=5).returncode:
+        write_health(folder,False);return status(family)
+    current=json.loads((folder/'config.json').read_text())
+    if family=='auto' and warp_auto.managed(current):
+        warp_auto.tick(folder)
+        write_health(folder,probe(family))
+        return status(family)
+    if probe(family):write_health(folder,True);return status(family)
+    state=json.loads((folder/'health.json').read_text()) if (folder/'health.json').exists() else {}
+    failures=state.get('failures',0)+1
+    write_health(folder,False,failures)
+    if failures<2:return status(family)
+    previous=(folder/'config.json').read_bytes();candidate=json.loads(previous)
+    outbound=candidate['outbounds'][0]
+    if outbound.get('protocol')=='masque':
+        if family!='ipv6-only' or not ipv6_available():return status(family)
+        settings=outbound['settings']
+        port=warp_masque.PORTS[(warp_masque.PORTS.index(settings['port'])+1)%len(warp_masque.PORTS)]
+        candidate=warp_masque.config(REGISTRATIONS/family/'masque',PORTS[family],port)
+    else:
+        peer=outbound['settings']['peers'][0]
+        endpoint=warp_settings.next_endpoint({'outer_mode':family},peer['endpoint'],failures,ipv6_available())
+        if endpoint is None:return status(family)
+        peer['endpoint']=endpoint
+    budget,restart=warp_health.transport_restart_budget(state,time.time(),service_age(family))
+    current=json.loads((folder/'health.json').read_text());current.update(budget)
+    atomic(folder/'health.json',json.dumps(current).encode())
+    if not restart:return status(family)
+    atomic(folder/'last-config.json',previous)
+    atomic(folder/'next.json',json.dumps(candidate).encode())
+    run([XRAY,'run','-test','-c',str(folder/'next.json')])
+    atomic(folder/'config.json',(folder/'next.json').read_bytes())
+    try:run(['systemctl','restart',name])
+    except Exception:
+        atomic(folder/'config.json',previous)
+        # Restore the credential snapshot in the running process as well.
+        run(['systemctl','restart',name])
+        write_health(folder,probe(family),failures)
+        raise
+    healthy=probe(family);write_health(folder,healthy,0 if healthy else failures)
+    return status(family)
+
+
+def resume(family):
+    name=unit(family);folder=ROOT/family
+    installed=Path('/etc/systemd/system')/name
+    if not installed.exists() or installed.read_text()!=service(family):
+        raise ValueError('Служба отсутствует или изменена вне управления')
+    current=json.loads((folder/'config.json').read_text())
+    out=current['outbounds'][0]
+    if family=='auto' and warp_auto.managed(current):
+        warp_auto.validate(current);expected=warp_auto.build()
+    elif out.get('protocol')=='masque':
+        expected=warp_masque.config(REGISTRATIONS/family/'masque',PORTS[family],out['settings']['port'])
+    else:
+        expected=config(REGISTRATIONS/family/'wgcf-profile.conf',family,out['settings']['peers'][0]['endpoint'])
+    if current!=expected:
+        raise ValueError('Конфигурация выхода изменена вне управления')
+    watcher()
+    run(['systemctl','enable','--now',name])
+    result=observe(family)
+    if not result.get('healthy'):result=observe(family)
+    return result
+
+
+def locked():
+    import fcntl
+    ROOT.mkdir(mode=0o700,parents=True,exist_ok=True)
+    handle=(ROOT/'.lock').open('a');fcntl.flock(handle,fcntl.LOCK_EX)
+    return handle
+
+
+def observe_all(families):
+    results=[]
+    for family in families:
+        unit(family)
+        try:results.append(observe(family))
+        except Exception:
+            # One damaged slot must not disable recovery of the other slots.
+            # Do not publish exception text: configurations contain credentials.
+            try:write_health(ROOT/family,False)
+            except OSError:pass
+            results.append({'family':family,'healthy':False,'stale':False,
+                            'checked_at':time.time(),'recovery_error':True})
+    return results
+
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser();p.add_argument('action',choices=['status','install','observe','resume'])
+    p.add_argument('--family',choices=FAMILIES[1:]);a=p.parse_args()
+    if os.geteuid()!=0:raise PermissionError('Root management channel required')
+    with locked():
+        if a.action in ('install','resume'):
+            if not a.family:raise ValueError('Выберите режим')
+            result=(install if a.action=='install' else resume)(a.family)
+        else:
+            families=[a.family] if a.family else FAMILIES[1:]
+            result=[status(f) for f in families] if a.action=='status' else observe_all(families)
+    print(json.dumps(result,ensure_ascii=False))

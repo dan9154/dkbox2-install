@@ -1,0 +1,8 @@
+[Unit]
+Description=Verified combined DKBOX 2 geodata update
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/dkbox2/scripts/update-geodata.py
+TimeoutStartSec=15min

@@ -1,0 +1,8 @@
+[Unit]
+Description=Recover expired DKBOX configuration changes
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/dkbox2/scripts/native_transaction.py recover-due
+UMask=0077

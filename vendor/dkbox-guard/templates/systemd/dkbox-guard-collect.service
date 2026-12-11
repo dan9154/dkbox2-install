@@ -1,0 +1,25 @@
+[Unit]
+Description=Collect normalized DKBOX Guard observation events
+After=nginx.service ssh.service sshd.service dkbox-guard-standard-recovery.service
+Wants=dkbox-guard-standard-recovery.service
+
+[Service]
+Type=oneshot
+Nice=10
+CPUWeight=10
+IOWeight=10
+CPUQuota=25%
+ExecStart=/usr/local/bin/dkbox-guard collect
+User=root
+Group=root
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+ReadWritePaths=/var/lib/dkbox-guard /etc/dkbox-guard -/etc/nginx/dkbox-web-guard -/var/log/nginx -/run/nginx.pid

@@ -1,0 +1,12 @@
+[Unit]
+Description=DKBOX bounded central operation queue
+After=network-online.target
+[Service]
+Type=oneshot
+Nice=10
+CPUWeight=10
+ExecStart=/usr/bin/python3 /opt/dkbox2/scripts/management_jobs.py work
+TimeoutStartSec=420
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true

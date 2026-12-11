@@ -1,0 +1,1765 @@
+"""Compact native operator UI, shared by local and forced SSH consoles."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import re
+import functools
+from management_control import execute, SERVICES
+import operator_console as console
+print=console.output
+import menu_workspace as workspace
+_menu_rows=[]
+_section=''
+_section_heading=''
+_section_node=None
+
+class RefreshSection(Exception):pass
+
+def menu(text):
+    _menu_rows.extend(text.splitlines())
+
+def action_prompt():
+    """Direct, predictable navigation: one level per section, no hidden groups.
+
+    Display numbers are contiguous for the current node, while returning the
+    original action key to preserve all backend handlers and permissions.
+    """
+    raw_lines=list(_menu_rows)
+    _menu_rows.clear()
+    entries=[]
+    seen=set()
+    for raw in raw_lines:
+        # Some older menus put two numbered actions on one visual line.
+        parts=re.split(r'(?:\s+·\s+|\s{2,})(?=(?:\d+|[A-Z])\.\s)',raw)
+        for part in parts:
+            match=re.match(r'^\s*(\d+|[A-Z])\.\s+(.+)$',part)
+            if match:
+                key,label=match.groups()
+                if key in ('0','M','R','S'):continue
+                if key in seen:raise ValueError('Повторяющийся пункт меню: '+key)
+                seen.add(key)
+                entries.append(('option',key,label))
+            elif part.strip():
+                entries.append(('heading',None,part.strip()))
+    numbered={}
+    letters={}
+    displayed=[]
+    counter=0
+    for kind,key,label in entries:
+        if kind=='heading':
+            displayed.append(('heading','',label))
+        elif key.isdigit():
+            counter+=1
+            shown=str(counter)
+            numbered[shown]=key
+            displayed.append(('option',shown,label))
+        else:
+            letters[key]=key
+            displayed.append(('option',key,label))
+    if not numbered and not letters:
+        console.output('В разделе нет доступных команд.')
+        return '0'
+    while True:
+        console.output('')
+        legacy=console.original_ui()
+        for kind,shown,label in displayed:
+            if kind=='heading':
+                console.output('  '+label)
+            else:
+                # The original DKBOX label styling, including destructive colours.
+                label=legacy._menu_label(label)
+                for index,line in enumerate(console.wrap(label,console.width()-6)):
+                    sys.stdout.write(legacy._paint('1;36',f'{shown:>2}. ' if index==0 else '    ')+legacy._paint(legacy._menu_code(label),line)+'\n')
+        legacy._navigation('Выход' if _section=='main' else 'Назад')
+        try: answer=input(console.paint('1;33','Пункт: ')).strip().upper()
+        except EOFError:return '0'
+        console.entered()
+        if answer in ('M','MENU','МЕНЮ'):raise MainMenu()
+        if answer in ('R','ОБНОВИТЬ'):raise RefreshSection()
+        if answer in ('S','СТАТУС','СОСТОЯНИЕ'):
+            workspace.overview(_section,_section_node,rpc,print)
+            continue
+        if answer=='0':return '0'
+        if answer in numbered:return numbered[answer]
+        if answer in letters:return letters[answer]
+        console.output('Нет такого пункта: '+answer+'. Выберите номер из списка.')
+
+
+
+class MainMenu(Exception):pass
+class CancelForm(Exception):pass
+
+
+def prompt(label='Пункт: '):
+    if label=='Пункт: ' and _menu_rows:return action_prompt()
+    value=input(console.paint('1;33',label)).strip()
+    console.entered()
+    if value.lower() in ('m','menu','меню'):raise MainMenu()
+    if label!='Пункт: ' and value.casefold() in ('q','назад','отмена'):raise CancelForm()
+    return value
+
+
+def field(label,default=None):
+    """Required human input; Enter keeps an explicit default, 0/Q cancel."""
+    while True:
+        value=prompt(label+(f' [Enter: {default}]' if default is not None else '')+' · 0 — назад: ')
+        if value=='0':raise CancelForm()
+        if not value and default is not None:return str(default)
+        if value:return value
+        print('Введите значение или 0, чтобы вернуться. Изменения ещё не применены.')
+
+
+def named_id(label,used=(),prefix=''):
+    from user_provisioning import friendly_login
+    name=field(label)
+    # Storage identifiers stay private implementation details; Russian labels
+    # are transliterated consistently with user/service account creation.
+    existing=[str(v).removeprefix(prefix) for v in used]
+    value=friendly_login(name,existing)
+    if not value[0].isalpha():value=friendly_login('n-'+value,existing)
+    value=prefix+value
+    print('Название: '+name+' · имя в системе: '+value)
+    return value
+
+
+def yes_no(label,default=None):
+    while True:
+        value=prompt(label+(' [Enter: '+('да' if default else 'нет')+']' if default is not None else '')+' · 0 — назад: ').lower()
+        if value=='0':raise CancelForm()
+        if not value and default is not None:return default
+        if value in ('да','yes','y','1'):return True
+        if value in ('нет','no','n','2'):return False
+        print('Введите да или нет. 0 — назад. Изменения ещё не применены.')
+
+
+def confirm_operation(label='Применить изменение',queue=False):
+    while True:
+        value=prompt(label+'? 1 — подтвердить'+(' · 2 — в очередь' if queue else '')+' · 0 — отменить: ').strip().casefold()
+        if value in ('1','да'):return True
+        if value=='2' and queue:return 'queue'
+        if value in ('0','нет'):return False
+        if not value:
+            print('Действие ожидает выбора: 1 — подтвердить, 0 — отменить.');continue
+        print('Неверный ответ. Выберите 1 или 0. Изменение ещё не применено.')
+
+
+def number(label,default=None):
+    while True:
+        value=prompt(label+(f' [Enter: {default}]' if default is not None else '')+' · Q — назад: ')
+        if not value and default is not None:value=str(default)
+        try:result=int(value)
+        except ValueError:
+            print('Введите целое число. M — главное меню.');continue
+        bounds=re.search(r'(\d+)[–—](\d+)',label)
+        if bounds and not int(bounds[1])<=result<=int(bounds[2]):
+            print('Допустимо от '+bounds[1]+' до '+bounds[2]+'.');continue
+        return result
+
+
+def title(text,root=False,section=None,node=None):
+    global _section,_section_heading,_section_node
+    _menu_rows.clear();_section=section or '';_section_heading=text;_section_node=node
+    def home():raise MainMenu()
+    try:console.heading(text,root=root,on_home=home)
+    except (EOFError,KeyboardInterrupt):
+        if root:raise SystemExit(0)
+        raise
+    if section and (root or os.getenv('DKBOX_MENU_SHOW_STATUS')=='1'):
+        workspace.overview(section,node,rpc,print)
+
+
+def run_visible(args,**kwargs):
+    # Interactive children keep their own terminal; output must remain visible.
+    result=subprocess.run(args,**kwargs)
+    console.mark_output()
+    if result.returncode:print('❌ Команда завершилась с ошибкой. Код:',result.returncode)
+    return result
+
+
+def menu_section(function):
+    @functools.wraps(function)
+    def run(*args,**kwargs):
+        while True:
+            try:return function(*args,**kwargs)
+            except RefreshSection:continue
+            except CancelForm:
+                print('Ввод отменён. Возврат в раздел.');continue
+            except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as error:
+                message=str(error)
+                if re.search('[А-Яа-яЁё]',message) and len(message)<=200:
+                    print('❌ Операция не завершена: '+message)
+                else:print('❌ Операция не завершена. Проверьте ввод и состояние ноды; подробности есть в журнале службы.')
+                print('Возврат в этот раздел. Изменение автоматически не повторяется.')
+                prompt('Enter — вернуться в раздел · M — главное: ')
+    return run
+
+
+def show(result,action=None):
+    if action=='warp-apply' and result.get('token'):
+        print('⚠ Применение затронет отдельный тестовый WARP этой ноды. Возможен перерыв его тестовых подключений.')
+        print('Будут сохранены прежние настройки, проверена конфигурация и фактический выход. При ошибке — откат.');return
+    if action=='warp-apply' and result.get('output'):
+        try:receipt=json.loads(result['output'])
+        except (ValueError,TypeError):receipt=None
+        if isinstance(receipt,dict) and 'rollback_verified' in receipt:
+            if receipt.get('applied'):print('✅ Тестовый WARP обновлён, выход проверен.')
+            elif receipt.get('rollback_verified'):print('↩ Изменение не прошло проверку. Прежние настройки возвращены, выход проверен.')
+            else:print('❌ Изменение не принято. Восстановление выхода не подтверждено; нужна диагностика.')
+            print('Операция: '+receipt['operation']);return
+    if action=='warp-draft' and result.get('token'):
+        print('📝 Будет сохранён показанный черновик WARP. Прежний черновик сохраняется в резервной копии.')
+        print('Действующие настройки, подключения и службы не изменятся.');return
+    if action=='warp-draft' and result.get('ok'):
+        print('✅ Черновик WARP сохранён. К действующим подключениям он не применён.');return
+    if action=='youtube-status' and isinstance(result,dict) and result.get('ok'):
+        try:status=json.loads(result['output'])
+        except (KeyError,TypeError,ValueError):status=None
+        if isinstance(status,dict):
+            if not status.get('supported'):
+                if 'only to a Russian cascade entry' in str(status.get('reason','')):
+                    print('Маршрут YouTube для каскадов на этой ноде недоступен. Настройка выполняется на входной RU.')
+                else:print('❌ Не удалось определить маршрут YouTube в серверных правилах. Изменение не выполняйте до проверки конфигурации.')
+                return
+            mode={'ru':'через входную RU','relay':'через конечную ноду'}.get(status.get('mode'))
+            if mode is None:
+                print('❌ Не удалось определить текущий маршрут YouTube. Проверьте серверные правила.');return
+            print('YouTube в каскадах: '+mode)
+            print('Каскадных маршрутов: '+str(status.get('cascade_route_count','неизвестно')))
+            exceptions=sum(r.get('override')!='inherit' for r in status.get('cascades',[]))
+            if exceptions:print('Индивидуально настроено: '+str(exceptions)+'; список — пункт 7.')
+            print('Прямые подключения сохраняют свой выход. Остальные правила и исключения не менялись.');return
+    if action=='youtube-plan' and isinstance(result,dict) and result.get('ok'):
+        try:plan=json.loads(result['output'])
+        except (KeyError,TypeError,ValueError):plan=None
+        if isinstance(plan,dict) and isinstance(plan.get('after'),dict):
+            mode={'ru':'через входную RU','relay':'через конечную ноду'}.get(plan['after'].get('mode'))
+            if mode:
+                print('План: YouTube в каскадах → '+mode)
+                print('Каскадных маршрутов: '+str(plan['after'].get('cascade_route_count','неизвестно')))
+                exceptions=sum(r.get('override')!='inherit' for r in plan['after'].get('cascades',[]))
+                if exceptions:print('Индивидуальные маршруты сохраняются: '+str(exceptions)+'.')
+                print('Конфигурация Xray проверена.' if plan.get('core_validated') else '❌ Проверка конфигурации Xray не подтверждена.')
+                print('Потребуется короткий перезапуск Xray.' if plan.get('xray_restart_required') else 'Изменений нет; перезапуск Xray не нужен.')
+                print('Прямые подключения, пользователи и подписки сохраняются.');return
+    if action=='youtube-cascade-plan' and isinstance(result,dict) and result.get('ok'):
+        try:plan=json.loads(result['output'])
+        except (KeyError,TypeError,ValueError):plan=None
+        if isinstance(plan,dict) and isinstance(plan.get('after'),dict):
+            row=next((r for r in plan['after'].get('cascades',[]) if r['id']==plan.get('cascade')),None)
+            if row:
+                names={'ru':'через входную RU','relay':'через конечную ноду','inherit':'как в общем режиме'}
+                print('План для выбранного каскада: '+names[row['override']])
+                print('Фактический выход YouTube: '+names[row['effective']])
+                print('Остальные каскады и прямые подключения сохраняют свои маршруты.')
+                print('Конфигурация Xray проверена.' if plan.get('core_validated') else '❌ Проверка конфигурации Xray не подтверждена.')
+                print('Потребуется короткий перезапуск Xray.' if plan.get('xray_restart_required') else 'Изменений нет; перезапуск не нужен.');return
+    if action=='youtube-cascade-set' and isinstance(result,dict) and result.get('ok'):
+        try:applied=json.loads(result['output'])
+        except (KeyError,TypeError,ValueError):applied=None
+        if isinstance(applied,dict) and applied.get('verified'):
+            print('✅ Маршрут выбранного каскада '+('применён и проверен.' if applied.get('changed') else 'уже установлен.'))
+            if applied.get('transaction'):print('Копия и запись операции:',applied['transaction'])
+            return
+    if isinstance(result,dict) and (result.get("requires_confirmation") or ("output" in result and not result.get("ok"))):
+        console.render(result,action);return
+    if isinstance(result,dict) and 'output' in result:
+        try:diagnostic=json.loads(result['output'])
+        except (TypeError,ValueError):diagnostic=None
+        if isinstance(diagnostic,dict) and diagnostic.get('system_dns_probe'):
+            print(('✅' if diagnostic['ok'] else '❌')+' Системный DNS: '+diagnostic['domain'])
+            print('Проверено: '+diagnostic['checked_at'])
+            print('Ответ: '+(', '.join(diagnostic['addresses']) or 'не получен'))
+            print('Проверен системный механизм разрешения имён; он может использовать кеш.')
+            return
+        if action and action.startswith('user-services-') and isinstance(diagnostic,dict) and diagnostic.get('applied'):
+            print('✅ '+('Доступ связан с пользователем' if diagnostic['linked'] else 'Связь с карточкой убрана'))
+            print('Сервис: '+diagnostic['service']+' · '+console.node_label(diagnostic['node']))
+            print('Коды, пароли и настройки службы не изменены.');return
+        if isinstance(diagnostic,dict) and 'subscriber_dns' in diagnostic:
+            states={'committed':'выдан и проверен','preparing':'выдаётся','publishing':'публикуется','recovering':'восстановление','recovery_needed':'нужна повторная связь с нодой','rolled_back':'выдача отменена','revoked':'отозван'}
+            for row in diagnostic['subscriber_dns']:
+                print(' ·',row['user'],'·',states.get(row['state'],row['state']),'·',', '.join(row['nodes']))
+                if row['needs_recovery']:print('   Не подтверждены:',', '.join(row['needs_recovery']))
+            if not diagnostic['subscriber_dns']:print('Новых управляемых личных DNS-ключей пока нет.')
+            print('Прежние ключи защищены:',', '.join(diagnostic['legacy_keys']) or 'нет')
+            return
+        if isinstance(diagnostic,dict) and 'lampac_accounts' in diagnostic:
+            print('Доступ:', 'по коду' if diagnostic['closed'] else 'открытая маскировка')
+            for row in diagnostic['lampac_accounts']:print(' ·',row['label'],'·', 'действует' if row['active'] else 'истёк / заблокирован','· до',row['expires'])
+            print('Коды скрыты. Выберите «Показать выбранный код» в этом разделе.');return
+        if isinstance(diagnostic,dict) and 'global_mode' in diagnostic and isinstance(diagnostic.get('rules'),list):
+            print('Общий режим:',console.scalar(diagnostic['global_mode']))
+            for rule in diagnostic['rules']:
+                print(' ·',rule.get('name',rule['id']),'·',console.scalar(rule.get('mode','—')),'·',str(rule.get('events','—'))+' событий / '+str(rule.get('window_seconds','—'))+' с','·',console.scalar(rule.get('scope','—')))
+            print('Порог правила и фактический исполнитель проверяются раздельно; настройки не снимают исключения управления.');return
+        if isinstance(diagnostic,dict) and 'installed_through_coordinator' in diagnostic:
+            if not diagnostic['installed_through_coordinator']:print('На этой ноде нет журнала нового установщика. Это не ошибка службы и не повод переустанавливать ноду.')
+            else:
+                states={'pending':'ожидает','running':'выполняется / после обрыва требует проверки','complete':'завершён','failed':'ошибка'}
+                print('Установка:',console.scalar(diagnostic['state']))
+                for i,s in enumerate(diagnostic['stages'],1):print(str(i)+'.',s['script'],'·',states.get(s['state'],s['state']))
+                print('Подробные журналы закрыты и находятся на ноде. Автоматический повтор незавершённых этапов запрещён.')
+            return
+        if isinstance(diagnostic,dict) and 'completed' in diagnostic and 'backup' in diagnostic and 'service' in diagnostic:
+            print(('✅ Выполнено и проверено' if diagnostic['completed'] else '❌ Операция не прошла проверку')+' · '+diagnostic['service'])
+            print('Операция:',diagnostic['id'],'· копия:',diagnostic['backup'])
+            if diagnostic.get('service_recovered'):print('Служба восстановлена с прежней неизменённой конфигурацией.')
+            elif not diagnostic['completed']:print('Нужна диагностика службы; автоматического повторения нет.')
+            return
+        if isinstance(diagnostic,dict) and 'stamp' in diagnostic and 'short_interruption' in diagnostic:
+            print(diagnostic['label'],'·',diagnostic['service'])
+            print('Сейчас:',diagnostic['active_before'],'· перед операцией создаётся резервная копия.')
+            print('Краткий перерыв работы службы возможен.' if diagnostic['short_interruption'] else 'Применяется плавное перечитывание без остановки службы.')
+            print('Конфигурация и пользователи не изменяются.');return
+        if isinstance(diagnostic,dict) and 'checked_at' in diagnostic and 'ok' in diagnostic and 'checks' not in diagnostic and ('local_doh' in diagnostic or 'dot_tls' in diagnostic):
+            print(('✅ DNS отвечает' if diagnostic['ok'] else '❌ Проверка DNS не прошла')+' · '+str(diagnostic['checked_at']))
+            print('DoH:', 'проверен' if diagnostic.get('local_doh') else 'не подтверждён','· DoT/TLS:','проверен' if diagnostic.get('dot_tls') else 'не подтверждён')
+            if diagnostic.get('error_type'):print('Ошибка:',diagnostic['error_type'])
+            return
+        if result.get('ok'):
+            try:payload=json.loads(result['output'])
+            except (TypeError,ValueError):payload=None
+            if isinstance(payload,list) and all(isinstance(u,dict) and 'profiles' in u for u in payload):
+                if not payload:print('Пользователей пока нет.')
+                for u in payload:
+                    print(('🟢' if u['enabled'] else '⚪'),u['name'],'·',u['id'],'· подключений:',len(u['profiles']))
+                return
+            if isinstance(payload,dict) and isinstance(payload.get('checks'),list) and 'configuration_modified' in payload:
+                print('Проверено сейчас:',payload['checked_at'])
+                for item in payload['checks']:
+                    print(('✅' if item['ok'] else '❌'),item['label'],'·',str(item['elapsed_ms'])+' мс','·',item['source'])
+                    if item.get('details'):console.tree(item['details'],1)
+                    if item.get('error_type'):print('  Ошибка:',item['error_type'],'· подробности в локальном журнале службы')
+                print('Проверены локальные конфигурации и ответы служб. Внешний VPN-трафик и переключение резерва проверяются отдельно.');return
+            if isinstance(payload,dict) and isinstance(payload.get('modules'),list) and all('effective_mode' in m for m in payload['modules']):
+                print('Профиль:',payload.get('profile','—'),'· общий режим:',console.scalar(payload.get('mode','—')))
+                for m in payload['modules']:
+                    print(' ·',m['title'],'('+m['id']+')',console.scalar(m['configured_mode']),'→',console.scalar(m['effective_mode']))
+                    if 'managed_rules' in m:print('   Правила:',', '.join(k+': '+str(v) for k,v in m['managed_rules'].items()))
+                return
+            if isinstance(payload,dict) and 'modules' in payload and isinstance(payload['modules'],list) and all('key' in m and 'healthy' in m for m in payload['modules']):
+                for m in payload['modules']:
+                    print(('🟢' if m['enabled'] else '⚪'),m['label'],'·',m['key'],'·',('проверен' if m['healthy'] else 'нужна проверка'))
+                return
+            if isinstance(payload,dict) and 'inbounds' in payload and 'outbounds' in payload:
+                print('Входы:')
+                for row in payload['inbounds']:
+                    print(f"  {row['tag']} · {row['listen']}:{row['port']} · {row['transport']} / {row['security']} · клиентов {row['clients']} · определение домена {'вкл' if row['sniffing'] else 'выкл'}")
+                print('Выходы и каскадные соединения:')
+                for row in payload['outbounds']:
+                    peers=', '.join(f"{p['address']}:{p['port']}" for p in row['peers'])
+                    print(f"  {row['tag']} · {row['protocol']} / {row['transport']} · {peers} · mux {'вкл' if row['mux_enabled'] else 'выкл'}")
+                print('Автоматический выбор выходов:')
+                for row in payload['balancers']:print(' ',row['tag'],'·',', '.join(row.get('selector',[])),'→ резерв',row.get('fallbackTag','—'))
+                print('Правил:',payload['routing_rules'],'· журнал:',payload['log_level'])
+                print('DNS:',', '.join(p['endpoint'] for p in payload['dns']));return
+        console.render(result,action)
+    else:console.render(result,action)
+
+
+def send_request(request,node=None):
+    if not node:return console.waiting_call(lambda:execute(request),'Выполняю операцию' if request.get('phase')=='apply' else 'Получаю данные')
+    if not re.fullmatch('[a-z][a-z0-9-]{0,20}',node):raise ValueError('Некорректная нода')
+    p=console.waiting_call(lambda:subprocess.run(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=10','-F','/etc/dkbox2/peers/ssh_config','dkbox2-'+node,'control'],input=json.dumps(request),text=True,capture_output=True,timeout=1230 if request.get('action')=='warp-install-apply' else 390),'Связь с '+node.upper())
+    if p.returncode:raise RuntimeError('Нода недоступна или отказала в операции')
+    return json.loads(p.stdout)
+
+
+def rpc(action,params=None,node=None,mutation=False,display=True):
+    def send(request):return send_request(request,node)
+    request={'action':action,'params':params or {}} if action!='history' else {'action':action}
+    if mutation:
+        request['phase']='preview';preview=send(request);show(preview,action)
+        if not preview.get('token'):return
+        confirmed=False
+        try:confirmed=confirm_operation(queue=True) if node else confirm_operation()
+        finally:
+            if not confirmed:
+                try:
+                    cancelled=send({'action':'operation-cancel','token':preview['token']})
+                    if cancelled.get('state')=='cancelled':print('Изменение отменено до выполнения.')
+                    else:print('⚠ Отмена не подтверждена. Проверьте историю операций; повторять применение нельзя.')
+                except (OSError,ValueError,RuntimeError,subprocess.SubprocessError):
+                    print('⚠ Нет подтверждения отмены от ноды. Проверьте историю операций.')
+        if not confirmed:return
+        if confirmed=='queue':
+            import management_jobs as jobs
+            queued=None
+            try:
+                queued=jobs.record_preview(node,action,params or {},preview)
+                jobs.approve(queued['id'])
+            except Exception:
+                if queued:jobs.cancel(queued['id'])
+                send({'action':'operation-cancel','token':preview['token']})
+                raise
+            print('✅ В очереди. Результат — в разделе «Центральные задания».');return
+        request.update(phase='apply',token=preview['token'])
+    result=send(request)
+    if display:show(result,action)
+    return result
+
+
+def read_payload(action,params=None,node=None):
+    result=rpc(action,params,node=node,display=False)
+    if not result or not result.get('ok'):show(result or {'ok':False,'output':'Ответ не получен'},action);return None
+    try:return json.loads(result['output'])
+    except (ValueError,TypeError):
+        print('❌ Ответ службы не соответствует ожидаемому формату. Операция не продолжена.');return None
+
+
+def select_items(heading,items,multiple=False,selected=(),actions=None,intro=None):
+    from menu_selection import select
+    return select(sys.modules[__name__],heading,items,multiple,selected,actions,intro)
+
+
+
+def choose_providers():
+    names=[('cloudflare','Cloudflare'),('google','Google'),('quad9','Quad9'),('adguard','AdGuard'),('controld','Control D'),('dnssb','DNS.SB')]
+    while True:
+        selected=select_items('Публичные DoH · минимум два',[{'id':k,'label':v} for k,v in names],True,['cloudflare','google','quad9'])
+        if selected is None:return None
+        if len(selected)<2:print('Нужны хотя бы два независимых источника.');continue
+        return order_items('Порядок резервов',[{'id':k,'label':dict(names)[k]} for k in selected])
+
+
+def order_items(heading,items):
+    remaining=list(items);ordered=[]
+    while remaining:
+        names={r['id']:r['label'] for r in items}
+        identifier=select_items(heading,remaining,intro='Новый порядок: '+(' → '.join(names[i] for i in ordered) or 'выберите первый источник'))
+        if identifier is None:return None
+        ordered.append(identifier);remaining=[r for r in remaining if r['id']!=identifier]
+    return ordered
+
+
+def reveal_service_access(kind,identifier,node=None):
+    patterns={'doh-device':r'device_[a-z][a-z0-9_-]{0,40}','torrserver':r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}','mtproto':r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}'}
+    if kind not in patterns or not re.fullmatch(patterns[kind],identifier):raise ValueError('Некорректный идентификатор доступа')
+    if not console.interactive():raise ValueError('Личные данные доступны только в терминале администратора')
+    print('🔑 Личные данные ниже. В центральные задания они не сохраняются.')
+    commands={'doh-device':['manage-doh-devices.py','access','--id'], 'torrserver':['manage-torrserver-native.py','credentials','--account'], 'mtproto':['manage-mtproto-native.py','url','--account']}
+    if node:run_visible(['ssh','-t','-o','BatchMode=yes','-o','ConnectTimeout=10','-F','/etc/dkbox2/peers/ssh_config','dkbox2-'+node,kind+'-access '+identifier])
+    else:
+        script,*args=commands[kind];run_visible(['python3','/opt/dkbox2/scripts/'+script,*args,identifier])
+
+
+def reveal_lampac_code(identifier,node=None):
+    if not re.fullmatch('[a-f0-9]{24}',identifier):raise ValueError('Некорректный идентификатор кода')
+    if not console.interactive():raise ValueError('Код показывается только в интерактивном терминале администратора')
+    print('🔑 Личный код будет показан ниже. В журнал операций он не записывается.')
+    if node:
+        run_visible(['ssh','-t','-o','BatchMode=yes','-o','ConnectTimeout=10','-F','/etc/dkbox2/peers/ssh_config','dkbox2-'+node,'lampac-code '+identifier])
+    else:run_visible(['python3','/opt/dkbox2/scripts/manage-lampac-accounts.py','code','--id',identifier])
+
+
+def choose_lampac_code(node=None):
+    data=read_payload('lampac-accounts',node=node)
+    if data is None:return
+    if not data['lampac_accounts']:
+        print('На этой ноде кодов нет. Открытая маскировка не требует кода.');return
+    selected=select_items('🔑 Какой код показать · '+console.node_label(node),[{'id':r['id'],'label':r['label']+' · '+('действует' if r['active'] else 'истёк / отключён')+' · до '+r['expires'][:10]} for r in data['lampac_accounts']])
+    if selected is not None:reveal_lampac_code(selected,node)
+
+
+@menu_section
+def lampac_hub(codes_only=False):
+    role=json.loads(Path('/etc/dkbox2/management.json').read_text())
+    if role.get('role')!='primary':
+        if codes_only:choose_lampac_code()
+        else:lampac_menu()
+        return
+    while True:
+        rows=[]
+        for node in [role['node']]+[n for n in peer_nodes() if n!=role['node']]:
+            target=None if node==role['node'] else node
+            data=read_payload('lampac-access-status',node=target)
+            if data is None:rows.append({'id':node,'label':console.node_label(node)+' · нет связи'});continue
+            rows.append({'id':node,'label':console.node_label(node)+' · '+('закрыт' if data['enabled'] else 'открытая маскировка')+' · кодов '+str(data['users'])})
+        selected=select_items('🔑 Коды Lampac · выберите ноду' if codes_only else '📺 Lampac · все ноды',rows)
+        if selected is None:return
+        target=None if selected==role['node'] else selected
+        if codes_only:choose_lampac_code(target)
+        else:lampac_menu(target)
+
+
+@menu_section
+def lampac_menu(node=None):
+    from original_menu_bridge import lampac
+    return lampac(node)
+
+
+@menu_section
+def native_lampac_maintenance_menu(node=None):
+    while True:
+        title('📺 Lampac · '+console.node_label(node),section='lampac_menu',node=node)
+        menu('1. Модули и проверка маршрутов\n2. Изменить набор модулей\n3. Режим доступа и число кодов\n4. Закрыть по существующим кодам\n5. Открыть только маскировку\n6. Встроенный TorrServer: состояние\n7. Размер кеша TorrServer\n8. Перезапустить Lampac и TorrServer\n9. Коды доступа Lampac\n0. Назад · M. Главное меню')
+        c=prompt()
+        if c=='0':return
+        if c=='1':rpc('lampac-status',node=node)
+        elif c=='2':
+            access=read_payload('lampac-access-status',node=node)
+            if access is None:continue
+            if not access['enabled']:
+                print('Это открытая маскировка. Дополнительные модули отключены. Для их настройки сначала закройте доступ по существующим кодам.');continue
+            data=read_payload('lampac-status',node=node)
+            if data is None:continue
+            rows=data['modules']
+            selected=select_items('📺 Выберите модули',[{'id':m['key'],'label':m['label']} for m in rows],True,[m['key'] for m in rows if m['enabled']])
+            if selected is not None:rpc('lampac-modules',{'enabled':selected},node,True)
+        elif c=='3':rpc('lampac-access-status',node=node)
+        elif c in ('4','5'):
+            if c=='4':
+                accounts=read_payload('lampac-accounts',node=node)
+                if accounts is None:continue
+                if not any(row['active'] for row in accounts['lampac_accounts']):
+                    print('Нет действующего кода для закрытого доступа. Сначала создайте код в пункте 9. Режим сайта не изменён.');continue
+            else:print('Сайт станет открытой маскировкой: дополнительные модули отключатся, существующие коды сохранятся.')
+            rpc('lampac-access',{'enabled':c=='4'},node,True)
+        elif c=='6':rpc('embedded-ts-status',node=node)
+        elif c=='7':
+            current=read_payload('embedded-ts-status',node=node)
+            if not current:continue
+            if not current['enabled']:
+                print('Встроенный TorrServer выключен. Кеш настраивается после включения модуля в закрытом Lampac.');continue
+            rpc('embedded-ts-cache',{'mb':number('Кеш в МБ (32–65536): ')},node,True)
+        elif c=='8':rpc('embedded-ts-restart',node=node,mutation=True)
+        elif c=='9':lampac_accounts_menu(node)
+
+
+@menu_section
+def standalone_ts_menu(node=None):
+    current=read_payload('standalone-ts-status',node=node)
+    if current is None:return
+    if current.get('installed') is False:
+        print('Отдельный TorrServer здесь не установлен. Встроенный находится в разделе Lampac.');return
+    while True:
+        title('🎞 Отдельный TorrServer · '+console.node_label(node),section='standalone_ts_menu',node=node)
+        menu('1. Состояние, кеш и пользователи\n2. Размер кеша и время отключения\n3. Создать доступ\n4. Удалить доступ\n5. История и восстановление\n6. Показать логин и пароль здесь\n7. Торренты: просмотр и остановка\n0. Назад · M. Главное меню')
+        c=prompt()
+        if c=='0':return
+        if c=='1':
+            data=read_payload('standalone-ts-status',node=node)
+            if data:
+                print('Кеш:',data['cache_mib'],'МБ · Отключение:',data['disconnect_seconds'],'сек')
+                for user in data['accounts']:print(' ·',user['id'],'· владелец' if user['owner'] else '')
+        elif c=='2':
+            data=read_payload('standalone-ts-status',node=node)
+            if data is None:continue
+            params={'mb':number('Кеш (32–65536 МБ): ',data['cache_mib']),'disconnect':number('Отключение (30–3600 сек): ',data['disconnect_seconds'])}
+            plan=read_payload('standalone-ts-plan',params,node)
+            if not plan:continue
+            print('Настройки сбросят текущие загрузки TorrServer. VPN и Lampac не перезапускаются.')
+            rpc('standalone-ts-apply',{**params,'stamp':plan['stamp']},node,True)
+        elif c=='3':
+            data=read_payload('standalone-ts-status',node=node)
+            if data is None:continue
+            account=named_id('Имя владельца доступа', [r['id'] for r in data['accounts']])
+            print('TorrServer перезапустится; текущие просмотры будут прерваны. VPN не меняется.')
+            rpc('standalone-ts-create',{'account':account},node,True)
+        elif c in ('4','6'):
+            data=read_payload('standalone-ts-status',node=node)
+            if not data:continue
+            rows=[u for u in data['accounts'] if c=='6' or not u['owner']]
+            name=select_items('Доступ',[{'id':r['id'],'label':r['id']} for r in rows])
+            if name is None:continue
+            if c=='4':
+                print('TorrServer перезапустится; выбранный доступ будет отозван.')
+                rpc('standalone-ts-delete',{'account':name},node,True)
+            else:reveal_service_access('torrserver',name,node)
+        elif c=='5':
+            rows=read_payload('standalone-ts-history',node=node)
+            if rows is None:continue
+            for row in rows:print(row['operation'],row['kind'],row['state'])
+            pending=[r for r in rows if r['state']=='prepared']
+            if not pending:continue
+            operation=select_items('Восстановить операцию',[{'id':r['operation'],'label':r['kind']+' · '+r['operation']} for r in pending])
+            if operation is not None:rpc('standalone-ts-recover',{'operation':operation},node,True)
+        elif c=='7':
+            data=read_payload('standalone-ts-torrents',node=node)
+            if data is None:continue
+            states={0:'добавлен',1:'получение данных',2:'предзагрузка',3:'работает',4:'закрыт',5:'сохранён'}
+            rows=data['torrents']
+            if not rows:print('Список торрентов пуст.');continue
+            print('Свежий список. Дата добавления не означает последний просмотр.')
+            for row in rows[:30]:print(row['hash'][:12],states.get(row['state'],'неизвестно'),row['label'])
+            if len(rows)>30:print('Показаны первые 30 из',len(rows),'; выбор ниже поддерживает поиск.')
+            if prompt('1 — остановить выбранную загрузку; 0 — назад: ')!='1':continue
+            key=select_items('Остановить загрузку',[{'id':r['hash'],'label':r['label']+' · '+r['hash'][:12]} for r in rows if r['can_stop']])
+            if key is None:continue
+            plan=read_payload('standalone-ts-drop-plan',{'hash':key},node)
+            if plan:
+                print('Выбранный просмотр прервётся. Запись останется; клиент может запустить её снова. Восстановить прежний поток автоматически нельзя.')
+                rpc('standalone-ts-drop',{'hash':key,'stamp':plan['stamp']},node,True)
+
+
+@menu_section
+def mtproto_ingress_menu(node=None):
+    while True:
+        title('✉ Telegram · подключение к 443',section='mtproto_ingress_menu',node=node)
+        print('Нужны отдельное имя маскировки, его сертификат, модуль Nginx stream и включённая тестовая запись Telegram. Xray не перестраивается.')
+        menu('1. Проверить готовность и план\n2. Применить с откатом через 5 минут\n3. Подтвердить внешнюю проверку\n4. Вернуть прежний маршрут\n5. Состояние операций\n0. Назад · M. Главное меню')
+        c=prompt()
+        if c=='0':return
+        if c in ('1','2'):
+            plan=read_payload('mtproto-ingress-plan',node=node)
+            if plan is None:continue
+            show(plan)
+            if c=='2':rpc('mtproto-ingress-apply',{'stamp':plan['stamp']},node,True)
+        elif c in ('3','4','5'):
+            state=read_payload('mtproto-ingress-status',node=node)
+            if state is None:continue
+            for row in state['operations']:print(' ·',row['operation'],'·',row['state'])
+            if c=='5':continue
+            available=[{'id':r['operation'],'label':r['operation']+' · '+r['state']} for r in state['operations'] if r['state']=='awaiting_acceptance' or c=='4' and r['state']=='applying']
+            operation=select_items('Выберите операцию',available)
+            if operation is None:continue
+            params={'operation':operation}
+            if c=='3':
+                print('С другого устройства должны пройти VPN-трафик и настоящее подключение Telegram на 443. Открытия сайта недостаточно.')
+                print('Подтверждая следующий план, вы подтверждаете обе внешние проверки.')
+                params['external_verified']=True
+            rpc('mtproto-ingress-'+('accept' if c=='3' else 'rollback'),params,node,True)
+
+
+@menu_section
+def mtproto_menu(node=None):
+    while True:
+        title('✉ Telegram · '+console.node_label(node),section='mtproto_menu',node=node)
+        installed=read_payload('mtproto-status',node=node)
+        if installed is None:return
+        if not installed['installed']:
+            print('Telegram на этой ноде не установлен. Доступы отсутствуют.');menu('0. Назад · M. Главное меню')
+            if prompt()=='0':return
+            continue
+        menu('1. Служба, учётные записи и трафик\n2. Создать отключённую запись\n3. Включить\n4. Отключить\n5. Удалить отключённую запись\n6. История и восстановление\n7. Подключить к 443 / восстановить маршрут')
+        menu('8. Показать личную / временную тестовую ссылку')
+        menu('9. Проверить настоящий обмен с Telegram через 443')
+        menu('0. Назад · M. Главное меню')
+        c=prompt()
+        if c=='0':return
+        if c=='7':mtproto_ingress_menu(node);continue
+        if c=='6':
+            data=read_payload('mtproto-history',node=node)
+            if data is None:continue
+            for row in data['operations']:print(' ·',row['operation'],'·',row['state'])
+            pending=[{'id':row['operation'],'label':row['operation']+' · восстановление'} for row in data['operations'] if row['state']=='prepared']
+            if not pending:print('Незавершённых операций в последних 50 записях нет.');continue
+            operation=select_items('Восстановить предыдущую конфигурацию',pending)
+            if operation is not None:rpc('mtproto-recover',{'operation':operation},node,True)
+            continue
+        if c not in ('1','2','3','4','5','8','9'):continue
+        data=read_payload('mtproto-status',node=node)
+        if data is None:continue
+        if not data['installed']:
+            print('Отдельная служба MTProto на этой ноде не установлена.');continue
+        print('Проверено:',data['checked_at'],'· локальная служба; это не внешний тест подключения.')
+        for row in data['accounts']:
+            metrics=row.get('metrics',{})
+            print(' ·',row['id'],'·','🟢 включён' if row['enabled'] else '⚪ отключён','· соединений:',metrics.get('connections','нет измерения'))
+        if c=='1':continue
+        if c=='2':
+            account=named_id('Имя владельца Telegram-доступа',[r['id'] for r in data['accounts']])
+        else:
+            rows=[r for r in data['accounts'] if (c!='3' or not r['enabled']) and (c!='4' or r['enabled'] and not r['owner']) and (c!='5' or not r['enabled'] and not r['owner']) and (c not in ('8','9') or r['enabled'])]
+            account=select_items('Выберите учётную запись Telegram',[{'id':r['id'],'label':r['id']} for r in rows])
+            if account is None:continue
+        if c=='8':
+            reveal_service_access('mtproto',account,node);continue
+        if c=='9':
+            print('Запрос с этой ноды через её публичный IPv4:443; доступность с телефона проверяется отдельно.')
+            rpc('mtproto-check',{'account':account},node);continue
+        print('Изменится только учётная запись Telegram. VPN-пользователи и Xray не изменяются.')
+        rpc('mtproto-'+{'2':'create','3':'enable','4':'disable','5':'delete'}[c],{'account':account},node,True)
+
+
+@menu_section
+def lampac_accounts_menu(node=None):
+    from original_menu_bridge import lampac_codes
+    return lampac_codes(node)
+
+
+@menu_section
+def native_lampac_accounts_maintenance_menu(node=None):
+    while True:
+        title('🔑 Коды Lampac · '+console.node_label(node),section='lampac_accounts_menu',node=node)
+        menu('1. Список без раскрытия кодов\n2. Создать код\n3. Изменить срок\n4. Отозвать код')
+        menu('5. Показать выбранный код')
+        menu('0. Назад · M. Главное меню')
+        c=prompt()
+        if c=='0':return
+        if c=='1':rpc('lampac-accounts',node=node);continue
+        if c not in ('2','3','4','5'):continue
+        params={}
+        if c!='2':
+            data=read_payload('lampac-accounts',node=node)
+            if data is None:continue
+            selected=select_items('Выберите код',[{'id':r['id'],'label':r['label']+' · до '+r['expires']} for r in data['lampac_accounts']])
+            if selected is None:continue
+            params['id']=selected
+        if c=='5':
+            reveal_lampac_code(params['id'],node);continue
+        if c in ('2','3'):
+            date=prompt('Последний день доступа YYYY-MM-DD (UTC): ')
+            if date=='0':continue
+            if not re.fullmatch(r'\d{4}-\d{2}-\d{2}',date):raise ValueError('Нужна дата YYYY-MM-DD')
+            params['expires']=date+'T23:59:59+00:00'
+        print('Изменится только выбранный код; Lampac будет перезапущен. VPN и его пользователи не изменяются.')
+        rpc('lampac-account-'+{'2':'create','3':'expires','4':'delete'}[c],params,node,True)
+
+
+def peer_nodes(path=Path('/etc/dkbox2/peers/ssh_config')):
+    if not path.exists():return []
+    nodes=[]
+    for line in path.read_text().splitlines():
+        tokens=line.split('#',1)[0].split()
+        if tokens and tokens[0].lower()=='host':
+            for name in tokens[1:]:
+                if re.fullmatch('dkbox2-[a-z][a-z0-9-]{0,20}',name):nodes.append(name[7:])
+    return list(dict.fromkeys(nodes))
+
+
+@menu_section
+def central_menu():
+    while True:
+        nodes=peer_nodes()
+        selected=select_items('🌍 Ноды · управление с главной',[{'id':n,'label':console.node_label(n)} for n in nodes],actions={'A':'Зарегистрировать ноду','D':'Вывод ноды и восстановление'})
+        if selected is None:return
+        if selected=='@D':
+            from node_retirement_menu import view
+            view(sys.modules[__name__]);continue
+        if selected=='@A':
+            run_visible(['python3','/opt/dkbox2/scripts/manage-peers.py','wizard']);continue
+        node=selected
+        while True:
+            title('🌐 Нода · '+console.node_label(node),section='central_menu',node=node)
+            menu('ПОДКЛЮЧЕНИЯ И ЗАЩИТА\n1. 👥 Пользователи и подписки · главная\n2. Подключения VLESS\n3. Маршрутизация\n4. Guard · защита\n5. Настройки DNS\n\nСЕРВИСЫ\n6. Lampac · модули и доступ\n8. Отдельный TorrServer\n9. Telegram-прокси\n\nОБСЛУЖИВАНИЕ\n10. 🖥 Система и диагностика\n11. Диагностика ноды\n12. Обслуживание и геобазы\n13. Резервные копии\n14. История операций\n15. Полное меню ноды\n16. ☁ WARP\n17. 📦 Установить сервисы\n0. Назад · M. Главное меню')
+            c=prompt()
+            if c=='0':break
+            if c=='1':users_menu()
+            elif c=='2':vpn_menu(node)
+            elif c=='3':routing_menu(node)
+            elif c=='4':guard_menu(node)
+            elif c=='5':dns_home_menu(node)
+            elif c=='6':lampac_menu(node)
+            elif c=='8':standalone_ts_menu(node)
+            elif c=='9':mtproto_menu(node)
+            elif c=='10':system_menu(node)
+            elif c=='11':rpc('node-health',node=node)
+            elif c=='12':maintenance_menu(node)
+            elif c=='13':backup_menu(node)
+            elif c=='14':history_menu(node)
+            elif c=='16':warp_menu(node)
+            elif c=='17':
+                from service_install_menu import view
+                view(sys.modules[__name__],node)
+            elif c=='15':run_visible(['ssh','-t','-F','/etc/dkbox2/peers/ssh_config','dkbox2-'+node,'menu'])
+
+
+
+@menu_section
+def guard_menu(node=None):
+    from original_menu_bridge import guard
+    return guard(node)
+
+
+@menu_section
+def native_guard_maintenance_menu(node=None):
+    while True:
+        title('🛡 Guard · '+console.node_label(node),section='guard_menu',node=node)
+        menu('1. Общая сводка\n2. Фактическое состояние защиты\n3. Блокировки\n4. Правила\n5. Исключения управления\n6. Найти IP\n7. Настроить защиту SSH\n8. Настроить защиту сайта\n9. События по IP\n10. Статистика\n11. Источники списков\n12. Изменить исключение\n13. Снять блокировку\n14. Настроить правило\n15. Готовность защиты\n16. Профиль и модули политики\n17. Управление источниками списков\n0. Назад · M. Главное меню')
+        c=prompt()
+        if c=='0':return
+        if c=='16':guard_policy_menu(node);continue
+        if c=='17':guard_sources_menu(node);continue
+        if c in ('1','2','3','4','5'):rpc({'1':'guard-overview','2':'guard-status','3':'guard-blocks','4':'guard-rules','5':'guard-exceptions'}[c],node=node)
+        elif c=='6':rpc('guard-address',{'ip':field('IP')},node)
+        elif c=='9':rpc('guard-events',{'hours':number('За сколько часов (1–168): '),'address':prompt('IP (пусто — все): ')},node)
+        elif c in ('10','11','15'):rpc({'10':'guard-statistics','11':'guard-sources','15':'guard-readiness'}[c],node=node)
+        elif c in ('12','13'):
+            kind='exception' if c=='12' else 'release';params={'ip':field('IP')}
+            if c=='12':params['enabled']=yes_no('Добавить исключение? да/нет (нет — убрать): ')
+            result=rpc('guard-'+kind+'-plan',params,node)
+            if not result or not result.get('ok'):continue
+            native=json.loads(result['output'])
+            if not native.get('plan_id'):print('Нет безопасного плана применения; см. причину выше.');continue
+            rpc('guard-'+kind+'-apply',{**params,'plan_id':native['plan_id']},node,True)
+        elif c=='14':guard_rules_menu(node)
+        elif c in ('7','8'):
+            kind='ssh' if c=='7' else 'web'
+            params={'attempts':number('Событий до блокировки (2–100): '),
+                    'window':number('Окно наблюдения, секунд (30–86400): '),
+                    'duration':number('Срок блокировки, секунд (60–2592000): '),
+                    'incremental':yes_no('Увеличивать срок повторных блокировок? да/нет: ')}
+            result=rpc('guard-'+kind+'-plan',params,node)
+            if not result or not result.get('ok'):continue
+            native=json.loads(result['output'])
+            if not native.get('plan_id'):print('Guard не выдал план применения.');continue
+            rpc('guard-'+kind+'-apply',{**params,'plan_id':native['plan_id']},node,True)
+
+
+@menu_section
+def guard_policy_menu(node=None):
+    while True:
+        title('🛡 Политика Guard · '+console.node_label(node),section='guard_policy_menu',node=node)
+        print('Профиль задаёт режимы модулей; firewall и Fail2Ban проверяются отдельно.')
+        menu('1. Текущий профиль и модули\n2. Сменить профиль\n3. Настроить модуль\n0. Назад · M. Главное меню')
+        c=prompt()
+        if c=='0':return
+        if c=='1':rpc('guard-modules',node=node)
+        elif c=='2':
+            names=[('audit','Наблюдение'),('cautious','Осторожный'),('balanced','Сбалансированный'),('strict','Строгий'),('custom','Собственные настройки'),('emergency-off','Выключить модули политики')]
+            name=select_items('Выберите профиль',[{'id':k,'label':v} for k,v in names])
+            if name is not None:rpc('guard-profile-set',{'profile':name},node,True)
+        elif c=='3':
+            data=read_payload('guard-modules',node=node)
+            if not data:continue
+            module=select_items('Выберите модуль',[{'id':m['id'],'label':m.get('title',m['id'])+' · '+console.scalar(m['effective_mode'])} for m in data['modules']])
+            if module is None:continue
+            mode=select_items('Режим модуля',[{'id':k,'label':v} for k,v in [('inherit','Из профиля'),('off','Выключен'),('learn','Обучение'),('observe','Наблюдение'),('soft','Мягкий'),('strict','Строгий')]])
+            if mode is not None:rpc('guard-module-set',{'id':module,'mode':mode},node,True)
+
+
+@menu_section
+def guard_rules_menu(node=None):
+    while True:
+        title('🛡 Правила Guard · '+console.node_label(node),section='guard_rules_menu',node=node)
+        menu('1. Правила и режимы\n2. Изменить правило\n3. Проверить на прошлых событиях без применения\n4. Создать собственное выключенное правило\n5. Удалить своё выключенное правило\n0. Назад · M. Главное меню')
+        c=prompt()
+        if c=='0':return
+        if c=='1':rpc('guard-rules',node=node);continue
+        if c=='4':
+            data=read_payload('guard-rule-catalog',node=node)
+            if not data:continue
+            selected=select_items('Тип события',data['templates'])
+            if selected is None:continue
+            template=next(t for t in data['templates'] if t['id']==selected)
+            print('Правило создаётся выключенным. Блокировки начнутся только после отдельного включения и проверки.')
+            params={'template':selected,'name':field('Название'),'events':number('Порог событий (1–100000): ',template['events']),'window':number('Окно в секундах (1–86400): ',template['window'])}
+            rpc('guard-rule-create',params,node,True);continue
+        if c not in ('2','3','5'):continue
+        data=read_payload('guard-rules',node=node)
+        if not data:continue
+        rules=[r for r in data['rules'] if c!='5' or r.get('template') and r.get('mode')=='off']
+        selected=select_items('Выберите правило',[{'id':r['id'],'label':r.get('name',r['id'])+' · '+console.scalar(r.get('mode','—'))} for r in rules])
+        if selected is None:continue
+        rule=next(r for r in rules if r['id']==selected)
+        if c=='5':rpc('guard-rule-delete',{'id':selected},node,True);continue
+        if c=='3':rpc('guard-rule-preview',{'id':selected,'hours':number('За сколько часов (1–168): ',24)},node);continue
+        mode=select_items('Режим',[{'id':k,'label':v} for k,v in [('off','Выключено'),('observe','Наблюдение'),('block','Блокировка')]])
+        if mode is None:continue
+        params={'id':selected,'mode':mode,'events':number('Порог событий (1–100000): ',rule['events']),'window':number('Окно, секунд (1–86400): ',rule['window_seconds'])}
+        if yes_no('Изменить срок бана и ступени повторов? да/нет: '):
+            params['seconds']=number('Первый бан, секунд (1–2592000): ');params['repeats']=[int(v) for v in prompt('Сроки повторов по возрастанию через пробел; Enter — без усиления · Q — назад: ').split()]
+        print('Изменение не должно наказывать за старые события. Неподдерживаемые настройки исполнителя будут отклонены самим Guard.')
+        rpc('guard-rule-set',params,node,True)
+
+
+@menu_section
+def guard_sources_menu(node=None):
+    while True:
+        title('📚 Источники Guard · '+console.node_label(node),section='guard_sources_menu',node=node)
+        menu('1. Состав и свежесть списков\n2. Включить или отключить источник\n3. Обновить включённые источники\n0. Назад · M. Главное меню')
+        c=prompt()
+        if c=='0':return
+        if c=='1':rpc('guard-sources',node=node)
+        elif c=='2':
+            data=read_payload('guard-sources',node=node)
+            if not data:continue
+            identifier=select_items('Источник',[{'id':s['id'],'label':s['id']+' · '+('включён' if s['enabled'] else 'выключен')} for s in data['sources']])
+            if identifier is None:continue
+            source=next(s for s in data['sources'] if s['id']==identifier)
+            print('При ошибке загрузки сохранится прежний набор списков и настройка источника.')
+            rpc('guard-source-set',{'id':identifier,'enabled':not source['enabled']},node,True)
+        elif c=='3':rpc('guard-lists-update',node=node,mutation=True)
+
+
+@menu_section
+def backup_menu(node=None):
+    while True:
+        title('💾 Резервные копии · '+console.node_label(node),section='backup_menu',node=node)
+        menu('1. Список копий\n2. Создать и проверить копию\n3. Проверить существующую копию\n4. Восстановить конфигурацию DNS\n0. Назад · M. Главное меню')
+        print('Архив содержит секреты и хранится только для root. Автоматическая замена SSH-ключей не выполняется.')
+        c=prompt()
+        if c=='0':return
+        if c=='1':rpc('backup-list',node=node)
+        elif c=='2':rpc('backup-create',node=node,mutation=True)
+        elif c in ('3','4'):
+            rows=read_payload('backup-list',node=node)
+            if rows is None:continue
+            identifier=select_items('💾 Выберите копию',[{'id':r['id'],'label':r['id']+' · '+str(round(r['bytes']/1048576,1))+' МБ'} for r in rows])
+            if identifier is not None:rpc('backup-verify' if c=='3' else 'backup-restore-dns',{'id':identifier},node,c=='4')
+
+
+@menu_section
+def vpn_menu(node=None):
+    import connection_menu
+    connection_menu.cards(sys.modules[__name__],node)
+
+
+@menu_section
+def xray_settings_menu(node=None):
+    while True:
+        title('🔧 Диагностика и настройки Xray · '+console.node_label(node),section='xray_settings_menu',node=node)
+        menu('1. Технические сведения по объектам\n2. Проверить конфигурацию\n3. Журнал\n4. Уровень журнала\n5. Определение доменов для маршрутизации\n6. Mux межсерверного выхода\n7. Доменные правила\n8. Версия и обновление ядра\n9. DNS серверного Xray\n10. Мастер подключений и каскадов\n0. Назад · M. Главное меню')
+        c=prompt()
+        if c=='0':return
+        if c=='1':
+            import connection_menu
+            connection_menu.technical(sys.modules[__name__],node)
+        elif c=='2':rpc('xray-check',node=node)
+        elif c=='3':rpc('journal',{'service':'dkbox-xray'},node)
+        elif c=='4':
+            level=select_items('Уровень журнала',[{'id':k,'label':v} for k,v in [('none','Без журнала'),('error','Ошибки'),('warning','Предупреждения'),('info','Информация'),('debug','Отладка')]])
+            if level:rpc('xray-log-level',{'level':level},node,True)
+        elif c=='5':
+            print('Изменение только определения доменов для правил; адрес назначения сохраняется.')
+            data=read_payload('xray-settings',node=node)
+            if data is None:continue
+            rows=[r for r in data['inbounds'] if r.get('protocol')=='vless']
+            tag=select_items('Вход · определение домена',[{'id':r['tag'],'label':r['transport']+' / '+r['security']+' · '+str(r['port'])+' · '+('вкл' if r['sniffing'] else 'выкл')} for r in rows])
+            if tag is not None:rpc('xray-sniffing',{'tag':tag,'enabled':yes_no('Включить? да/нет',next(r['sniffing'] for r in rows if r['tag']==tag))},node,True)
+        elif c=='6':
+            print('Изменяет межсерверный выход. Vision TCP mux запрещён; у XHTTP собственный механизм.')
+            data=read_payload('xray-settings',node=node)
+            if data is None:continue
+            rows=[r for r in data['outbounds'] if r['peers'] and r.get('protocol')=='vless' and (r.get('mux_supported') or r['mux_enabled'])]
+            tag=select_items('Межсерверный выход',[{'id':r['tag'],'label':r['tag']+' · '+r['transport']+' · mux '+('вкл' if r['mux_enabled'] else 'выкл')} for r in rows],intro='Показаны выходы, где Mux поддерживается, либо уже включён и может быть отключён.')
+            if tag is not None:
+                row=next(r for r in rows if r['tag']==tag)
+                if not row.get('mux_supported'):
+                    print(row.get('mux_reason','Mux не поддерживается')+'. Доступно только отключение.');enabled=False
+                else:enabled=yes_no('Включить? да/нет',row['mux_enabled'])
+                concurrency=number('Параллельность (1–128): ',row.get('mux_concurrency') or 8) if enabled else max(1,min(128,row.get('mux_concurrency') or 8))
+                rpc('xray-mux',{'tag':tag,'enabled':enabled,'concurrency':concurrency},node,True)
+        elif c=='7':routing_menu(node)
+        elif c=='8':core_menu(node)
+        elif c=='9':xray_dns_menu(node)
+        elif c=='10':connections_menu(node)
+
+
+@menu_section
+def connections_menu(node=None):
+    while True:
+        title('🧩 Подключения на существующих входах · '+console.node_label(node),section='connections_menu',node=node)
+        menu('1. Доступные транспорты, выходы и незавершённые операции\n2. Создать прямое подключение или каскад\n3. Удалить созданное этим мастером\n4. Подтвердить проверенное изменение\n5. Откатить незавершённое изменение\n6. Межсерверные каскады с отдельным доступом\n0. Назад · M. Главное меню')
+        c=prompt()
+        if c=='0':return
+        if c=='6':
+            if node is not None:print('Этот мастер запускается из локального меню главной ноды.');continue
+            relay_menu();continue
+        data=read_payload('connections-list',node=node)
+        if data is None:continue
+        if not data.get('publication_supported',True):print('На этой ноде старый одиночный сервис подписки. Просмотр доступен; публикация требует отдельного переноса сервиса. Главная RU поддерживает мастер.')
+        if c=='1':
+            print('Транспорты:')
+            for row in data['sources']:print(' ·',row['label'])
+            print('Выходы:')
+            for row in data['destinations']:print(' ·',row['label'])
+            print('Ожидают проверки:')
+            for row in data['pending']:print(' ·',row['id'],row['name'],row['state'])
+        elif c=='2':
+            if not data.get('publication_supported',True):continue
+            if data['pending']:print('Сначала подтвердите или откатите незавершённое изменение.');continue
+            source=select_items('Выберите входной транспорт',data['sources'])
+            if source is None:continue
+            destination=select_items('Куда направлять трафик',data['destinations'])
+            if destination is None:continue
+            params={'id':named_id('Название нового подключения',[r['id'] for r in data['managed']]),'source':source,'destination':destination}
+            planned=rpc('connection-plan',params,node)
+            if not planned or not planned.get('ok'):continue
+            print('При применении перезапустятся Xray и подписка.\nНовый профиль появится у владельца; назначения пользователей не меняются.\nПроверьте подключение и обновление подписки, затем подтвердите здесь в течение 5 минут.\nБез подтверждения файлы и службы вернутся к прежнему состоянию.')
+            rpc('connection-create',params,node,True)
+        elif c=='3':
+            name=select_items('Удаление только созданных мастером профилей',data['managed'])
+            if name is None:continue
+            print('Назначенный пользователю профиль удалить нельзя. Старые профили защищены.\nПосле удаления проверьте подписку и подтвердите операцию в течение 5 минут.')
+            rpc('connection-remove',{'id':name},node,True)
+        elif c in ('4','5'):
+            token=select_items('Незавершённые операции',[{**r,'label':r['name']+' · '+r['action']+' · '+r['state']} for r in data['pending']])
+            if token is None:continue
+            if c=='4':
+                print('Подтверждайте следующий план только после проверки подключения и обновления подписки с клиента.')
+                rpc('connection-accept',{'transaction':token,'external_tested':True},node,True)
+            else:rpc('connection-rollback',{'transaction':token},node,True)
+
+
+@menu_section
+def relay_menu():
+    while True:
+        title('🔀 Межсерверные каскады · главная нода')
+        data=read_payload('relay-list',{'peer':None})
+        if data is None:return
+        print('Ноды: '+', '.join(data['peers'])+' · операций '+str(len(data['operations'])))
+        if not data['primary']:print('Создание каскадов запускается на главной ноде. Эта нода принимает отдельные служебные доступы через ограниченный канал.');return
+        menu('1. Ноды и история\n2. Создать каскад из двух нод с входом RU\n3. Подтвердить внешний тест двух нод\n4. Восстановить операцию двух нод\n5. Удалить каскад из двух нод\n6. Создать цепочку с любым входом\n7. Подтвердить цепочку после теста\n8. Восстановить цепочку\n9. Удалить цепочку\n0. Назад · M. Главное меню')
+        c=prompt()
+        if c=='0':return
+        if c=='1':
+            print('Доступные ноды:',', '.join(data['peers']))
+            for row in data['operations']:print(' ·',row['name'],row['peer'],row['intent'],row['state'])
+        elif c=='2':
+            peer=select_items('Выберите выходную ноду',[{'id':p,'label':p.upper()} for p in data['peers']])
+            if peer is None:continue
+            info=read_payload('relay-list',{'peer':peer})
+            if info is None:continue
+            source=select_items('Транспорт входа на главной',info['sources'])
+            if source is None:continue
+            target=select_items('Транспорт между нодами',info['exit']['sources'])
+            if target is None:continue
+            families=[{'id':'v4','label':'IPv4'}]
+            if info['exit']['ipv6']:families += [{'id':'v6','label':'IPv6'},{'id':'auto','label':'AUTO: IPv6, при отказе IPv4'}]
+            family=select_items('Семейство межсерверного соединения',families)
+            if family is None:continue
+            ipv6=None
+            if family!='v4':
+                ipv6=select_items('IPv6 выходной ноды',[{'id':a,'label':a} for a in info['exit']['ipv6']])
+                if ipv6 is None:continue
+            name=named_id('Название нового каскада',[r['id'] for r in data['managed']])
+            print('Будет создан отдельный служебный доступ на выходной ноде и новый профиль на главной. Старые пользователи не переназначаются. Xray обеих нод и выдача подписки главной будут перезапущены. После проверки профиля и старой подписки подтвердите результат за 5 минут, иначе восстановление.')
+            rpc('relay-create',{'id':name,'peer':peer,'source':source,'exit_source':target,'family':family,'ipv6':ipv6},mutation=True)
+        elif c in ('3','4'):
+            rows=[{'id':r['operation'],'label':r['name']+' · '+r['intent']+' · '+r['state']} for r in data['operations'] if r['state'] not in ('committed','rolled_back','removed')]
+            token=select_items('Незавершённая операция',rows)
+            if token is None:continue
+            params={'operation':token}
+            if c=='3':
+                print('Подтверждайте следующий план только после проверки нового каскада и прежних подписок с клиента.')
+                params['external_tested']=True
+            rpc('relay-accept' if c=='3' else 'relay-recover',params,mutation=True)
+        elif c=='5':
+            rows=data['managed']
+            name=select_items('Каскад для удаления',rows)
+            if name is None:continue
+            print('Сначала снимите назначения пользователей. После удаления локального профиля подтвердите проверку подписки; только тогда будет отозван служебный доступ на выходной ноде.')
+            rpc('relay-remove',{'id':name},mutation=True)
+        elif c=='6':
+            chain=read_payload('chain-list',{'node':None})
+            if chain is None:continue
+            entry=select_items('Первая нода цепочки',[{'id':n,'label':n.upper()} for n in chain['nodes']])
+            if entry is None:continue
+            info=read_payload('chain-list',{'node':entry})
+            if info is None:continue
+            source=select_items('Входной транспорт',[{'id':s['id'],'label':s['label']} for s in info['node']['sources']])
+            if source is None:continue
+            hops=[];used={entry}
+            while len(used)<min(len(chain['nodes']),8):
+                available=[n for n in chain['nodes'] if n not in used]
+                peer=select_items('Следующая нода цепочки',[{'id':n,'label':n.upper()} for n in available])
+                if peer is None:break
+                remote=read_payload('chain-list',{'node':peer})
+                if remote is None:break
+                target=select_items('Транспорт до '+peer.upper(),[{'id':s['id'],'label':s['label']} for s in remote['relay']['sources']])
+                if target is None:break
+                families=[{'id':'v4','label':'IPv4'}]
+                if remote['relay']['ipv6']:families.append({'id':'v6','label':'IPv6'})
+                family=select_items('Адрес '+peer.upper(),families)
+                if family is None:break
+                ipv6=None
+                if family=='v6':
+                    ipv6=select_items('IPv6 '+peer.upper(),[{'id':a,'label':a} for a in remote['relay']['ipv6']])
+                    if ipv6 is None:break
+                hops.append({'node':peer,'source':target,'family':family,'ipv6':ipv6});used.add(peer)
+                print('Путь: '+' → '.join(n.upper() for n in [entry]+[h['node'] for h in hops]))
+                if len(used)>=min(len(chain['nodes']),8) or not yes_no('Добавить ещё одну ноду? да/нет',False):break
+            if not hops:continue
+            name=named_id('Название новой цепочки',[r['id'] for r in info['node']['managed']])
+            spec={'name':name,'entry':entry,'source':source,'hops':hops}
+            print('Профиль и подписка появятся на входной ноде '+entry.upper()+'. Будут выданы отдельные служебные доступы на следующих нодах. После внешней проверки подтвердите за 5 минут; иначе откат.')
+            rpc('chain-create',{'spec':spec},mutation=True)
+        elif c in ('7','8','9'):
+            chain=read_payload('chain-list',{'node':None})
+            if chain is None:continue
+            if c=='9':
+                rows=[r for r in chain['operations'] if r['intent']=='create' and r['state']=='committed']
+                name=select_items('Цепочка для удаления',[{'id':r['name'],'label':' → '.join(n.upper() for n in r['nodes'])+' · '+r['name']} for r in rows])
+                if name is not None:rpc('chain-remove',{'id':name},mutation=True)
+                continue
+            rows=[r for r in chain['operations'] if r['state'] not in ('committed','rolled_back','removed') or (c=='7' and r.get('assignment_state') in ('pending','needs_retry'))]
+            token=select_items('Незавершённая цепочка',[{'id':r['operation'],'label':r['name']+' · '+r['state']+(' · назначения требуют повтора' if r.get('assignment_state')=='needs_retry' else '')} for r in rows])
+            if token is None:continue
+            if c=='7':
+                print('Подтверждайте только после проверки нового профиля и прежних подписок с внешнего клиента.')
+                rpc('chain-accept',{'operation':token,'external_tested':True},mutation=True)
+            else:rpc('chain-recover',{'operation':token},mutation=True)
+
+
+@menu_section
+def xray_dns_menu(node=None):
+    while True:
+        title('🌐 DNS серверного Xray · '+console.node_label(node),section='xray_dns_menu',node=node)
+        print('Область: только DNS Xray. ОС и подписки настраиваются отдельно.')
+        menu('1. Текущие источники\n2. Свой OxiDNS и публичные резервы\n3. Публичные DoH-источники\n0. Назад · M. Главное меню')
+        c=prompt()
+        if c=='0':return
+        if c=='1':rpc('xray-dns-status',node=node)
+        elif c in ('2','3'):
+            names=choose_providers()
+            if names is None:continue
+            value=number('Таймаут источника, мс (500–10000): ',2000)
+            print('Применение перезапустит Xray. Прежняя конфигурация сохраняется, при ошибке выполняется откат.')
+            rpc('xray-dns-set',{'mode':'own' if c=='2' else 'public','providers':names,'timeout_ms':value},node,True)
+
+
+@menu_section
+def core_menu(node=None):
+    while True:
+        title('📦 Ядро Xray · '+console.node_label(node),section='core_menu',node=node)
+        menu('1. Текущая версия и подготовленные обновления\n2. Скачать и проверить точную версию без переключения\n3. Применить подготовленный бинарник\n4. Подтвердить после внешней проверки\n5. Отменить ещё не принятое обновление\n0. Назад · M. Главное меню')
+        print('Применение перезапускает Xray. Без подтверждения за 5 минут вернётся прежнее ядро.')
+        c=prompt()
+        if c=='0':return
+        if c=='1':rpc('core-status',node=node)
+        elif c=='2':rpc('core-prepare',{'version':field('Точная версия (например 26.11.9)')},node,True)
+        elif c in ('3','4','5'):
+            data=read_payload('core-status',node=node)
+            if data is None:continue
+            import time
+            stages=[r for r in data['stages'] if (c=='3' and r['state']=='prepared' and r['created']+86400>time.time()) or (c=='4' and r['state']=='awaiting_acceptance' and r['deadline']>time.time()) or (c=='5' and r['state'] in ('applying','awaiting_acceptance'))]
+            identifier=select_items('Доступные версии для этой операции',[{'id':r['id'],'label':r['version']+' · '+console.scalar(r['state'])} for r in stages])
+            if identifier is None:continue
+            params={'id':identifier}
+            if c=='4':
+                print('Подтверждайте следующий план только после проверки подключения и передачи данных с внешнего клиента.')
+                params['external_tested']=True
+            rpc({'3':'core-apply','4':'core-accept','5':'core-rollback'}[c],params,node,True)
+
+
+@menu_section
+def jobs_menu():
+    import management_jobs as jobs
+    while True:
+        title('📬 Центральные задания')
+        listing=jobs.listing()
+        print('Заданий: '+str(len(listing)))
+        pending=sum(r['state'] in ('prepared','queued','running','unknown') for r in listing)
+        print('Незавершённых: '+str(pending)+'. Для подробностей выберите задание.')
+        menu('1. Обновить список\n2. Сверить результат с журналом ноды\n3. Отменить ещё не начатое\n4. Подробности результата\n5. Отозвать доставку с неизвестным результатом\n0. Назад · M. Главное меню')
+        c=prompt()
+        if c=='0':return
+        if c in ('2','3','4','5'):
+            states={'2':('running','unknown'),'3':('prepared','queued'),'5':('running','unknown')}.get(c)
+            rows=[r for r in jobs.listing() if states is None or r['state'] in states]
+            identifier=select_items('Выберите задание',[{'id':r['id'],'label':r['node'].upper()+' · '+console.ACTION_NAMES.get(r['action'],r['action'])+' · '+console.scalar(r['state'])} for r in rows])
+            if identifier is None:continue
+            if c=='2':show(jobs.reconcile(identifier))
+            elif c=='3':
+                if confirm_operation('Отменить ещё не начатое задание'):
+                    jobs.cancel(identifier);print('✅ Задание отменено до запуска.')
+            elif c=='5':
+                print('Отмена возможна, только если нода подтвердит, что обработчик ещё не запускался.\nУже запущенная или неопределённая операция останется на проверке; повторного применения не будет.')
+                if confirm_operation('Отозвать доставку ещё не начатого задания'):show(jobs.cancel_delivery(identifier))
+            else:
+                row=next((x for x in jobs.listing() if x['id']==identifier),None)
+                if row:show(json.loads(row['result']) if row['result'] else {'state':row['state']})
+
+
+@menu_section
+def dns_settings_menu(node=None):
+    groups={
+        '1':('Источники DoH и резервы', [('1','1','Показать порядок и адреса'),('2','3','Изменить источник'),('3','4','Добавить DoH'),('4','5','Удалить DoH'),('5','6','Изменить порядок DoH')]),
+        '2':('Кеш', [('1','1','Показать кеш'),('2','2','Размер и TTL'),('3','7','Кеш отрицательных ответов')]),
+        '3':('Фильтры и журнал', [('1','1','Показать настройки'),('2','8','Фильтр рекламы'),('3','9','Российские домены'),('4','10','Уровень журнала')]),
+    }
+    group=None
+    while True:
+        title('🌐 OxiDNS · '+(groups[group][0] if group else console.node_label(node)),section='dns_settings_menu',node=node)
+        if group:
+            for position,_,label in groups[group][1]:menu(position+'. '+label)
+            menu('0. К настройкам OxiDNS · M. Главное меню')
+        else:
+            menu('1. 🌍 Источники DoH и резервы\n2. ⚙ Кеш\n3. 🛡 Фильтры и журнал\n4. 🔑 Ключи устройств\n5. 📋 Исключения и списки\n6. 🩺 Проверить DoH и DoT сейчас\n0. Назад · M. Главное меню')
+        c=prompt()
+        if c=='0':
+            if group:group=None;continue
+            return
+        if not group:
+            if c in groups:group=c;continue
+            if c=='4':doh_devices_menu(node)
+            elif c=='5':dns_rules_menu(node)
+            elif c=='6':rpc('dns-health-now',node=node)
+            continue
+        c=next((action for position,action,_ in groups[group][1] if c==position),None)
+        if c is None:continue
+        if c=='1':
+            data=read_payload('dns-settings',node=node)
+            if data is None:continue
+            if group=='1':
+                print('Основной порядок DoH:')
+                for position,tag in enumerate(data['doh_order'],1):
+                    source=next((r for r in data['sources'] if r['tag']==tag),None)
+                    print(str(position)+'. '+tag+' · '+(source['host'] if source else 'источник не найден'))
+                for protocol,label in (('tls','Резерв DoT'),('udp','Резерв DNS/53'),('tcp','Резерв DNS/53')):
+                    names=list(dict.fromkeys(r['tag'] for r in data['sources'] if r['protocol']==protocol))
+                    if names:print(label+': '+', '.join(names))
+            elif group=='2':
+                cache=data.get('cache') or {}
+                print('Размер: '+str(cache.get('size','неизвестно'))+' записей')
+                print('Положительный TTL: до '+str(cache.get('max_positive_ttl','неизвестно'))+' с')
+                print('Отрицательные ответы: '+('включены' if cache.get('cache_negative') else 'выключены'))
+                if cache.get('cache_negative'):print('Их TTL: до '+str(cache.get('max_negative_ttl','неизвестно'))+' с')
+            else:
+                print('Рекламный фильтр: '+('включён' if data.get('ads_filter') else 'выключен'))
+                print('Отдельный источник RU: '+('включён' if data.get('ru_selection') else 'выключен'))
+                print('Журнал: '+str((data.get('log') or {}).get('level','неизвестно')))
+        elif c=='2':
+            data=read_payload('dns-settings',node=node)
+            if data is None:continue
+            cache=data.get('cache') or {}
+            rpc('dns-cache',{'size':number('Записей в кеше (128–65536): ',cache.get('size')),'ttl':number('Максимальный TTL (30–86400 с): ',cache.get('max_positive_ttl'))},node,True)
+        elif c in ('3','4'):
+            data=read_payload('dns-settings',node=node)
+            if data is None:continue
+            sources=list({r['tag']:r for r in data['sources']}.values())
+            tag=select_items('Изменить источник',[{'id':r['tag'],'label':r['host']+' · '+r['protocol']+' · '+r['tag']} for r in sources]) if c=='3' else named_id('Название нового DoH-источника',[r['tag'] for r in sources])
+            if tag is None:continue
+            source=next((r for r in sources if r['tag']==tag),{})
+            primary=c=='4' or tag in data['doh_order']
+            address=field('Адрес DoH (https://)' if primary else 'Адрес резервного DNS (https://, tls://, udp://, tcp://)')
+            if primary and not address.startswith('https://'):
+                print('Основная цепочка использует DoH. DoT и обычный DNS изменяются в резервных источниках.');continue
+            rpc('dns-upstream' if c=='3' else 'dns-add-source',{'tag':tag,'address':address,'dial':field('IP для соединения с источником без DNS',source.get('dial'))},node,True)
+        elif c=='5':
+            data=read_payload('dns-settings',node=node)
+            if data is None:continue
+            if len(data['doh_order'])<=2:
+                print('Должны остаться хотя бы два DoH-источника. Сначала добавьте замену.');continue
+            sources=list({r['tag']:r for r in data['sources']}.values())
+            tag=select_items('Источник DoH для удаления',[{'id':r['tag'],'label':r['tag']+' · '+r['host']} for r in sources if r['tag'] in data['doh_order']])
+            if tag is not None:rpc('dns-remove-source',{'tag':tag},node,True)
+        elif c=='6':
+            data=read_payload('dns-settings',node=node)
+            if data is None:continue
+            order=order_items('Порядок источников DoH',[{'id':tag,'label':tag} for tag in data['doh_order']])
+            if order is not None:rpc('dns-source-order',{'order':order},node,True)
+        elif c=='7':
+            data=read_payload('dns-settings',node=node)
+            if data is None:continue
+            cache=data.get('cache') or {}
+            enabled=yes_no('Кешировать отрицательные ответы? да/нет',cache.get('cache_negative',False))
+            ttl=number('TTL отрицательных ответов (0–300 с): ',cache.get('max_negative_ttl',0)) if enabled else cache.get('max_negative_ttl',0)
+            rpc('dns-negative-cache',{'enabled':enabled,'ttl':ttl},node,True)
+        elif c in ('8','9'):
+            data=read_payload('dns-settings',node=node)
+            if data is None:continue
+            rpc('dns-ads-filter' if c=='8' else 'dns-ru-selection',{'enabled':yes_no('Включить? да/нет',data['ads_filter' if c=='8' else 'ru_selection'])},node,True)
+        elif c=='10':
+            level=select_items('Уровень журнала',[{'id':k,'label':v} for k,v in [('error','Ошибки'),('warn','Предупреждения'),('info','Информация'),('debug','Отладка')]])
+            if level:rpc('dns-log-level',{'level':level},node,True)
+
+
+@menu_section
+def dns_home_menu(node=None):
+    while True:
+        title('🌐 DNS · '+console.node_label(node),section='dns_home_menu',node=node)
+        print('Четыре независимые настройки: OxiDNS, DNS системы, DNS Xray и DNS в подписках.')
+        print('Изменение одного раздела не переключает остальные.')
+        menu('1. 🩺 Проверить DNS сейчас\n2. 🏠 OxiDNS: источники, фильтры, исключения\n3. 🖥 DNS системы этой ноды\n4. 🔀 DNS серверного Xray\n5. 📱 DNS подписок и мой доступ\n6. 📡 DNS устройств: DoH и DoT\n0. Назад · M. Главное меню')
+        c=prompt()
+        if c=='0':return
+        if c=='1':
+            for action,label in [('dns-health-now','OxiDNS, DoH и DoT'),('system-dns-probe','DNS системы')]:
+                result=read_payload(action,node=node)
+                if result is None:print('❌ '+label+' · проверка не получена')
+                else:
+                    ok=result.get('ok',bool(result.get('addresses')))
+                    print(('✅ ' if ok else '❌ ')+label+' · '+str(result.get('checked_at','время не получено')))
+                    if action=='dns-health-now':print('  DoH:', 'отвечает' if result.get('local_doh') else 'ошибка','· DoT:', 'отвечает' if result.get('dot_tls') else 'ошибка')
+        elif c=='2':dns_settings_menu(node)
+        elif c=='3':system_dns_menu(node)
+        elif c=='4':xray_dns_menu(node)
+        elif c=='5':
+            if node:
+                print('Подписки управляются на главной RU. Откройте там «Пользователи и подписки».')
+            else:client_dns_menu()
+        elif c=='6':doh_devices_menu(node)
+
+
+@menu_section
+def dns_rules_menu(node=None):
+    while True:
+        title('📋 DNS: исключения и списки · '+console.node_label(node),section='dns_rules_menu',node=node)
+        menu('1. Список исключений\n2. Проверить домен сейчас\n3. Добавить исключение\n4. Удалить исключение\n5. Обновить списки из установленной geosite\n0. Назад · M. Главное меню')
+        c=prompt()
+        if c=='0':return
+        if c=='1':rpc('dns-list',node=node)
+        elif c in ('2','3','4'):
+            if c=='4':
+                data=read_payload('dns-list',node=node)
+                if data is None:continue
+                domain=select_items('Удалить исключение',[{'id':d,'label':d} for d in data['exceptions']])
+                if domain is None:continue
+            else:domain=field('Домен')
+            rpc({'2':'dns-test','3':'dns-add','4':'dns-remove'}[c],{'domain':domain},node,c!='2')
+        elif c=='5':
+            print('Обновление использует установленный geosite; при изменении списков перезапустит OxiDNS. VPN-конфигурация не меняется.')
+            rpc('dns-rules-update',node=node,mutation=True)
+
+
+@menu_section
+def system_dns_menu(node=None):
+    while True:
+        title('🖥 Системный DNS · '+console.node_label(node),section='system_dns_menu',node=node)
+        menu('1. Текущие адреса и режим\n2. Локальный OxiDNS + два аварийных DNS\n3. Два публичных DNS без OxiDNS\n0. Назад · M. Главное меню')
+        c=prompt()
+        if c=='0':return
+        if c=='1':rpc('system-dns-status',node=node)
+        elif c in ('2','3'):
+            print('Резервные/публичные IP используют обычный DNS, порт 53.\nВ режиме OxiDNS основные внешние источники задаются в его меню.\nИзменится системный resolv.conf; при необходимости перезапустится OxiDNS.\nDNS внутри Xray и подписок не меняется. При отказе проверки — автоматический откат.')
+            servers=field('Два разных IP через пробел','1.1.1.1 8.8.8.8').split()
+            rpc('system-dns-set',{'mode':'own' if c=='2' else 'public','servers':servers},node,True)
+
+
+@menu_section
+def doh_devices_menu(node=None):
+    while True:
+        title('📡 DNS для устройств · '+console.node_label(node),section='doh_devices_menu',node=node)
+        print('DoH: личный URL с ключом, только для выбранной ноды.\nDoT: публичное имя без ключа, с ограничением частоты запросов.')
+        menu('1. DoH: выданные ключи\n2. DoH: выдать ключ устройству\n3. DoH: заменить ключ\n4. DoH: отозвать ключ\n5. DoH: показать личный URL\n6. DoT: имя сервера и проверка\n0. Назад · M. Главное меню')
+        c=prompt()
+        if c=='0':return
+        if c=='1':
+            data=read_payload('doh-devices',node=node)
+            if data is None:continue
+            identities=data['identities']
+            print('Защищённых ключей: '+str(sum(bool(r['protected']) for r in identities)))
+            own=[r['id'] for r in identities if r['independent_device'] and not r['protected']]
+            print('Отдельных устройств: '+str(len(own)))
+            for name in own:print('• '+name)
+            print('Личный ключ владельца: '+('есть, изменение запрещено' if any(r['id']=='owner' and r['protected'] for r in identities) else 'не найден на этой ноде'))
+        elif c in ('2','3','4'):
+            if c=='2':
+                data=read_payload('doh-devices',node=node)
+                if data is None:continue
+                identifier=named_id('Название устройства (например Домашний роутер)',[r['id'] for r in data['identities']],prefix='device_')
+            else:
+                data=read_payload('doh-devices',node=node)
+                if data is None:continue
+                identifier=select_items('Собственные устройства',[{'id':r['id'],'label':r['id']} for r in data['identities'] if r['independent_device'] and not r['protected']])
+                if identifier is None:continue
+            if c in ('3','4'):print('Сохранённый на устройстве URL перестанет работать после подтверждения.')
+            rpc('doh-device-'+{'2':'issue','3':'rotate','4':'revoke'}[c],{'id':identifier},node,True)
+        elif c=='5':
+            data=read_payload('doh-devices',node=node)
+            if data is None:continue
+            identifier=select_items('Собственные устройства',[{'id':r['id'],'label':r['id']} for r in data['identities'] if r['independent_device'] and not r['protected']])
+            if identifier is not None:reveal_service_access('doh-device',identifier,node)
+        elif c=='6':
+            identity=read_payload('node-identity',node=node)
+            if identity is None:continue
+            health=read_payload('dns-health-now',node=node)
+            print('DoT для этой ноды: '+identity.get('dns_host',identity['address'])+' · порт 853')
+            print('На Android: «Частный DNS» → имя сервера. В роутере: DNS-over-TLS → имя и порт.')
+            print('Отдельные ключи для DoT не выдаются; доступ публичный, с лимитом запросов.')
+            if health is not None:
+                print('Проверено: '+str(health.get('checked_at','время не получено')))
+                print('DoT: '+('отвечает' if health.get('dot_tls') else 'ошибка проверки'))
+
+
+
+@menu_section
+def routing_menu(node=None):
+    while True:
+        title('🔀 Серверные маршруты · '+console.node_label(node),section='routing_menu',node=node)
+        menu('1. Все правила\n2. Поиск домена/IP\n3. Добавить своё доменное правило\n4. Удалить своё правило\n5. YouTube в каскадах: текущий маршрут\n6. Общий маршрут YouTube\n7. YouTube для одного каскада\n0. Назад · M. Главное меню')
+        print('Применение требует перезапуска Xray. Правила клиента в подписке этим разделом не меняются.')
+        c=prompt()
+        if c=='0':return
+        if c in ('1','2'):
+            from report_cards import routing
+            routing(sys.modules[__name__],node,prompt('Поиск: ') if c=='2' else '')
+        elif c=='3':
+            print('Правило сохраняет системные ограничения и исключения собственных доменов.')
+            domains=prompt('Домены через пробел (0 — назад): ').split()
+            if not domains or domains==['0']:continue
+            target=select_items('Куда направлять эти домены',[{'id':'direct','label':'➡ Напрямую с этой ноды'}, {'id':'block','label':'⛔ Заблокировать на этой ноде'}])
+            if target is None:continue
+            import secrets
+            rpc('routing-add',{'id':'rule-'+secrets.token_hex(6),'domains':domains,'target':target},node,True)
+        elif c=='4':
+            data=read_payload('routing-list',{'search':''},node)
+            if data is None:continue
+            identifier=select_items('Свои доменные правила',[{'id':r['id'].removeprefix('dkbox-custom-'),'label':', '.join(r['domain'])+' → '+str(r['destination'])} for r in data if r['custom']])
+            if identifier is not None:rpc('routing-remove',{'id':identifier},node,True)
+        elif c=='5':rpc('youtube-status',node=node)
+        elif c=='6':
+            print('Только входная RU. Прямые подключения сохраняют свой маршрут; ограничения и пользовательские исключения не снимаются.')
+            mode=prompt('1 — через RU; 2 — через следующую ноду; 0 — отмена: ')
+            if mode not in ('1','2'):continue
+            params={'mode':'ru' if mode=='1' else 'relay'}
+            result=rpc('youtube-plan',params,node)
+            if result and result.get('ok'):rpc('youtube-set',params,node,True)
+        elif c=='7':
+            status=read_payload('youtube-status',node=node)
+            if not status or not status.get('supported'):
+                print('Индивидуальные маршруты доступны на входной RU после проверки её правил.');continue
+            catalog=read_payload('users-catalog',node=node)
+            names={p['id']:p['title'] for p in (catalog or {}).get('profiles',[])} if isinstance(catalog,dict) else {}
+            modes={'ru':'через RU','relay':'через конечную ноду','inherit':'по общему правилу'}
+            rows=status['cascades']
+            selected=select_items('YouTube · выбрать каскад',[{'id':r['id'],'label':names.get(r['profile_id'],r['id'])+' · '+modes[r['override']]} for r in rows])
+            if selected is None:continue
+            row=next(r for r in rows if r['id']==selected)
+            print('Сейчас: '+modes[row['override']]+'; фактически: '+modes[row['effective']]+'.')
+            mode=select_items('Куда направлять YouTube только в этом каскаде',[
+                {'id':'inherit','label':'↩ Как в общем режиме'},
+                {'id':'ru','label':'🇷🇺 Через входную RU'},
+                {'id':'relay','label':'➡ Через конечную ноду'}])
+            if mode is None:continue
+            params={'cascade':selected,'mode':mode}
+            plan=rpc('youtube-cascade-plan',params,node)
+            if plan and plan.get('ok'):rpc('youtube-cascade-set',params,node,True)
+
+
+@menu_section
+def maintenance_menu(node=None):
+    while True:
+        title('🔧 Обслуживание · '+console.node_label(node),section='maintenance_menu',node=node)
+        menu('1. Проверить и перечитать Nginx\n2. Проверить и перезапустить Xray\n3. Проверить и перезапустить OxiDNS\n4. Проверить и перезапустить подписки\n5. Версия и источники геобаз\n6. Обновить геобазы\n7. Результаты обслуживания\n8. Диагностика ноды сейчас\n9. Ход и результат установки\n10. Настройки: история и восстановление\n0. Назад · M. Главное меню')
+        c=prompt()
+        if c=='0':return
+        if c in ('1','2','3','4'):
+            action={'1':'nginx-reload','2':'xray-restart','3':'dns-restart','4':'subscription-restart'}[c]
+            result=rpc('maintenance-plan',{'action':action},node)
+            if not result or not result.get('ok'):continue
+            plan=json.loads(result['output'])
+            rpc('maintenance-apply',{'action':action,'stamp':plan['stamp']},node,True)
+        elif c=='5':
+            data=read_payload('geodata-status',node=node)
+            if data is None:continue
+            print('Версия на диске:',data['version'] or 'не установлена')
+            for source in data['sources']:print(' ·',source['source'],source['release'],source['file'])
+            print('Ядро загружает файлы при запуске. Номер на диске сам по себе не доказывает версию в памяти.')
+            if data['pending']:print('⚠ Есть незавершённое переключение. Требуется восстановление; новые изменения заблокированы.')
+        elif c=='6':
+            print('Загрузка двух проверяемых источников, проверка ядром и сохранение прежней пары файлов. При новой версии Xray будет перезапущен; ошибка запуска возвращает прежнюю пару, аварийное завершение страхует таймер.')
+            rpc('geodata-update',node=node,mutation=True)
+        elif c=='7':rpc('maintenance-status',node=node)
+        elif c=='8':rpc('node-health',node=node)
+        elif c=='9':rpc('install-status',node=node)
+        elif c=='10':config_recovery_menu(node)
+
+
+@menu_section
+def config_recovery_menu(node=None):
+    while True:
+        title('🛟 Настройки Xray/DNS · восстановление')
+        data=read_payload('config-history',node=node)
+        if data is None:return
+        states={'prepared':'Требуется восстановление','committed':'Применено и проверено','rolled_back':'Прежнее состояние восстановлено'}
+        print('Операций: '+str(len(data))+' · требуют восстановления: '+str(sum(r['state']=='prepared' for r in data)))
+        if not data:print('Операций настройки ещё нет.')
+        menu('1. Восстановить незавершённое изменение\n2. История настроек\n0. Назад · M. Главное меню')
+        c=prompt()
+        if c=='0':return
+        if c=='2':
+            from report_cards import browse
+            browse(sys.modules[__name__],data,'История настроек');continue
+        if c!='1':continue
+        token=select_items('Выберите незавершённое изменение',[{'id':r['id'],'label':r['kind']+' · '+r['id']} for r in data if r['state']=='prepared'])
+        if token is None:continue
+        print('Проверяется резервная копия и возвращается прежняя конфигурация выбранной службы. Служба будет перезапущена. Внешние изменения не затираются.')
+        rpc('config-recover',{'transaction':token},node,True)
+
+
+@menu_section
+def system_menu(node=None):
+    while True:
+        title('🖥 Система и диагностика · '+console.node_label(node),section='system_menu',node=node)
+        menu('1. 🖥 CPU и память\n2. 💽 Диски\n3. 🌐 Сетевые интерфейсы\n4. ⚙ Службы\n5. 📋 Журнал службы\n6. Проверить Nginx\n7. 🔒 Сертификаты\n8. Канал центрального управления\n9. Диагностика ноды сейчас\n10. Обслуживание служб и геобаз\n11. Ход и результат установки\n12. 📦 Установить дополнительные сервисы\n13. 🌐 Межсерверные пути · отказы и восстановление\n0. Назад · M. Главное меню')
+        c=prompt()
+        if c=='0':return
+        sections={'1':'resources','2':'disks','3':'network','6':'nginx','7':'certificates'}
+        if c in sections:
+            from system_menu import view
+            view(sys.modules[__name__],sections[c],node)
+        elif c=='4':rpc('services',node=node)
+        elif c=='13':
+            from link_monitor_menu import view
+            view(sys.modules[__name__],node)
+        elif c=='9':rpc('node-health',node=node)
+        elif c=='10':maintenance_menu(node)
+        elif c=='11':rpc('install-status',node=node)
+        elif c=='12':
+            from service_install_menu import view
+            view(sys.modules[__name__],node)
+        elif c=='8':
+            if node:rpc('node-identity',node=node)
+            else:run_visible(['python3','/opt/dkbox2/scripts/manage-peers.py'])
+        elif c=='5':
+            service=select_items('Журнал службы',[{'id':name,'label':name} for name in SERVICES])
+            if service:rpc('journal',{'service':service},node)
+
+
+@menu_section
+def subscriber_dns_menu():
+    while True:
+        title('🔑 Личный DNS-доступ · главная нода',section='subscriber_dns_menu')
+        print('Здесь управляются только новые личные DoH-ключи. Ключ владельца защищён.')
+        menu('1. Действующие доступы\n2. Выдать новый ключ\n3. Проверить доступ сейчас\n4. Отозвать выданный ключ\n5. Восстановить незавершённое\n6. История отозванных и отменённых\n0. Назад · M. Главное меню')
+        c=prompt()
+        if c=='0':return
+        if c in ('1','6'):
+            state=read_payload('subscriber-dns-status')
+            if state is None:continue
+            terminal=('revoked','rolled_back')
+            rows=[r for r in state['subscriber_dns'] if (r['state'] in terminal)==(c=='6')]
+            if not rows:print('Действующих новых ключей нет.' if c=='1' else 'История отзывов пуста.')
+            else:
+                users=read_payload('users-list') or []
+                names={u['id']:u['name'] for u in users}
+                for r in rows:print('• '+names.get(r['user'],r['user'])+' · '+{'committed':'доступен','revoked':'отозван ранее','rolled_back':'выдача отменена'}.get(r['state'],'требует проверки')+' · '+', '.join(n.upper() for n in r['nodes']))
+            if c=='1':print('Прежние ключи владельца и пользователей показаны в их подписках; здесь они не отзываются.')
+            continue
+        if c=='2':
+            users=read_payload('users-list')
+            if users is None:continue
+            user=select_items('Отключённые пользователи',[{'id':u['id'],'label':u['name']} for u in users if not u['enabled'] and u.get('role')!='owner'])
+            if user is None:continue
+            inventory=read_payload('client-dns-nodes')
+            if inventory is None:continue
+            nodes=select_items('DNS-ноды',[{'id':n['id'],'label':n['id'].upper()+' · '+n['host']} for n in inventory['nodes'] if not n.get('unavailable')],True)
+            if not nodes:continue
+            params={'user':user,'nodes':nodes}
+            plan=rpc('subscriber-dns-plan',params)
+            if plan and plan.get('ok'):
+                print('Будет плавно перечитана таблица доступа Nginx. После выдачи выберите режим в «DNS в подписках».')
+                rpc('subscriber-dns-issue',params,mutation=True)
+            continue
+        if c in ('3','4','5'):
+            state=read_payload('subscriber-dns-status')
+            if state is None:continue
+            allowed={'3':('committed',),'4':('committed',),'5':('recovery_needed','recovering','publishing','preparing')}
+            users=read_payload('users-list') or []
+            names={u['id']:u['name'] for u in users}
+            rows=[{'id':r['operation'],'label':names.get(r['user'],r['user'])+' · '+', '.join(n.upper() for n in r['nodes'])} for r in state['subscriber_dns'] if r['state'] in allowed[c]]
+            if not rows:print('Подходящих действующих операций нет. История находится в отдельном пункте.');continue
+            op=select_items('Личный DNS-доступ',rows)
+            if op is not None:rpc('subscriber-dns-'+{'3':'verify','4':'revoke','5':'recover'}[c],{'operation':op},mutation=c!='3')
+
+
+@menu_section
+def client_dns_menu(selected_user=None):
+    while True:
+        title('📱 DNS в подписках'+(' · '+selected_user['name'] if selected_user else ''),section='client_dns_menu')
+        print('Это DNS внутри VPN-подписки. DNS системы, Xray и OxiDNS на нодах меняются отдельно.')
+        menu('1. Мой DNS и текущие правила подписок\n2. Изменить DNS подписки\n3. Вернуть базовый режим\n4. Подтвердить проверку на телефоне\n5. Откатить ожидающее изменение\n6. Личные DoH-ключи пользователей\n0. Назад · M. Главное меню')
+        c=prompt()
+        if c=='0':return
+        if c=='6':subscriber_dns_menu();continue
+        if c=='1':
+            state=read_payload('client-dns-status')
+            if state is None:continue
+            user=('owner' if selected_user.get('role')=='owner' else selected_user['id']) if selected_user else 'owner'
+            from dns_policy import key_for
+            policy=state.get('overrides',{}).get(user,state.get('default'))
+            print('Подписка:',selected_user['name'] if selected_user else 'владельца')
+            print('Режим:',('свои DNS-ноды → публичные резервы' if policy['mode']=='own' else 'публичные DoH') if policy else 'базовый режим; прежние правила сохранены')
+            if policy:print('Источники:',', '.join((n['host'] if isinstance(n,dict) else n) for n in (policy.get('nodes',[]) if policy['mode']=='own' else policy.get('providers',[]))))
+            print('Личный DoH-ключ:', 'есть; значение скрыто' if key_for(user) else 'не найден в реестре подписки')
+            if user=='owner':
+                for target in ('ru','fi','de','nl'):
+                    inventory=read_payload('doh-devices',node=target if target!='ru' else None)
+                    if inventory is None:print('• '+target.upper()+' · состояние не получено');continue
+                    present=any(r['id']=='owner' and r['protected'] for r in inventory['identities'])
+                    print('• '+target.upper()+' · '+('ключ владельца установлен' if present else 'ключ владельца не найден'))
+                print('Это проверка наличия ключа. Для ответа DoH нажмите «Проверить DNS сейчас» на соответствующей ноде.')
+            print('Ожидают проверки:',len(state.get('pending',[])))
+            print('Direct и обход приложений этим меню не меняются.')
+            continue
+        if c in ('4','5'):
+            state=read_payload('client-dns-status')
+            if state is None:continue
+            token=select_items('Ожидающие операции',[{'id':t['id'],'label':t['user']+' · '+t['state']} for t in state['pending']])
+            if token is None:continue
+            params={'transaction':token}
+            if c=='4':
+                print('Подтверждайте следующий план только после обновления подписки на устройстве и проверки DNS и Direct.')
+                params['external_tested']=True
+            rpc('client-dns-accept' if c=='4' else 'client-dns-rollback',params,mutation=True);continue
+        if c not in ('2','3'):continue
+        users=read_payload('users-list')
+        if users is None:continue
+        user=('owner' if selected_user.get('role')=='owner' else selected_user['id']) if selected_user else select_items('Выберите подписку',[{'id':'owner' if u.get('role')=='owner' else u['id'],'label':u['name']} for u in users])
+        if user is None:continue
+        if c=='3':rpc('client-dns-reset',{'user':user},mutation=True);continue
+        mode=prompt('1 — свои ноды с резервами; 2 — публичные DoH: ')
+        if mode not in ('1','2'):continue
+        nodes=[]
+        if mode=='1':
+            inventory=read_payload('client-dns-nodes')
+            if inventory is None:continue
+            nodes=select_items('DNS-ноды, ключ пользователя проверяется перед применением',[{'id':n['id'],'label':n['id'].upper()+' · '+n['host']} for n in inventory['nodes'] if not n.get('unavailable')],True)
+            if nodes is None:continue
+            ordered=order_items('Порядок своих DNS-нод',[{'id':n,'label':console.node_label(n)} for n in nodes])
+            if ordered is None:continue
+            nodes=ordered
+        providers=choose_providers()
+        if providers is None:continue
+        params={'user':user,'mode':'own' if mode=='1' else 'public','nodes':nodes,'providers':providers,'timeout_ms':number('Таймаут одного источника, мс [2000]: ','2000')}
+        result=rpc('client-dns-plan',params)
+        if not result or not result.get('ok'):continue
+        print('Применение перезапустит только выдачу подписок. Xray и ключи не меняются. После обновления клиента подтвердите проверку за 5 минут, иначе откат.')
+        rpc('client-dns-set',params,mutation=True)
+
+
+def create_user_wizard():
+    from user_onboarding_menu import create
+    return create(sys.modules[__name__])
+
+
+def delete_user_wizard(user):
+    from user_removal import menu as remove
+    return remove(sys.modules[__name__],user)
+
+
+
+def assign_user(user):
+    import assignment_menu
+    catalog=read_payload('users-catalog')
+    if catalog is None:return
+    if user.get('role')=='owner':
+        print('Назначения владельца защищены от изменения.');return
+    profiles=assignment_menu.edit(sys.modules[__name__],user['name'],catalog['profiles'],user['profiles'])
+    if profiles is None:return
+    # Do not silently overwrite an operator's concurrent assignment/access edit.
+    latest=read_payload('users-list')
+    if latest is None:return
+    current=next((r for r in latest if r['id']==user['id']),None)
+    if current is None or set(current['profiles'])!=set(user['profiles']) or current['enabled']!=user['enabled'] or current.get('role')=='owner':
+        print('Назначения или доступ уже изменились. Откройте карточку заново; этот план не применён.');return
+    if user['enabled']:print('Применение может перезапустить Xray. Прежние назначения сохраняются для восстановления.')
+    rpc('users-assign',{'id':user['id'],'profiles':profiles},mutation=True)
+
+
+@menu_section
+def user_card_menu(identifier):
+    while True:
+        data=read_payload('users-list')
+        if data is None:return
+        user=next((u for u in data if u['id']==identifier),None)
+        if user is None:print('Пользователь больше не существует.');return
+        owner=user.get('role')=='owner'
+        import user_access
+        access_state=user_access.existing(identifier) if not owner else None
+        frozen=bool(access_state and access_state['state']!='prepared')
+        title('👤 Пользователь • '+user['name'])
+        if frozen:print('⏸ Общая приостановка · откройте «Все услуги» для проверки и возврата')
+        print('🟢 VPN включён' if user['enabled'] else '⚪ VPN отключён' if user['profiles'] else 'VPN не выдан')
+        if user['enabled'] or user['profiles']:
+            catalog=read_payload('users-catalog')
+            names={r['id']:r['title'] for r in (catalog or {}).get('display_profiles',(catalog or {}).get('profiles',[]))} if isinstance(catalog,dict) else {}
+            print('Подключений: '+str(len(user['profiles']))+' назначено из '+str(len(names)))
+            dns=read_payload('client-dns-status')
+            if isinstance(dns,dict):
+                policy=dns.get('overrides',{}).get('owner' if owner else user['id'],dns.get('default'))
+                print('DNS: '+(('свои ноды' if policy['mode']=='own' else 'публичные источники')+' · '+' → '.join(policy['providers']) if policy else 'базовый режим подписки'))
+            else:print('DNS: состояние не получено')
+            print('Лимиты: механизм контроля ещё не перенесён.')
+        import user_services_menu
+        for line in user_services_menu.summary(sys.modules[__name__],identifier):print(line)
+        print('')
+        if owner:print('🔐 Ключи и назначения владельца защищены.')
+        menu('1. 🔐 Все ссылки, коды и пароли')
+        if user['profiles'] or owner:menu('2. 🔗 Назначенные подключения')
+        if not owner and not frozen:
+            menu('3. 🔀 '+('Изменить подключения VPN' if user['profiles'] else 'Назначить подключения VPN'))
+            if user['profiles']:menu('4. '+('🔒 Отключить VPN' if user['enabled'] else '🟢 Включить VPN'))
+            menu('5. ✏️ Изменить имя')
+            if user['profiles']:menu('6. 🔄 Заменить ссылку подписки')
+            if not user['enabled']:menu('7. 🗑️ Удалить отключённого пользователя')
+        if user['profiles'] or owner:menu('8. 🌐 DNS этой подписки')
+        menu('9. 🎛 Личные услуги: выдать, продлить, показать доступ')
+        if not owner: menu('10. ⏸ Все услуги: приостановить или вернуть')
+        menu('0. Назад · M. Главное меню')
+        c=prompt()
+        if c=='0':return
+        if c=='1':user_services_menu.access(sys.modules[__name__],user)
+        elif c=='2':
+            catalog=read_payload('users-catalog')
+            if catalog is None:continue
+            names={p['id']:p['title'] for p in catalog['profiles']}
+            if not user['profiles']:print('Подключения ещё не назначены.')
+            for profile in user['profiles']:print('• '+names.get(profile,profile))
+        elif c=='8':client_dns_menu(selected_user=user)
+        elif c=='9':user_services_menu.menu(sys.modules[__name__],user)
+        elif c=='10' and not owner:
+            import user_access
+            user_access.menu(sys.modules[__name__],user)
+        elif owner:print('У владельца доступны просмотр назначений и личной ссылки.')
+        elif frozen:print('Откройте «Все услуги»: сначала завершите возврат или проверку.')
+        elif c=='3':assign_user(user)
+        elif c=='4':rpc('users-disable' if user['enabled'] else 'users-enable',{'id':identifier},mutation=True)
+        elif c=='5':
+            name=prompt('Новое имя (0 — отмена): ')
+            if name!='0':rpc('users-rename',{'id':identifier,'name':name},mutation=True)
+        elif c=='6':
+            print('Прежняя ссылка перестанет обновляться. Уже выданные подключения не отзываются этой операцией.')
+            rpc('users-rotate-link',{'id':identifier},mutation=True)
+        elif c=='7' and not user['enabled']:
+            if delete_user_wizard(user):return
+
+
+@menu_section
+def user_list_menu():
+    while True:
+        users=read_payload('users-list')
+        if users is None:return
+        selected=select_items('👥 Выберите пользователя',[{'id':u['id'],'label':('🟢 ' if u['enabled'] else '⚪ ')+u['name']+' · '+str(len(u['profiles']))+' подключений'} for u in users])
+        if selected is None:return
+        user_card_menu(selected)
+
+
+@menu_section
+def users_menu():
+    role=json.loads(Path('/etc/dkbox2/management.json').read_text())
+    if role.get('role')!='primary':
+        print('Пользователи управляются на главной ноде: '+role.get('primary','не указана'));return
+    from original_menu_bridge import users
+    return users()
+
+
+
+@menu_section
+def history_menu(node=None):
+    from report_cards import history
+    return history(sys.modules[__name__],node)
+
+
+@menu_section
+def warp_menu(node=None):
+    from warp_menu import view
+    return view(sys.modules[__name__],node)
+
+@menu_section
+def cascades_menu():
+    import cascade_menu
+    return cascade_menu.view(sys.modules[__name__])
+
+def main(dns_menu,xray_menu):
+    p=Path('/etc/dkbox2/management.json');role=json.loads(p.read_text()) if p.exists() else {}
+    while True:
+        title('🧰 DKBOX 2.0 · '+{'ru':'🇷🇺','fi':'🇫🇮','de':'🇩🇪','nl':'🇳🇱'}.get(role.get('node'),'🌐')+' '+role.get('node','?').upper()+' · '+('главная' if role.get('role')=='primary' else 'нода'),root=True,section='main')
+        # Keep the original DKBOX subjects/order; handlers target native Xray.
+        actions=[('🔌 Подключения VLESS',vpn_menu)]
+        if role.get('role')=='primary':actions += [('🌍 Ноды',central_menu),('🔀 Каскады',cascades_menu),('👥 Пользователи и подписки',users_menu)]
+        if Path('/etc/dkbox2-mtproto/registry.json').is_file():actions.append(('✈ Telegram MTProto',mtproto_menu))
+        actions.append(('📺 Lampac',lampac_menu))
+        if Path('/etc/dkbox2-torrserver/registry.json').is_file():actions.append(('🎬 Отдельный TorrServer',standalone_ts_menu))
+        actions += [('☁ WARP',warp_menu),('🧭 Правила маршрутизации этой ноды',routing_menu),('🌐 DNS • состояние и проверки',dns_home_menu),('🛡️ DKBOX Guard',guard_menu),
+            ('📊 Состояние и службы ноды',system_menu),('🩺 Проверить ноду',lambda:rpc('node-health')),
+            ('💾 Резервные копии и восстановление',backup_menu),('🛠 Обслуживание служб',maintenance_menu),
+            ('⬆ Обновления Xray',core_menu),('📋 История операций',history_menu)]
+        if role.get('role')=='primary':actions.append(('📬 Центральные задания',jobs_menu))
+        for index,(label,_) in enumerate(actions,1):menu(str(index)+'. '+label)
+        menu('0. Выход · M. Главное меню')
+        try:
+            c=prompt()
+            if c=='0':return
+            if c.isdigit() and 1<=int(c)<=len(actions):actions[int(c)-1][1]()
+            else:print('Неизвестный пункт')
+        except (MainMenu,RefreshSection):continue
+        except (EOFError,KeyboardInterrupt):print('\nВыход');return
+        except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as error:print('❌ Операция не завершена:',error)

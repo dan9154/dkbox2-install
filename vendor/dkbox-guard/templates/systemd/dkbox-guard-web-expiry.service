@@ -1,0 +1,17 @@
+[Unit]
+Description=Expire Guard-owned Nginx bans independently of event collection
+After=nginx.service
+ConditionPathExists=/etc/nginx/dkbox-web-guard/managed.json
+ConditionPathExists=/usr/local/sbin/dkbox-nginx-ban.py
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/sbin/dkbox-nginx-ban.py refresh
+User=root
+Group=root
+TimeoutStartSec=100
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full
+ReadWritePaths=/etc/nginx/dkbox-web-guard

@@ -1,0 +1,11 @@
+[Unit]
+Description=Recover unconfirmed scoped manual bans
+After=fail2ban.service
+ConditionPathIsDirectory=/var/lib/dkbox-guard/manual-ban-transactions
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/dkbox-guard/guard-manual-ban.py recover
+User=root
+UMask=0077
+TimeoutStartSec=120

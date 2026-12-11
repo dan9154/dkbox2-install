@@ -1,0 +1,14 @@
+#!/bin/sh
+if [ "${1:-}" = ui ]; then
+    shift
+    exec python3 /usr/local/lib/dkbox-guard/dkbox-guard-ui.py --guard-standalone "$@"
+fi
+if [ "${1:-}" = ssh-port ]; then
+    shift
+    exec python3 /usr/local/lib/dkbox-guard/guard-ssh-port.py "$@"
+fi
+if [ "${1:-}" = activate-standard ]; then
+    shift
+    exec python3 /usr/local/lib/dkbox-guard/guard-standard-activate.py "$@"
+fi
+exec python3 /usr/local/lib/dkbox-guard/dkbox-guard.py "$@"

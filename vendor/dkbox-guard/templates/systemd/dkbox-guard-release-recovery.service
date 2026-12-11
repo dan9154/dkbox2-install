@@ -1,0 +1,17 @@
+[Unit]
+Description=Recover unfinished DKBOX Guard releases
+After=fail2ban.service
+ConditionPathIsDirectory=/var/lib/dkbox-guard/release-rollback
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/dkbox-guard/guard-release-rollback.py --recover-pending
+User=root
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/dkbox-guard
+RestrictAddressFamilies=AF_UNIX
+TimeoutStartSec=120

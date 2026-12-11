@@ -1,0 +1,12 @@
+[Unit]
+Description=Refresh DKBOX Guard lists every day
+
+[Timer]
+OnCalendar=*-*-* 03:35:00
+RandomizedDelaySec=30min
+AccuracySec=1min
+Persistent=true
+Unit=dkbox-guard-update.service
+
+[Install]
+WantedBy=timers.target

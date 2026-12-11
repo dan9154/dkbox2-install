@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "outer_mode": "ipv4-only",
+  "ipv4_endpoints": ["162.159.192.1:500", "162.159.192.1:2408"],
+  "ipv6_endpoints": ["[2606:4700:d0::a29f:c001]:2408"],
+  "cpu_quota_percent": 40
+}

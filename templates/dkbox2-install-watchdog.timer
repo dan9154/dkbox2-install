@@ -1,0 +1,11 @@
+[Unit]
+Description=Check unaccepted fresh DKBOX installation independently of transient timers
+
+[Timer]
+OnBootSec=15s
+OnUnitActiveSec=30s
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

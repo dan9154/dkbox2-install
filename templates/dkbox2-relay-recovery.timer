@@ -1,0 +1,11 @@
+[Unit]
+Description=Check unfinished DKBOX cascade operations
+
+[Timer]
+OnBootSec=75s
+OnCalendar=*-*-* *:*:50
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

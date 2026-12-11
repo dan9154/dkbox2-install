@@ -1,0 +1,15 @@
+[dkbox-nginx-scanner]
+enabled = true
+port = http,https
+filter = dkbox-nginx-scanner
+logpath = /var/log/nginx/dkbox-scanners.log
+backend = auto
+maxretry = 3
+findtime = 15m
+bantime = 1d
+bantime.increment = true
+bantime.multipliers = 1 7 30
+bantime.maxtime = 30d
+banaction = dkbox-nginx-only
+action = dkbox-nginx-only
+ignoreip = 127.0.0.0/8 ::1

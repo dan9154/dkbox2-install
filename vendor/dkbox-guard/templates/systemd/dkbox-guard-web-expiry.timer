@@ -1,0 +1,11 @@
+[Unit]
+Description=Check Guard-owned web-ban deadlines every 30 seconds
+
+[Timer]
+OnBootSec=15s
+OnUnitActiveSec=30s
+AccuracySec=1s
+Unit=dkbox-guard-web-expiry.service
+
+[Install]
+WantedBy=timers.target

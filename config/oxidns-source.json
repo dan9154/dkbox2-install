@@ -1,0 +1,14 @@
+{
+  "release": "v1.7.1",
+  "repository": "https://github.com/svenshi/oxidns",
+  "assets": {
+    "amd64": {
+      "url": "https://github.com/svenshi/oxidns/releases/download/v1.7.1/oxidns-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "24ca4c18781db220901542524279cc9fe8ec3a298a8d7c284c80e6c873a71341"
+    },
+    "arm64": {
+      "url": "https://github.com/svenshi/oxidns/releases/download/v1.7.1/oxidns-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "bb18f32821fb6b18541195e3e43e20b162a7fe70a6b49719a7bfb9036b74fd39"
+    }
+  }
+}

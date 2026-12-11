@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Install the native-Xray management layer on an existing DKBOX2 node.
+
+No Xray/3x-ui installation or production user changes. Guard first enters observe.
+"""
+import argparse
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT=Path(__file__).resolve().parents[1]
+
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument('--apply',action='store_true')
+    parser.add_argument('--role',choices=['primary','secondary'])
+    parser.add_argument('--primary',help='Management primary node ID')
+    args=parser.parse_args()
+    node=json.loads((ROOT/'config/node.json').read_text())
+    if Path('/etc/x-ui/x-ui.db').exists():raise RuntimeError('Refusing installation over 3x-ui')
+    existing=Path('/etc/dkbox2/management.json')
+    if not existing.exists() and (not args.role or not args.primary):
+        raise ValueError('New management installation requires explicit --role and --primary')
+    settings=json.loads(existing.read_text()) if existing.exists() else {'schema':1,'node':node['node'],'role':args.role,'primary':args.primary,'backend':'native-xray'}
+    if args.role:settings['role']=args.role
+    if args.primary:
+        import re
+        if not re.fullmatch('[a-z][a-z0-9-]{0,20}',args.primary):raise ValueError('Invalid primary ID')
+        settings['primary']=args.primary
+    source=ROOT/'vendor/dkbox-guard/scripts/install-dkbox-guard.py'
+    spec=importlib.util.spec_from_file_location('guard_install',source)
+    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+    policy=json.loads((ROOT/'vendor/dkbox-guard/inventory/guardian-policy.standalone.example.json').read_text())
+    policy['node']={'id':node['node'],'role':'standalone'}
+    # Local Guard autonomy is independent of the management primary role.
+    with tempfile.TemporaryDirectory() as temp:
+        candidate=Path(temp)/'policy.json';candidate.write_text(json.dumps(policy))
+        plan=module.plan('standalone',candidate,False)
+        if not args.apply:
+            print(json.dumps({'management':settings,'guard':plan},ensure_ascii=False));return
+        if os.geteuid()!=0:raise PermissionError('root required')
+        # replace_policy=False preserves the installed policy and rule settings.
+        # Run the vendor's checked runtime upgrade even when policy exists;
+        # skipping it leaves old handlers/UI behind after a repository update.
+        result=module.install(plan)
+    target=Path('/etc/dkbox2');target.mkdir(exist_ok=True)
+    (target/'management.json').write_text(json.dumps(settings,indent=2)+'\n')
+    subprocess.run([sys.executable,str(ROOT/'scripts/install-link-monitor.py')],check=True)
+    launcher=Path('/usr/local/bin/dkbox2')
+    if launcher.exists() and not launcher.with_suffix('.before-management').exists():shutil.copy2(launcher,launcher.with_suffix('.before-management'))
+    launcher.write_text('#!/bin/sh\nexec python3 /opt/dkbox2/scripts/dkbox2-menu.py "$@"\n');launcher.chmod(0o755)
+    for suffix in ('.service','.timer'):
+        name='dkbox2-warp-reserve-health'+suffix
+        shutil.copyfile(ROOT/'templates'/name,Path('/etc/systemd/system')/name)
+    subprocess.run(['systemctl','daemon-reload'],check=True,capture_output=True)
+    subprocess.run(['systemctl','enable','--now','dkbox2-warp-reserve-health.timer'],check=True,capture_output=True)
+    if settings['role']=='primary':
+        for name in ('dkbox2-management-jobs.service','dkbox2-management-jobs.timer'):
+            shutil.copyfile(ROOT/'templates'/name,Path('/etc/systemd/system')/name)
+        subprocess.run(['systemctl','daemon-reload'],check=True)
+        subprocess.run(['systemctl','enable','--now','dkbox2-management-jobs.timer'],check=True)
+    for name in ('dkbox2-subscriber-dns-recovery.service','dkbox2-subscriber-dns-recovery.timer'):
+        shutil.copyfile(ROOT/'templates'/name,Path('/etc/systemd/system')/name)
+    subprocess.run(['systemctl','daemon-reload'],check=True)
+    subprocess.run(['systemctl','enable','--now','dkbox2-subscriber-dns-recovery.timer'],check=True)
+    for name in ('dkbox2-connections-recovery.service','dkbox2-connections-recovery.timer'):
+        shutil.copyfile(ROOT/'templates'/name,Path('/etc/systemd/system')/name)
+    subprocess.run(['systemctl','daemon-reload'],check=True)
+    subprocess.run(['systemctl','enable','--now','dkbox2-connections-recovery.timer'],check=True)
+    for name in ('dkbox2-config-recovery.service','dkbox2-config-recovery.timer'):
+        shutil.copyfile(ROOT/'templates'/name,Path('/etc/systemd/system')/name)
+    subprocess.run(['systemctl','daemon-reload'],check=True)
+    subprocess.run(['systemctl','enable','--now','dkbox2-config-recovery.timer'],check=True)
+    relay_recovery=['dkbox2-relay-exit-recovery','dkbox2-chain-entry-recovery','dkbox2-core-recovery']
+    if settings['role']=='primary':relay_recovery.extend(['dkbox2-relay-recovery','dkbox2-chain-recovery'])
+    for base in relay_recovery:
+        for suffix in ('.service','.timer'):
+            shutil.copyfile(ROOT/'templates'/(base+suffix),Path('/etc/systemd/system')/(base+suffix))
+    subprocess.run(['systemctl','daemon-reload'],check=True)
+    for base in relay_recovery:subprocess.run(['systemctl','enable','--now',base+'.timer'],check=True)
+    if Path('/etc/dkbox2-mtproto/registry.json').is_file():
+        for name in ('dkbox2-mtproto-recovery.service','dkbox2-mtproto-recovery.timer'):
+            shutil.copyfile(ROOT/'templates'/name,Path('/etc/systemd/system')/name)
+        subprocess.run(['systemctl','daemon-reload'],check=True)
+        subprocess.run(['systemctl','enable','--now','dkbox2-mtproto-recovery.timer'],check=True)
+    if Path('/etc/dkbox2-torrserver/registry.json').is_file():
+        for name in ('dkbox2-torrserver-recovery.service','dkbox2-torrserver-recovery.timer'):
+            shutil.copyfile(ROOT/'templates'/name,Path('/etc/systemd/system')/name)
+        subprocess.run(['systemctl','daemon-reload'],check=True)
+        subprocess.run(['systemctl','enable','--now','dkbox2-torrserver-recovery.timer'],check=True)
+    subprocess.run(['/usr/bin/python3',str(ROOT/'scripts/install-background-budget.py'),'--apply'],check=True)
+    print(json.dumps({'management':settings,'guardInstalled':result['installed'],'guardPolicy':'preserved; query dkbox-guard enforcement for actual state'}))
+
+if __name__=='__main__':main()

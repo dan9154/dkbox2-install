@@ -1,0 +1,8 @@
+[Unit]
+Description=Recover unaccepted DKBOX Xray updates after restart
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/dkbox2/scripts/manage-core-update.py recover-due
+UMask=0077

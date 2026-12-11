@@ -1,0 +1,90 @@
+[
+  {
+    "repository": "XTLS/Xray-core",
+    "license": "MPL-2.0",
+    "url": "https://github.com/XTLS/Xray-core/blob/main/LICENSE",
+    "sha": "a612ad9813b006ce81d1ee438dd784da99a54007",
+    "license_file": "third_party/licenses/XTLS--Xray-core.txt",
+    "license_sha256": "1f256ecad192880510e84ad60474eab7589218784b9a50bc7ceee34c2b91f1d5"
+  },
+  {
+    "repository": "svenshi/oxidns",
+    "license": "GPL-3.0",
+    "url": "https://github.com/svenshi/oxidns/blob/main/LICENSE",
+    "sha": "f288702d2fa16d3cdf0035b15a9fcbc552cd88e7",
+    "license_file": "third_party/licenses/svenshi--oxidns.txt",
+    "license_sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+  },
+  {
+    "repository": "YouROK/TorrServer",
+    "license": "GPL-3.0",
+    "url": "https://github.com/YouROK/TorrServer/blob/master/LICENSE",
+    "sha": "94a9ed024d3859793618152ea559a168bbcbb5e2",
+    "license_file": "third_party/licenses/YouROK--TorrServer.txt",
+    "license_sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903"
+  },
+  {
+    "repository": "ViRb3/wgcf",
+    "license": "MIT",
+    "url": "https://github.com/ViRb3/wgcf/blob/master/LICENSE",
+    "sha": "43783230a3ed64638c1fc45abe7ee305f02dc357",
+    "license_file": "third_party/licenses/ViRb3--wgcf.txt",
+    "license_sha256": "6f59111d0cb4d443c0cda4b85932c1f93a32137e31903b24877899e44e5d4a07"
+  },
+  {
+    "repository": "lampac-nextgen/lampac",
+    "license": "AGPL-3.0",
+    "url": "https://github.com/lampac-nextgen/lampac/blob/main/LICENSE",
+    "sha": "0ad25db4bd1d86c452db3f9602ccdbe172438f52",
+    "license_file": "third_party/licenses/lampac-nextgen--lampac.txt",
+    "license_sha256": "8486a10c4393cee1c25392769ddd3b2d6c242d6ec7928e1414efff7dfb2f07ef"
+  },
+  {
+    "repository": "Mendex777/NextGateway_0.2",
+    "license": "GPL-3.0",
+    "url": "https://github.com/Mendex777/NextGateway_0.2/blob/master/LICENSE",
+    "sha": "f288702d2fa16d3cdf0035b15a9fcbc552cd88e7",
+    "license_file": "third_party/licenses/Mendex777--NextGateway_0.2.txt",
+    "license_sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+  },
+  {
+    "repository": "stamparm/ipsum",
+    "license": "Unlicense",
+    "url": "https://github.com/stamparm/ipsum/blob/master/LICENSE",
+    "sha": "fdddb29aa445bf3d6a5d843d6dd77e10a9f99657",
+    "license_file": "third_party/licenses/stamparm--ipsum.txt",
+    "license_sha256": "6b0382b16279f26ff69014300541967a356a666eb0b91b422f6862f6b7dad17e"
+  },
+  {
+    "repository": "C24Be/AS_Network_List",
+    "license": "BSD-2-Clause",
+    "url": "https://github.com/C24Be/AS_Network_List/blob/main/LICENSE",
+    "sha": "a4c0c803386ac5e1910f4b8fa8f9203aa8a5e43d",
+    "license_file": "third_party/licenses/C24Be--AS_Network_List.txt",
+    "license_sha256": "4048933f48440a4af90a422fd72ad294a6f77d087bdab4f2daf95a9068166631"
+  },
+  {
+    "repository": "MHSanaei/mtg-multi",
+    "license": "MIT",
+    "url": "https://github.com/MHSanaei/mtg-multi/blob/main/LICENSE",
+    "sha": "5cedfc435c42e28346ed847481e598569a320669",
+    "license_file": "third_party/licenses/MHSanaei--mtg-multi.txt",
+    "license_sha256": "efd1e8f02057f54978148461bc7796c7c9e73e5ace00c630522d52cb48f315db"
+  },
+  {
+    "repository": "runetfreedom/russia-v2ray-rules-dat",
+    "license": "GPL-3.0",
+    "url": "https://github.com/runetfreedom/russia-v2ray-rules-dat/blob/main/LICENSE",
+    "sha": "f288702d2fa16d3cdf0035b15a9fcbc552cd88e7",
+    "license_file": "third_party/licenses/runetfreedom--russia-v2ray-rules-dat.txt",
+    "license_sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+  },
+  {
+    "repository": "Loyalsoldier/v2ray-rules-dat",
+    "license": "GPL-3.0",
+    "url": "https://github.com/Loyalsoldier/v2ray-rules-dat/blob/master/LICENSE",
+    "sha": "f288702d2fa16d3cdf0035b15a9fcbc552cd88e7",
+    "license_file": "third_party/licenses/Loyalsoldier--v2ray-rules-dat.txt",
+    "license_sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+  }
+]

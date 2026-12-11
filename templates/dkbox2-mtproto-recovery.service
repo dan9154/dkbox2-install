@@ -1,0 +1,12 @@
+[Unit]
+Description=Recover interrupted DKBOX MTProto account transactions
+After=dkbox2-mtproto.service
+ConditionPathExists=/etc/dkbox2-mtproto/registry.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/dkbox2/scripts/recover-mtproto.py
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+TimeoutStartSec=180

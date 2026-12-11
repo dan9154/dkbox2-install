@@ -1,0 +1,10 @@
+[Unit]
+Description=Recover manual Guard bans after interruption or reboot
+
+[Timer]
+OnBootSec=30s
+OnUnitInactiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

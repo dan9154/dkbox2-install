@@ -1,0 +1,11 @@
+[Unit]
+Description=Check the primary DKBOX node externally every five minutes
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=5min
+RandomizedDelaySec=20s
+Unit=dkbox-guard-primary-observer.service
+
+[Install]
+WantedBy=timers.target

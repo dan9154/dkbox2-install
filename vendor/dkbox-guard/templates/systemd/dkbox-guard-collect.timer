@@ -1,0 +1,13 @@
+[Unit]
+Description=Collect DKBOX Guard observation events every minute
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+RandomizedDelaySec=5s
+AccuracySec=5s
+Persistent=true
+Unit=dkbox-guard-collect.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,15 @@
+[Unit]
+Description=Refresh Guard status of registered DKBOX nodes
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/dkbox-infra/scripts/guard-node-status-sync.py --apply
+User=root
+Group=root
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/dkbox-installer
+RestrictAddressFamilies=AF_UNIX

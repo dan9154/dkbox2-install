@@ -1,0 +1,10 @@
+[Unit]
+Description=Recover Guard rule settings after boot and interrupted operations
+
+[Timer]
+OnBootSec=30s
+OnUnitInactiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
