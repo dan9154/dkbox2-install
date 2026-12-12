@@ -1,5 +1,6 @@
 """Private installer session; durable systemd execution and safe read-only views."""
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -83,8 +84,16 @@ def detect():
         data=json.loads(subprocess.check_output(['ip','-j','addr','show','scope','global'],timeout=5))
         for row in data:
             for a in row.get('addr_info',[]):
-                key='ipv4' if a['family']=='inet' else 'ipv6'
-                result[key].append(a['local'])
+                # iproute2 may include an empty object after real addresses.
+                # Unknown families and incomplete records are not IPv6 addresses.
+                if not isinstance(a,dict):continue
+                family=a.get('family');local=a.get('local')
+                if family not in ('inet','inet6') or not isinstance(local,str):continue
+                try:address=ipaddress.ip_address(local)
+                except ValueError:continue
+                if address.version != (4 if family=='inet' else 6):continue
+                key='ipv4' if family=='inet' else 'ipv6'
+                if local not in result[key]:result[key].append(local)
     except (OSError,ValueError,subprocess.SubprocessError):result['network_error']='Не удалось прочитать интерфейсы'
     return result
 
