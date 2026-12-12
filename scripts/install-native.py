@@ -18,9 +18,10 @@ def acceptance_command(telegram=False,standalone_ts=False):
     return 'python3 /opt/dkbox2/scripts/accept-native-install.py accept --external-tested'+(' --telegram-tested' if telegram else '')+(' --torrserver-tested' if standalone_ts else '')
 
 
-def build_plan(mode,config,role,primary,dns=False,management_ips=(),lampac=None,modules=(),torrserver=False,system_dns='keep',xray_dns='keep',reserves=None,providers=None,client_dns='keep',client_providers=None,guard_mode='observe',telegram=False,standalone_ts=False,warp=False):
+def build_plan(mode,config,role,primary,dns=False,management_ips=(),lampac=None,modules=(),torrserver=False,system_dns='keep',xray_dns='keep',reserves=None,providers=None,client_dns='keep',client_providers=None,guard_mode='observe',telegram=False,standalone_ts=False,warp=False,cluster_plan=None):
     management=[sys.executable,str(ROOT/'scripts/install-management.py'),'--role',role,'--primary',primary,'--apply']
-    if mode=='management':return [management]
+    cluster=[[sys.executable,str(ROOT/'scripts/install-cluster.py'),'--plan',str(cluster_plan),'--apply']] if cluster_plan else []
+    if mode=='management':return [management]+cluster
     if not config:raise ValueError('Fresh installation requires --config')
     if guard_mode not in ('observe','standard'):raise ValueError('Choose standard or observe Guard')
     if system_dns not in ('keep','own','public') or xray_dns not in ('keep','own','public'):raise ValueError('Invalid DNS consumer mode')
@@ -57,13 +58,15 @@ def build_plan(mode,config,role,primary,dns=False,management_ips=(),lampac=None,
     if warp:plan.append([sys.executable,str(ROOT/'scripts/install-warp-native.py'),'--apply'])
     if telegram:plan.append([sys.executable,str(ROOT/'scripts/configure-fresh-mtproto.py')])
     if standalone_ts:plan.append([sys.executable,str(ROOT/'scripts/configure-fresh-torrserver.py')])
-    return plan
+    return plan+cluster
 
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('mode',choices=['fresh','management'])
     p.add_argument('--config',type=Path)
+    p.add_argument('--cluster-plan',type=Path,help='Reviewed private cluster enrollment plan; does not create peer trust or public DNS')
+    p.add_argument('--subscription-https-credentials',type=Path,help='Private Certbot DNS-01 credentials; publish HTTPS after cluster installation')
     p.add_argument('--link-inventory',type=Path,help='Reviewed node addresses for all directed TCP/TLS monitoring paths')
     p.add_argument('--role',choices=['primary','secondary'],required=True)
     p.add_argument('--primary',required=True)
@@ -120,6 +123,22 @@ def main():
     from fresh_lampac import validate_selection
     validate_selection(a.lampac or 'open',selected+(['torrserver'] if a.torrserver=='yes' else []))
     plan=build_plan(a.mode,a.config,a.role,a.primary,a.dns=='yes',addresses,a.lampac,selected,a.torrserver=='yes',a.system_dns or 'keep',a.xray_dns or 'keep',a.dns_reserves,a.xray_dns_providers,a.client_dns or 'keep',a.client_dns_providers,a.guard_mode or 'observe',a.telegram=='yes',a.standalone_torrserver=='yes',a.warp=='yes')
+    if a.cluster_plan:
+        if a.apply and any(Path(name).exists() for name in ('/etc/dkbox2/cluster-console.json','/var/lib/dkbox2/cluster/state.db')):raise ValueError('Cluster already exists; use role transfer, not installation')
+        import importlib.util
+        spec=importlib.util.spec_from_file_location('install_cluster',ROOT/'scripts/install-cluster.py');module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        cluster,snapshot=module.load_plan(a.cluster_plan)
+        if snapshot['state']['primary']!=a.primary or (cluster['node']==a.primary)!=(a.role=='primary'):raise ValueError('Cluster plan and installation role differ')
+        source=json.loads((a.config or ROOT/'config/node.json').read_text())['node']
+        if cluster['node']!=source:raise ValueError('Cluster plan belongs to another node')
+        plan.append([sys.executable,str(ROOT/'scripts/install-cluster.py'),'--plan',str(a.cluster_plan.resolve()),'--apply'])
+    if a.subscription_https_credentials:
+        if not a.cluster_plan:raise ValueError('HTTPS stage requires the prepared cluster plan')
+        from subscription_https import credentials
+        credentials(a.subscription_https_credentials)
+        site_node=json.loads((a.config or ROOT/'config/node.json').read_text())
+        if not site_node.get('subscription_address'):raise ValueError('Dedicated subscription hostname required')
+        plan.append([sys.executable,str(ROOT/'scripts/subscription_https.py'),'--credentials',str(a.subscription_https_credentials.resolve()),'--apply'])
     if a.link_inventory:
         from link_monitor import inventory_targets
         source=json.loads(a.config.read_text())['node'] if a.config else json.loads((ROOT/'config/node.json').read_text())['node']
@@ -134,6 +153,8 @@ def main():
             raise ValueError('Telegram choice and dedicated node names must agree')
         if a.mode=='fresh' and (a.standalone_torrserver=='yes') != bool(node.get('torrserver_site')):
             raise ValueError('Standalone TorrServer choice and dedicated hostname must agree')
+        if a.mode=='fresh' and node.get('cover_website'):
+            plan.append([sys.executable,str(ROOT/'scripts/configure-fresh-website.py')])
     print(json.dumps({'mode':a.mode,'commands':plan,'external_acceptance_required':a.mode=='fresh',
                      'guard':{'existing':'preserved','fresh_choice':a.guard_mode or 'observe','external_source_and_transport_tests':'required before acceptance'},
                      'dns':{'install_own':a.dns=='yes' and a.mode=='fresh','system':a.system_dns or 'keep','xray':a.xray_dns or 'keep','subscriptions':a.client_dns or 'keep','future_users':'public reserves; own mode requires personal keys'},
@@ -172,6 +193,10 @@ def main():
         for command in plan:subprocess.run(command,check=True)
         return
     import install_safety as safety
+    launcher=Path('/usr/local/bin/dkbox2-setup')
+    launcher_data=(ROOT/'templates/dkbox2-setup').read_bytes()
+    if launcher.is_symlink() or (launcher.exists() and launcher.read_bytes()!=launcher_data):raise ValueError('Existing setup launcher differs; refusing overwrite')
+    launcher.write_bytes(launcher_data);launcher.chmod(0o755)
     os.environ['DKBOX_FRESH_TRANSACTION']=safety.begin(plan,node)
     os.environ['DKBOX_NODE_CONFIG']=str(safety.RECEIPT.parent/'node.json')
     # Persist the deadline sweep before the first stage. Transient timers alone

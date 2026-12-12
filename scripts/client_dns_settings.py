@@ -64,7 +64,19 @@ def policy_for(user, key):
 
 def render(config, key, policy):
     if policy is None:
-        if native_base():return copy.deepcopy(config)
+        if native_base():
+            result=copy.deepcopy(config)
+            from dns_policy import FLEET_FILE,ordered
+            fleet=FLEET_FILE
+            if fleet.exists() and key:
+                import hashlib
+                state=json.loads(fleet.read_text())
+                if state.get('enabled') and hashlib.sha256(key.encode()).hexdigest() in state.get('keys',[]):
+                    from dns_policy import nodes
+                    from dns_enrollment_policy import append_servers
+                    inventory=nodes()
+                    result=append_servers(result,[{'id':n,**inventory[n]} for n in ordered(inventory)],key)
+            return result
         from dns_policy import apply
         return apply(config, key)
     validate(policy)

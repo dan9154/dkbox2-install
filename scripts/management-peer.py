@@ -7,6 +7,7 @@ import subprocess
 action=os.environ.get('SSH_ORIGINAL_COMMAND','')
 if (action=='guard-menu' or action.startswith('lampac-codes')) and (not sys.stdin.isatty() or not sys.stdout.isatty()):raise SystemExit('Interactive administrator terminal required')
 commands={
+ 'dns-enrollment':['python3','/opt/dkbox2/scripts/dns_enrollment_node.py'],
  'relay':['python3','/opt/dkbox2/scripts/relay_exit.py'],
  'chain-entry':['python3','/opt/dkbox2/scripts/chain_entry.py'],
  'subscriber-dns':['python3','/opt/dkbox2/scripts/subscriber_dns_node.py'],

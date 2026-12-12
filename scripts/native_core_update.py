@@ -54,7 +54,15 @@ def recover_due():
     return results
 
 
-def ensure_idle():
+def ensure_idle(check_cluster_users=True):
+    if check_cluster_users:
+        from cluster_users import pending,ENTRY,TERMINAL
+        if pending():raise ValueError('Межнодовая операция пользователя ожидает восстановления')
+        for path in ENTRY.glob('*/state.json'):
+            if json.loads(path.read_text())['state'] not in TERMINAL:raise ValueError('Изменение пользователей на входной ноде ожидает завершения')
+    for path in Path('/var/lib/dkbox2/dns-enrollment-node').glob('*/state.json'):
+        if json.loads(path.read_text())['state'] in ('applying','applied','held'):
+            raise ValueError('Подключение DNS-ноды ожидает завершения или восстановления')
     for path in Path('/var/lib/dkbox2/runtime-updates').glob('*/state.json'):
         if json.loads(path.read_text())['state'] in ('applying','awaiting_acceptance','rolling_back','recovery_needed'):
             raise ValueError('Обновление DKBOX ожидает подтверждения или восстановления')

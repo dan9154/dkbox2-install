@@ -1,0 +1,21 @@
+#!/usr/bin/env python3
+"""Opt-in periodic publication. Never enable on current production nodes yet."""
+import json
+from cluster_menu import settings, local, publish, sync
+
+
+def main():
+    c=settings();state=local(c,'status')
+    if state['frozen'] or state['state']['primary']!=c['node']:
+        return {'published':False,'reason':'not-active-coordinator'}
+    from cluster_users import DB,recover
+    if DB.exists():recover()
+    publish(c)
+    results=sync(c)
+    return {'published':True,'confirmed':sum(ok for _,ok in results),'unconfirmed':[n for n,ok in results if not ok]}
+
+
+if __name__=='__main__':
+    try:
+        result=main();print(json.dumps(result));raise SystemExit(1 if result.get('unconfirmed') else 0)
+    except Exception:raise SystemExit('Синхронизация не завершена; секретные данные не записаны в журнал.') from None

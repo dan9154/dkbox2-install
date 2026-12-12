@@ -56,6 +56,8 @@ def change(db,user,node,kind,account,expected):
     identifier(expected,r'[a-f0-9]{64}')
     db.execute('begin immediate')
     try:
+        from management_jobs import assert_not_retiring
+        assert_not_retiring(db,node)
         rows=listing(db,user)
         if revision(rows)!=expected:raise ValueError('Карточка уже изменилась. Откройте её заново.')
         old=next((r['account'] for r in rows if r['node']==node and r['kind']==kind),None)

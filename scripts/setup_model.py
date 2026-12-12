@@ -1,0 +1,242 @@
+"""Installer forms and translation to the existing native installer contract.
+
+No server writes, process execution or remote-node changes in this module.
+"""
+import ipaddress
+import re
+from pathlib import Path
+from dataclasses import dataclass
+from node_config import validate_node
+
+TESTED_XRAY = '26.11.9'
+YES = [('yes', 'Да'), ('no', 'Нет')]
+TRANSLIT = dict(zip('абвгдеёжзийклмнопрстуфхцчшщъыьэюя',
+    ['a','b','v','g','d','e','yo','zh','z','i','y','k','l','m','n','o','p','r','s','t','u','f','kh','ts','ch','sh','sch','','y','','e','yu','ya']))
+
+
+def explain(error):
+    text=str(error)
+    translations=[
+        ('Existing state','На VPS уже найдены данные сервисов. Чистая установка поверх них запрещена.'),
+        ('Port unavailable','Нужный порт занят. Освободите его на новой VPS или выберите другую машину.'),
+        ('2 GiB','Недостаточно памяти: для установки нужно минимум 2 ГиБ RAM + подкачка.'),
+        ('4 GiB','Для установки нужно минимум 4 ГиБ свободного места.'),
+        ('IPv4 is not assigned','Выбранный IPv4 не назначен этой VPS.'),
+        ('supports Ubuntu','Эта установка поддерживает Ubuntu 24.04 / 26.04; опубликованный выпуск проверен на 24.04 amd64.'),
+        ('architecture','Архитектура не поддержана выбранными компонентами.'),
+        ('amd64','Для выбранных DNS/медиакомпонентов нужна amd64.'),
+        ('systemd','Не удалось подтвердить работу systemd. Проверьте состояние установки.'),
+        ('Host outside own zones','Имя сервиса не входит в указанные корневые домены.'),
+        ('hostname','Проверьте домены: для отдельных сервисов нужны разные имена внутри своих зон.'),
+        ('DNS hostname','Для DNS нужно отдельное имя, не занятое другими сервисами.'),
+        ('new SSH session','Сначала откройте новую SSH-сессию и подтвердите вход прежним ключом.'),
+        ('deadline expired','Срок приёмки истёк. Проверьте сохранённое состояние восстановления.'),
+        ('configuration changed','Настройки изменились после проверки. Приёмка остановлена.'),
+        ('Configuration changed','Настройки изменились после проверки. Приёмка остановлена.'),
+    ]
+    if any('а'<=c.lower()<='я' for c in text):return text
+    for needle,message in translations:
+        if needle in text:return message
+    return 'Проверка не завершена. Проверьте выбранные настройки, доступность сети и приватный журнал установки.'
+
+
+def slug(value):
+    value = ''.join(TRANSLIT.get(c, c) for c in value.lower())
+    value = re.sub('[^a-z0-9]+', '-', value).strip('-')[:21].rstrip('-')
+    if not value or not value[0].isalpha():
+        value = 'node-' + value
+    return value[:21]
+
+
+def hostname(value):
+    value = value.strip().rstrip('.').lower().encode('idna').decode('ascii')
+    if len(value) > 253 or '.' not in value or any(not re.fullmatch('[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', p) for p in value.split('.')):
+        raise ValueError('Введите доменное имя без https://, порта и пути')
+    try: ipaddress.ip_address(value)
+    except ValueError: return value
+    raise ValueError('Нужно доменное имя. Установка с сертификатом на IP ещё не поддержана')
+
+
+@dataclass
+class Field:
+    key: str
+    label: str
+    default: str = ''
+    choices: tuple = ()
+    help: str = ''
+    secret: bool = False
+    multiple: bool = False
+
+
+def field(key, label, default='', choices=(), help='', secret=False, multiple=False):
+    return Field(key, label, default, tuple(choices), help, secret, multiple)
+
+
+def steps(values):
+    v = values
+    closed = v.get('lampac', 'closed') == 'closed'
+    own = v.get('dns', 'yes') == 'yes'
+    identity = [field('name', 'Название новой ноды', help='Например: Варшава. Служебное имя создаётся автоматически.'),
+        field('ipv4', 'Публичный IPv4 VPS', v.get('_ipv4', ''), help='Адрес этой новой VPS, не домашнего роутера.'),
+        field('region', 'Маршрутизация', 'foreign', [('foreign','Зарубежная нода'),('ru','Российская нода')]),
+        field('role', 'Роль после установки', 'secondary', [('secondary','Дополнительная нода'),('primary','Первая главная нода')],
+            'Для замены главной сначала установите дополнительную. Перенос роли — после проверки, без второго независимого центра.'),
+        field('owner', 'Имя владельца', help='Русское имя преобразуется в латинский логин автоматически.')]
+    if v.get('role', 'secondary') == 'secondary':
+        identity.append(field('primary_name', 'Служебное имя текущей главной', help='Посмотрите его в меню текущей ноды. Присоединение выполняется отдельно после установки.'))
+    services = [field('lampac','Доступ к Lampac','closed',[('closed','Закрытый, по личным кодам'),('open','Открытый сайт без медиамодулей')],
+        'Lampac используется базовой установкой. Старые серверы и их коды не изменяются.')]
+    if closed:
+        services += [field('embedded_ts','Встроенный TorrServer','no',YES),field('modules','Модули закрытого Lampac','online',
+            [('online','Онлайн'),('adult','Для взрослых'),('catalog','Каталог'),('dlna','DLNA'),('jacred','Поиск торрентов'),
+             ('sync','Синхронизация'),('timecode','Позиция просмотра'),('tracks','Дорожки'),('transcoding','Перекодирование'),('weblog','Веб-журнал')],
+             'Метаданные включены всегда. Выберите нужное; перекодирование требует ресурсов.',multiple=True)]
+    services += [field('dns','Собственный DNS: OxiDNS / DoH / DoT','yes',YES),
+        field('warp','Установить WARP','yes',YES,'Устанавливается отдельно. Трафик пользователей автоматически в WARP не направляется.'),
+        field('standalone_ts','Отдельный TorrServer','no',YES),field('telegram','Telegram-прокси','no',YES)]
+    domains = [field('site_zone','Корневой домен сайтов'),field('vpn_zone','Корневой домен подключений',v.get('site_zone','')),
+        field('site','Имя Lampac и TLS-маскировки',derived(v,'site')),
+        field('address','Имя подключения и подписки',derived(v,'address')),
+        field('website','Что открывается на адресе подключения','site',[('site','Отдельный обычный сайт'),('lampac','Lampac этой ноды')],
+            'Служебные пути подписки и транспортов сохраняются. Обычный сайт не открывает медиадоступ.')]
+    if own: domains.append(field('dns_host','Отдельное нейтральное имя DNS',derived(v,'dns_host')))
+    if v.get('standalone_ts') == 'yes': domains.append(field('torrserver_site','Имя отдельного TorrServer',derived(v,'torrserver_site')))
+    if v.get('telegram') == 'yes': domains += [field('telegram_site','Имя сайта Telegram-прокси',derived(v,'telegram_site')),field('telegram_address','Имя подключения Telegram',derived(v,'telegram_address'))]
+    pages = [('Нода',identity),('Сервисы',services),('Домены',domains)]
+    if v.get('website','site') == 'site':
+        pages.append(('Обычный сайт',[field('web_style','Оформление','journal',[('journal','Журнал — светлый'),('gallery','Галерея — тёмная'),('notes','Заметки — светлые')]),
+            field('web_title','Название сайта'),field('web_description','Описание сайта'),
+            field('web_heading','Заголовок материала'),field('web_text','Текст материала',help='Свои материалы для этой ноды. Одинаковые тексты на разных нодах не используйте.')]))
+    modes = [('keep','Оставить текущий'),('public','Публичные с резервом')]
+    if own: modes.append(('own','Наш DNS с публичным резервом'))
+    pages.append(('DNS и защита',[
+        field('system_dns','DNS операционной системы','keep',modes),
+        field('xray_dns','DNS серверного Xray','own' if own else 'public',modes),
+        field('client_dns','DNS VPN-клиента владельца','own' if own else 'public',modes,
+            'Персональный DNS выдаётся владельцу. Для будущих пользователей собственные ключи выдаются отдельно; публичный резерв сохраняется.'),
+        field('providers','Резервные DoH для Xray','cloudflare google',help='Минимум два по порядку: cloudflare google quad9 adguard controld dnssb.'),
+        field('client_providers','Резервные DoH для VPN-клиентов','cloudflare google',help='Независимый список по порядку: cloudflare google quad9 adguard controld dnssb.'),
+        field('reserves','Два резервных DNS для ОС','1.1.1.1 8.8.8.8'),
+        field('guard','Режим Guard','standard',[('standard','Стандартная защита'),('observe','Наблюдение')]),
+        field('management_ip','IP администратора',v.get('_management_ip',''),help='Исключение от блокировки. В SSH подставляется адрес текущего подключения.')]))
+    pages.append(('Проверка и выпуск',[
+        field('version','Версия Xray',TESTED_XRAY,help='Проверенная комплектом версия. Другую версию необходимо проверить до выдачи пользователям.'),
+        field('dns_prepare','DNS-записи','manual',[('manual','Создам записи у своего провайдера'),('cloudflare','Создать отсутствующие через Cloudflare')]),
+    ]))
+    if v.get('dns_prepare') == 'cloudflare':
+        pages[-1][1].append(field('cf_token','Cloudflare API token',help='Zone Read + DNS Write. Не попадёт в конфигурацию ноды, общий журнал или Git.',secret=True))
+    pages[-1][1].append(field('cluster','Подключение управления','later', [('later','После установки'),('prepared','У меня есть проверенный план кластера')],
+        'Подготовленные планы прежнего мастера поддерживаются. Автоматическое создание доверия и общего DNS ещё не завершено.'))
+    if v.get('cluster') == 'prepared':
+        extra=[field('cluster_plan','Приватный файл плана на этой VPS'),
+            field('common_https','Подготовить общий HTTPS подписок','no',YES)]
+        if v.get('common_https') == 'yes':
+            extra += [field('subscription_address','Общий нейтральный адрес подписок'),
+                field('subscription_credentials','Приватный файл Certbot Cloudflare',help='Файл INI с правами 0600. На VPS нужен модуль Certbot dns-cloudflare; DNS-переключение здесь не выполняется.')]
+        pages.append(('Подготовленное управление',extra))
+    return pages
+
+
+def derived(v, key):
+    ident = slug(v.get('name','')) if v.get('name') else ''
+    zone = v.get('site_zone','') if key in ('site','torrserver_site','telegram_site') else v.get('vpn_zone',v.get('site_zone',''))
+    prefix = {'site':'','address':'','dns_host':'edge-','torrserver_site':'video-','telegram_site':'media-','telegram_address':'room-'}[key]
+    return prefix+ident+'.'+zone if ident and zone else ''
+
+
+def fill_defaults(values, fields):
+    for f in fields:
+        if f.key not in values: values[f.key] = f.default
+
+
+def validate_field(f, value):
+    if f.secret:
+        if not value.strip() or any(c.isspace() for c in value): raise ValueError('Введите токен без пробелов')
+        return value
+    value = value.strip()
+    if any(ord(c)<32 or ord(c)==127 for c in value): raise ValueError('Управляющие символы не допускаются')
+    if f.multiple:
+        if set(value.split())-set(dict(f.choices)):raise ValueError('Неизвестный модуль')
+        return ' '.join(dict.fromkeys(value.split()))
+    if not value: raise ValueError('Заполните поле: '+f.label)
+    if f.choices and value not in dict(f.choices): raise ValueError('Выберите один из предложенных вариантов')
+    if f.key in ('site_zone','vpn_zone','site','address','dns_host','torrserver_site','telegram_site','telegram_address'):
+        return hostname(value)
+    if f.key == 'ipv4':
+        try: return str(ipaddress.IPv4Address(value))
+        except ValueError: raise ValueError('Неверный IPv4-адрес') from None
+    if f.key == 'management_ip':
+        try: return str(ipaddress.ip_address(value))
+        except ValueError: raise ValueError('Неверный IP администратора') from None
+    if f.key == 'primary_name' and not re.fullmatch('[a-z][a-z0-9-]{0,20}',value): raise ValueError('Нужно служебное имя главной ноды из её меню')
+    if f.key == 'version' and not re.fullmatch(r'\d+\.\d+\.\d+',value): raise ValueError('Версия имеет вид 26.11.9')
+    if f.key == 'reserves':
+        from system_dns import addresses
+        try:addresses(value.split())
+        except ValueError:raise ValueError('Укажите два корректных резервных IP-адреса DNS') from None
+        if len(value.split()) != 2: raise ValueError('Укажите ровно два резервных адреса')
+    if f.key in ('providers','client_providers'):
+        from xray_dns_policy import candidate
+        try:candidate({},'public',value.split(),2000)
+        except ValueError:raise ValueError('Выберите минимум два разных провайдера DoH из предложенного списка') from None
+    if f.key == 'subscription_address':return hostname(value)
+    if f.key in ('cluster_plan','subscription_credentials'):
+        p=Path(value).expanduser().resolve()
+        if not p.is_file():raise ValueError('Не найден подготовленный приватный файл на этой VPS')
+        if p.stat().st_mode & 0o077:raise ValueError('Приватный файл должен иметь права 0600')
+        return str(p)
+    if len(value)>12000: raise ValueError('Слишком длинное значение')
+    return value
+
+
+def configuration(values):
+    v = dict(values)
+    for _,fields in steps(v):
+        fill_defaults(v,fields)
+        for f in fields: v[f.key] = validate_field(f,v[f.key])
+    ident=slug(v['name']);owner=slug(v['owner'])
+    node={'node':ident,'owner':owner,'ipv4':v['ipv4'],'routing_region':v['region'],
+        'site':v['site'],'address':v['address'],'own_zones':list(dict.fromkeys([v['site_zone'],v['vpn_zone']])),
+        'xray_version':v['version']}
+    if v['role']=='secondary' and ident==v['primary_name']: raise ValueError('Имя новой ноды совпало с главной. Измените название новой ноды.')
+    if v['dns']=='yes':node['dns_host']=v['dns_host']
+    if v['standalone_ts']=='yes':node['torrserver_site']=v['torrserver_site']
+    if v['telegram']=='yes':node.update(telegram_site=v['telegram_site'],telegram_address=v['telegram_address'])
+    if v['website']=='site':
+        if node['site']==node['address']: raise ValueError('Для отдельного сайта задайте разные имена Lampac и подключения')
+        from cover_website import validate
+        node['cover_website']=validate({'title':v['web_title'],'description':v['web_description'],'style':v['web_style'],
+            'articles':[{'title':v['web_heading'],'text':v['web_text']}]})
+    if v.get('cluster')=='prepared' and v.get('common_https')=='yes':
+        node['subscription_address']=v['subscription_address']
+        if node.get('cover_website'):node['subscription_website']=dict(node['cover_website'])
+    validate_node(node)
+    closed=v['lampac']=='closed'
+    args=['--role',v['role'],'--primary',ident if v['role']=='primary' else v['primary_name'],
+        '--lampac',v['lampac'],'--lampac-modules',','.join(v['modules'].split()) if closed else '',
+        '--torrserver',v.get('embedded_ts','no') if closed else 'no',
+        '--dns',v['dns'],'--warp',v['warp'],'--telegram',v['telegram'],'--standalone-torrserver',v['standalone_ts'],
+        '--guard-mode',v['guard'],'--management-ip',v['management_ip'],
+        '--system-dns',v['system_dns'],'--xray-dns',v['xray_dns'],'--client-dns',v['client_dns'],
+        '--dns-reserves',*v['reserves'].split(),'--xray-dns-providers',*v['providers'].split(),
+        '--client-dns-providers',*v['client_providers'].split()]
+    if v.get('cluster')=='prepared':
+        args+=['--cluster-plan',v['cluster_plan']]
+        if v.get('common_https')=='yes':args+=['--subscription-https-credentials',v['subscription_credentials']]
+    return node,args
+
+
+def summary(node,args):
+    role=args[args.index('--role')+1]
+    rows=[('Нода',node['node']),('Владелец',node['owner']),('IPv4',node['ipv4']),
+        ('Роль','Первая главная' if role=='primary' else 'Дополнительная; присоединение отдельно'),
+        ('Lampac / SNI',node['site']),('Подключение / подписка',node['address']),
+        ('Корень адреса подключения','Обычный сайт' if node.get('cover_website') else 'Lampac')]
+    for key,label in [('dns_host','DoH / DoT'),('torrserver_site','TorrServer'),('telegram_site','Сайт Telegram'),('telegram_address','Telegram')]:
+        if node.get(key):rows.append((label,node[key]))
+    for key,label in [('--dns','Свой DNS'),('--warp','WARP'),('--torrserver','Встроенный TS'),('--standalone-torrserver','Отдельный TS'),('--telegram','Telegram-прокси')]:
+        rows.append((label,'Установить' if args[args.index(key)+1]=='yes' else 'Не устанавливать'))
+    rows += [('Xray',node['xray_version']),('После установки','Внешние проверки и новая SSH-сессия в течение 15 минут; иначе VPN остановится')]
+    if '--cluster-plan' in args:rows.append(('Кластер','Подготовленный план; DNS-переключение отдельно'))
+    if node.get('subscription_address'):rows.append(('Общий HTTPS подписок',node['subscription_address']))
+    return rows

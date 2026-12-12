@@ -14,7 +14,7 @@ def main():
     while True:
         title('🔑 Канал центрального управления · существующие SSH-ключи сохраняются')
         print('1. Показать публичный ключ SSH-сервера и отпечаток\n2. Разрешить ключ главной ноды с ограниченными командами')
-        if settings['role'] == 'primary':print('3. Подготовить отдельный ключ для новой ноды\n4. Проверить и зарегистрировать новую ноду')
+        if settings['role'] == 'primary':print('3. Подготовить отдельный ключ для новой ноды\n4. Проверить и зарегистрировать новую ноду\n5. Добавить DNS зарегистрированной ноды в резервы и подписки')
         print('0. Назад · M. Главное меню')
         c = prompt()
         if c == '0':return
@@ -45,6 +45,11 @@ def main():
             print('Проверю закреплённый ключ и идентичность ноды до добавления канала. VPN/пользователи/SSH-служба не меняются.')
             if prompt('Введите ID новой ноды для подтверждения: ') != node:continue
             print(json.dumps(peer.register(node, address, port, key, expected, settings['node']), ensure_ascii=False))
+            import dns_enrollment,management_ui
+            dns_enrollment.menu(management_ui,node)
+        elif c == '5' and settings['role'] == 'primary':
+            import dns_enrollment,management_ui
+            dns_enrollment.menu(management_ui)
 
 
 if __name__ == '__main__':

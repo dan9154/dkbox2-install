@@ -1,0 +1,8 @@
+[Unit]
+Description=Recover interrupted DNS membership on this node
+After=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/dkbox2/scripts/dns_enrollment_node.py recover
+UMask=0077
+TimeoutStartSec=1800

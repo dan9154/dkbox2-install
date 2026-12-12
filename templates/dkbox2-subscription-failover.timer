@@ -1,0 +1,11 @@
+[Unit]
+Description=Observe DKBOX subscription replicas
+
+[Timer]
+OnBootSec=45s
+OnUnitInactiveSec=15s
+RandomizedDelaySec=3s
+Unit=dkbox2-subscription-failover.service
+
+[Install]
+WantedBy=timers.target

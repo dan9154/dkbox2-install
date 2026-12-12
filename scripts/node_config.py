@@ -36,6 +36,20 @@ def validate_node(node):
         if not any(name==z or name.endswith('.'+z) for z in node['own_zones']):
             raise ValueError('Host outside own zones')
     telegram = [node.get('telegram_site'), node.get('telegram_address')]
+    subscription_host=node.get('subscription_address')
+    if node.get('cover_website') is not None:
+        from cover_website import validate
+        validate(node['cover_website'])
+        if node['site']==node['address']:raise ValueError('Separate website and Lampac need different hostnames')
+    if node.get('subscription_website') is not None:
+        from cover_website import validate
+        validate(node['subscription_website'])
+        if not subscription_host:raise ValueError('Ordinary subscription site requires a dedicated hostname')
+    if subscription_host is not None:
+        from mtproto_model import hostname
+        hostname(subscription_host)
+        if subscription_host in (node['address'],node['site'],dns_host,node.get('torrserver_site'),*telegram) or not any(subscription_host==z or subscription_host.endswith('.'+z) for z in node['own_zones']):
+            raise ValueError('Dedicated subscription hostname inside an own zone required')
     if dns_host and dns_host in (node.get('torrserver_site'), *telegram):
         raise ValueError('Dedicated DNS hostname conflicts with another service')
     if node.get('torrserver_site') is not None:

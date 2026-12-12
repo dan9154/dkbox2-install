@@ -1,4 +1,23 @@
 """Central cascade workspace. Reading and cancelling never applies a change."""
+LINK_LABELS={'off':'напрямую','node':'через WARP · режим ноды','ipv4-only':'через WARP IPv4','ipv6-only':'через WARP IPv6','auto':'через WARP AUTO'}
+
+
+def link_choice(ui,entry,peer):
+ ui.print('Этот выбор меняет только путь до следующей ноды. Выход YouTube и остальных сайтов настраивается отдельно по ступеням.')
+ return ui.select_items('Как соединить '+entry.upper()+' → '+peer.upper()+'?', [{'id':k,'label':v} for k,v in LINK_LABELS.items()])
+
+
+def route_summary(ui,entry,hops,policies):
+ ui.title('📋 Маршрут перед созданием')
+ previous=entry
+ for hop in hops:
+  ui.print(previous.upper()+' → '+hop['node'].upper()+': '+LINK_LABELS[hop.get('via_warp','off')]+' на '+previous.upper()+', адрес следующей ноды '+{'v4':'IPv4','v6':'IPv6'}[hop['family']])
+  previous=hop['node']
+ from warp_menu import TRAFFIC
+ for node,value in policies.items():ui.print(node.upper()+': '+TRAFFIC[value['traffic']])
+ ui.print('Правила Direct/Block сохраняются. При отказе межсерверного WARP прямого обхода нет. Полный маршрут нужно проверить до принятия.')
+
+
 def stage_choice(ui,node,current):
  from warp_menu import TRAFFIC
  traffic=ui.select_items('☁ '+ui.console.node_label(node)+' · какой трафик?', [{'id':k,'label':v} for k,v in TRAFFIC.items()])
@@ -38,6 +57,8 @@ def stages(ui,operation=None):
   ui.title('☁ WARP · '+data['name']);ui.print(data['scope'])
   from warp_menu import TRAFFIC,MODES
   rows=data['stages']
+  for row in rows:
+   if row.get('next_node'):ui.print(row['node'].upper()+' → '+row['next_node'].upper()+': '+LINK_LABELS[row.get('via_warp','off')])
   active=any(r.get('reserve') for r in rows[:-1])
   for i,r in enumerate(rows[:-1]):
    pair=rows[i:i+2]
@@ -100,12 +121,16 @@ def create(ui):
   if family=='v6':
    ipv6=ui.select_items('IPv6 следующей ноды',[{'id':a,'label':a} for a in remote['relay']['ipv6']])
    if ipv6 is None:return
-  hops.append({'node':peer,'source':target,'family':family,'ipv6':ipv6});used.add(peer)
+  previous=hops[-1]['node'] if hops else entry
+  via=link_choice(ui,previous,peer)
+  if via is None:return
+  hops.append({'node':peer,'source':target,'family':family,'ipv6':ipv6,**({'via_warp':via} if via!='off' else {})});used.add(peer)
   ui.print('Маршрут: '+' → '.join(n.upper() for n in [entry]+[h['node'] for h in hops]))
   if len(used)>=min(len(data['nodes']),8) or not ui.yes_no('Добавить ещё одну ноду?',False):break
  if not hops:return
  policies=creation_policies(ui,[entry]+[h['node'] for h in hops])
  if policies is None:return
+ route_summary(ui,entry,hops,policies)
  name=ui.named_id('Название каскада',[r['id'] for r in info['node']['managed']])
  users=[]
  if info['node'].get('users'):

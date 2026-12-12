@@ -36,14 +36,17 @@ def status(operation):
         if i and 'warp' not in value['spec']:
             rows.append({'node':node,'available':False,'reason':'Вложенная цепочка: требуется отдельное преобразование','choice':None});continue
         result=call(value,node,'warp-status')
-        rows.append({'node':node,'available':True,'choice':result['choice'],'reserve':result.get('reserve',False)})
+        hops=value['spec'].get('hops',[])
+        rows.append({'node':node,'available':True,'choice':result['choice'],'reserve':result.get('reserve',False),
+            'next_node':value['nodes'][i+1] if i+1<len(value['nodes']) else None,
+            'via_warp':hops[i].get('via_warp','off') if i<len(hops) else 'off'})
     return {'operation':operation,'name':value['name'],'stages':rows,
         'scope':'Меняется выбранная ступень этого каскада. Трафик, вышедший в WARP здесь, не идёт на следующую ноду.'}
 
 
 def sync_label(operation):
     value=state(operation)
-    downstream=any(call(value,node,'warp-status')['choice']['traffic']!='off' for node in value['nodes'][1:])
+    downstream=any(call(value,node,'warp-status')['choice']['traffic']!='off' for node in value['nodes'][1:]) or any(h.get('via_warp','off')!='off' for h in value.get('spec',{}).get('hops',[]))
     return call(value,value['nodes'][0],'warp-label',{'downstream':downstream})
 
 

@@ -44,19 +44,31 @@ def require_healthy(value):
 def compose(config,catalog,node,name,source,hops,policies):
     nodes=[node['node']]+[h['offer']['exit'] for h in hops]
     policies=choices(policies,nodes)
-    result,profile=chain_model.compose(config,catalog,node,name,source,hops)
+    for h in hops:
+        if not isinstance(h,dict) or set(h)-{'via_warp'}!={'offer','family'}:raise ValueError('Некорректная ступень')
+        warp_profiles.slots.link_mode(h.get('via_warp','off'))
+    result,profile=chain_model.compose(config,catalog,node,name,source,[{k:v for k,v in h.items() if k!='via_warp'} for h in hops])
     meta=profile['managed_route']['chain']
     tags=[h['tag'] for h in meta['hops']]
     # Keep the existing entry route identity; it now sends the original
     # destination to the first node rather than nesting all later transports.
     first=relay_model.outbound(hops[0]['offer'],chain_model._address(hops[0]['offer'],hops[0]['family']),tags[-1])
     result['outbounds']=[o for o in result['outbounds'] if o['tag'] not in tags]+[first]
+    warp_profiles.slots.attach_link(result,first,hops[0].get('via_warp','off'))
     meta.update(mode='server-forward',owned_outbounds=[tags[-1]],outbounds_hash=chain_model._digest([first]),warp=policies)
+    for row,h in zip(meta['hops'],hops):row['via_warp']=h.get('via_warp','off')
     selected=policies[node['node']]
     result=warp_profiles.candidate(result,{**catalog,connection_policy.profile_id(name):profile},connection_policy.profile_id(name),selected['traffic'],selected['family'])
-    profile['warp_downstream']=any(v['traffic']!='off' for n,v in policies.items() if n!=node['node'])
+    profile['warp_downstream']=any(v['traffic']!='off' for n,v in policies.items() if n!=node['node']) or any(h.get('via_warp','off')!='off' for h in hops)
     profile['warp_enabled']=profile['warp_downstream'] or selected['traffic']!='off'
     return result,profile
+
+
+def require_link(hop):
+    family=warp_profiles.slots.link_mode(hop.get('via_warp','off'))
+    if family=='off':return
+    target=relay_model.outbound(hop['offer'],chain_model._address(hop['offer'],hop['family']),'link-check')['settings']['vnext'][0]
+    warp_profiles.slots.check_link(family,target['address'],target['port'])
 
 
 def owned(config,operation):

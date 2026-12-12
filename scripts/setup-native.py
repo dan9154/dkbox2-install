@@ -93,14 +93,43 @@ def collect(read=input):
         node['torrserver_site']=domain(ask('Отдельное HTTPS-имя TorrServer','video.'+node_id+'.'+site_zone,read))
         validate_node(node)
     options+=['--warp',choose('Установить отдельный WARP (без назначения трафика)',('yes','no'),'yes',read)]
+    if choose('Подключить подготовленный кластер управления',('yes','no'),'no',read)=='yes':
+        path=Path(ask('Путь к приватному плану подключения этой ноды',read=read)).expanduser().resolve()
+        options+=['--cluster-plan',str(path)]
+        print('Будет проверен подготовленный план. Общий HTTPS и DNS-переключение требуют отдельной проверки; рабочие SSH-ключи не заменяются.')
+        if choose('Подготовить отдельный обычный сайт для адреса подписок',('yes','no'),'no',read)=='yes':
+            node['subscription_address']=domain(ask('Общий нейтральный адрес подписок',read=read))
+            style=choose('Оформление: journal — журнал, gallery — галерея, notes — заметки',
+                         ('journal','gallery','notes'),'journal',read)
+            title=ask('Название отдельного сайта этой ноды',read=read)
+            description=ask('Краткое описание сайта',read=read)
+            articles=[]
+            for number in range(1,4):
+                articles.append({'title':ask('Заголовок материала '+str(number),read=read),
+                                 'text':ask('Текст материала '+str(number),read=read)})
+            node['subscription_website']={'title':title,'description':description,'style':style,'articles':articles}
+            validate_node(node)
+            print('Материалы сайта будут подготовлены отдельно от Lampac. Публикация общего HTTPS требует проверки сертификата и маршрута на каждой ноде.')
+            if choose('Подготовить сертификат и применить отдельный HTTPS после установки адаптера',('yes','no'),'no',read)=='yes':
+                credential=Path(ask('Путь к приватному INI-файлу Certbot Cloudflare',read=read)).expanduser().resolve()
+                from subscription_https import credentials
+                credentials(credential)
+                options+=['--subscription-https-credentials',str(credential)]
+                print('Нужен установленный модуль Certbot dns-cloudflare. Записи A/AAAA этим этапом не переключаются.')
     return node, options
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--apply', action='store_true', help='After preview, ask for exact node ID before installing')
+    parser.add_argument('--apply', action='store_true', help='Установка после предпросмотра и подтверждения')
+    parser.add_argument('--plain', action='store_true', help='Текстовый режим без управления курсором')
+    parser.add_argument('--status', action='store_true', help='Ход установки, журнал и внешняя приёмка')
+    parser.add_argument('--legacy', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not sys.stdin.isatty():raise ValueError('Interactive terminal required; use install-native.py for explicit unattended options')
+    if not args.legacy:
+        from setup_wizard import main as wizard_main
+        return wizard_main(apply=args.apply,plain=args.plain,status=args.status)
     if args.apply:
         if os.geteuid() != 0 or ROOT != Path('/opt/dkbox2'):raise ValueError('Run reviewed repository as root from /opt/dkbox2')
         for value in ('/etc/x-ui', '/usr/local/x-ui', '/etc/dkbox-xray', '/opt/lampac'):

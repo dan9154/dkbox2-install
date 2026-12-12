@@ -135,6 +135,8 @@ def cleanup(operation, revoking=False):
     state['state'] = 'recovering'; save(operation, state)
     if state['user'] in keys:
         del keys[state['user']]; write_keys(keys)
+    from dns_policy import forget_fleet_key
+    forget_fleet_key(state['key'])
     unresolved = []
     for node in state['nodes']:
         try:
@@ -172,6 +174,8 @@ def issue(user, nodes):
         if user in keys: raise ValueError('Personal key appeared during provisioning')
         state['state'] = 'publishing'; save(operation, state)
         keys[user] = state['key']; write_keys(keys)
+        from dns_policy import authorize_fleet_key
+        authorize_fleet_key(state['key'],state['nodes'])
         if load_keys().get(user) != state['key']: raise ValueError('Publisher key readback failed')
         state['state'] = 'committed'; save(operation, state)
     except BaseException:

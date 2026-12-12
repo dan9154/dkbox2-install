@@ -61,6 +61,7 @@ def record_preview(node,action,params,preview):
     identifier=uuid.uuid4().hex;created=time.time()
     with database() as db:
         db.execute('begin immediate')
+        assert_not_retiring(db,node)
         if db.execute('select 1 from jobs where node=? and token=?',(node,token)).fetchone():raise ValueError('This plan is already in the queue')
         db.execute('insert into jobs values(?,?,?,?,?,?,?,?,?)',(identifier,node,action,json.dumps(params),token,created,created+preview['expires_in'],'prepared',None))
     return {'id':identifier,'node':node,'action':action,'params':params,'expires_in':min(300,preview['expires_in']),'state':'prepared'}
@@ -68,8 +69,9 @@ def record_preview(node,action,params,preview):
 
 def approve(identifier):
     with database() as db:
-        db.execute('begin immediate');row=db.execute('select state,expires from jobs where id=?',(identifier,)).fetchone()
+        db.execute('begin immediate');row=db.execute('select state,expires,node from jobs where id=?',(identifier,)).fetchone()
         if not row or row['state']!='prepared' or row['expires']<time.time():raise ValueError('Plan is not awaiting confirmation or expired')
+        assert_not_retiring(db,row['node'])
         db.execute("update jobs set state='queued' where id=?",(identifier,))
     # Wake the worker after the commit. The periodic timer remains a fallback.
     if os.name == 'posix' and DB == Path('/var/lib/dkbox2/management/jobs.sqlite'):
@@ -86,13 +88,14 @@ def cancel(identifier):
         if db.execute("update jobs set state='cancelled' where id=? and state in ('prepared','queued')",(identifier,)).rowcount!=1:raise ValueError('Only unstarted jobs may be cancelled')
 
 
-def work():
+def _work():
     with database() as db:
         db.execute('begin immediate')
         if db.execute("select count(*) from jobs where state in ('running','unknown')").fetchone()[0]:return {'started':False,'reason':'Resolve the unfinished operation first'}
         row=db.execute("select * from jobs where state='queued' order by created limit 1").fetchone()
         if not row:return {'started':False}
         job=dict(row)
+        assert_not_retiring(db,job['node'])
         if job['expires']<time.time():
             db.execute("update jobs set state='expired' where id=?",(job['id'],));return {'started':False,'expired':job['id']}
         db.execute("update jobs set state='running' where id=?",(job['id'],))
@@ -103,6 +106,12 @@ def work():
         state='unknown';result={'ok':False,'output':'Delivery interrupted; reconcile against remote audit before any further operation'}
     with database() as db:db.execute('update jobs set state=?,result=? where id=?',(state,json.dumps(result),job['id']))
     return {'id':job['id'],'state':state,'result':result}
+
+
+def assert_not_retiring(db,node):
+    if db.execute("select 1 from sqlite_master where name='node_retirement_rows'").fetchone():
+        if db.execute("select 1 from node_retirement_rows where node=? and state='applied'",(node,)).fetchone():
+            raise ValueError('Нода выводится из эксплуатации; новые задания запрещены')
 
 
 def reconcile(identifier):
@@ -136,6 +145,11 @@ def cancel_delivery(identifier):
 
 def listing():
     with database() as db:return [dict(r) for r in db.execute('select id,node,action,created,state,result from jobs order by created desc limit 100')]
+
+
+def work():
+    from cluster_fence import access
+    with access(coordinator=True):return _work()
 
 
 def main():

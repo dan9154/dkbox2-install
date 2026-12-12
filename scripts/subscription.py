@@ -68,7 +68,7 @@ def browser_request(ua, accept, explicit_format=False, view=None):
 def import_page(title, path, count):
     # Use the configured host, never an untrusted Host header. Explicit text also
     # keeps browser-like app fetches from receiving this page during import.
-    base_url='https://'+NODE['address']+path
+    base_url='https://'+NODE.get('subscription_address',NODE['address'])+path
     page_url=base_url+'/open'
     url=base_url+'?format=text'
     safe=html.escape(url,quote=True)
@@ -155,7 +155,7 @@ def full_config(c):
     if not c.get('dial_ipv4') and c['address'] != NODE['address']:
         raise ValueError('Remote profile requires explicit dial_ipv4')
     dial_ip=c.get('dial_ipv4',NODE['ipv4'])
-    policy=profile(NODE['address'],own_zones=NODE['own_zones'])
+    policy=profile(NODE.get('subscription_address',NODE['address']),own_zones=NODE['own_zones'])
     rules=[{'type':'field','inboundTag':['client-dns'],'ip':['77.88.8.8'],'outboundTag':'direct'},
            {'type':'field','inboundTag':['client-dns'],'outboundTag':'proxy'},
            {'type':'field','port':'53','outboundTag':'dns-out'}]
@@ -211,7 +211,7 @@ def headers(packages, full=False, incy=True, supported=True, title=None):
         return {k:v for k,v in h.items() if not k.startswith('Per-App-')}
     if not full or incy:
         updated=int(max(Path(__file__).stat().st_mtime,(ROOT/'scripts/client_policy.py').stat().st_mtime,GEO.stat().st_mtime))
-        p=profile(NODE['address'],updated=updated,own_zones=NODE['own_zones']);p['Name']='DKBOX 2.0 • RU Direct • '+NODE['node'].upper()
+        p=profile(NODE.get('subscription_address',NODE['address']),updated=updated,own_zones=NODE['own_zones']);p['Name']='DKBOX 2.0 • RU Direct • '+NODE['node'].upper()
         h['Routing']=('incy' if incy else 'happ')+'://routing/onadd/'+base64.b64encode(json.dumps(p,ensure_ascii=False,separators=(',',':')).encode()).decode()
         h['Routing-Geo-Update-Interval']='24'
         if not incy:
@@ -223,16 +223,18 @@ PROFILE_FILES=['pilot-client.json']+['direct-ru-xhttp-client.json','direct-ru-ml
 
 
 def load_catalog(creds):
-    discovered={p.name for pattern in ('cascade-*-client.json','direct-*-client.json') for p in creds.glob(pattern)}
-    names=PROFILE_FILES+sorted(name for name in discovered if name not in PROFILE_FILES)
-    catalog={Path(name).stem:json.loads((creds/name).read_text())
-             for name in names if (creds/name).exists()}
+    from cluster_users import catalog_directory
+    central=catalog_directory(creds);catalog={}
+    for source in dict.fromkeys((creds,central)):
+        discovered={p.name for pattern in ('cascade-*-client.json','direct-*-client.json') for p in source.glob(pattern)}
+        names=PROFILE_FILES+sorted(name for name in discovered if name not in PROFILE_FILES)
+        catalog.update({Path(name).stem:json.loads((source/name).read_text()) for name in names if (source/name).exists()})
     return dict(sorted(catalog.items(),key=lambda item:profile_order(item[1])))
 
 
 def profile_order(c):
     if c.get("warp_test"):
-        return (True, 2, 99, {"ru-youtube": 0, "de-youtube": 1, "both": 2, "interhop-warp": 3, "interhop-direct": 4}[c["warp_test"]["mode"]])
+        return (True, 2, 99, {"ru-youtube": 0, "de-youtube": 1, "both": 2, "interhop-warp": 3, "interhop-direct": 4, "interhop-youtube": 5}[c["warp_test"]["mode"]])
     # dkbox-managed-connections-profile_order
     if c.get('managed_route'):
         m=c['managed_route'];return (m['kind']=='cascade',9,9,0,m['entry'],m['id'])
@@ -254,7 +256,8 @@ def main():
     creds=Path(os.environ.get('CREDENTIALS_DIRECTORY','/etc/dkbox-xray'))
     catalog=load_catalog(creds)
     clients=list(catalog.values())
-    state=json.loads((creds/'subscription.json').read_text())
+    from cluster_users import owner_state
+    state=owner_state(creds)
     from app_bypass import load as load_bypass
     packages=load_bypass(ROOT)
     class Handler(BaseHTTPRequestHandler):

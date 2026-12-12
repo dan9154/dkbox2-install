@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Root-only user administration on an entry node; personal URLs are explicit.
+"""Root-only user administration; personal URLs are explicit.
 
-Only local entry profiles may be assigned. No expiry, quotas or device limits
-are claimed. Apply replaces personal credentials, preserving template users.
+Standalone mode manages local entries. Opt-in cluster mode coordinates the
+actual entry nodes. Expiry, quotas and device limits are not claimed here.
+Apply replaces personal credentials, preserving template users.
 """
 import argparse
 import copy
@@ -20,6 +21,11 @@ from user_registry import candidate, new_user, validate, edit
 BASE = Path('/var/lib/dkbox2/users')
 REGISTRY = BASE/'registry.json'
 SERVER = Path('/etc/dkbox-xray/server.json')
+
+
+def share_url(node,path,machine=False):
+    url='https://'+node.get('subscription_address',node['address'])+path
+    return url+'?format=text' if machine else url+'/open'
 
 
 def atomic(path, data, group=None):
@@ -40,6 +46,8 @@ def run(*args):
 
 def apply(old, new, user_id, catalog, address, group):
     validate(new)
+    import cluster_users
+    if cluster_users.enabled():return cluster_users.publish(old,new,catalog,group)
     previous = json.loads(SERVER.read_text())
     target = next((u for u in new['users'] if u['id'] == user_id),None)
     if target is None:
@@ -78,14 +86,15 @@ def main():
     # Expose it in management without copying UUIDs or changing its URL.
     if a.id==node['owner']:
         if a.action=='url':
-            state=json.loads(Path('/etc/dkbox-xray/subscription.json').read_text())
-            url='https://'+node['address']+state['path']
-            print(url+'?format=text' if a.machine else url+'/open');return
+            from cluster_users import owner_state
+            state=owner_state(Path('/etc/dkbox-xray'))
+            print(share_url(node,state['path'],a.machine));return
         if a.action not in ('list','catalog'):
             raise ValueError('Owner credentials are preserved; this operation only manages personal users')
     if a.action=='catalog':
         from assignment_menu import metadata
-        local=[(key,value) for key,value in catalog.items() if value['address']==node['address'] and value.get('cascade')]
+        from cluster_users import enabled as clustered
+        local=[(key,value) for key,value in catalog.items() if (clustered() or value['address']==node['address']) and value.get('cascade')]
         print(json.dumps({'local_profiles':[key for key,_ in local],
                           'profiles':[{'id':key,'title':profile_title(value),'menu':metadata(value)} for key,value in local],
                           'display_profiles':[{'id':key,'title':profile_title(value)} for key,value in catalog.items()]},ensure_ascii=False));return
@@ -125,8 +134,7 @@ def main():
                 from dns_policy import key_for
                 policy_for(a.id,key_for(a.id))
         if a.action=='url':
-            url='https://'+node['address']+user['path']
-            print(url+'?format=text' if a.machine else url+'/open');return
+            print(share_url(node,user['path'],a.machine));return
         if a.action=='assign':
             if a.profiles is None:raise ValueError('Explicit profile list required')
             user['assignments']={key:user['assignments'].get(key,str(uuid.uuid4())) for key in a.profiles}

@@ -67,7 +67,7 @@ def check_one(row, host, packages, fetch=None):
         return {**result,'status':'error','error':'HTTPS-ответ не получен; проверьте DNS, TLS и доступность'}
 
 def run(creds, registry, node, catalog, packages):
-    host=node['address']
+    host=node.get('subscription_address',node['address'])
     parsed=urlsplit('https://'+host)
     if parsed.hostname!=host or parsed.path or parsed.port or parsed.username:
         raise ValueError('Invalid configured subscription host')

@@ -151,8 +151,10 @@ def configure(request):
         verify(state);state['forward']['state']='ready';save(token,state);return public(token,state)
     forward.require_healthy(selected)
     original=CONFIG.read_bytes()
-    candidate,receipt=warp_stage_policy.prepare(json.loads(original),{},'',token,selected,request['next'],request['family'],state['offer'])
-    state['forward']={'state':'applying','request_hash':fingerprint,'choice':selected,'owned':forward.owned(candidate,token)}
+    via=request.get('via_warp','off')
+    candidate,receipt=warp_stage_policy.prepare(json.loads(original),{},'',token,selected,request['next'],request['family'],state['offer'],via_warp=via)
+    if request['next'] is not None:forward.require_link({'offer':request['next'],'family':request['family'],'via_warp':via})
+    state['forward']={'state':'applying','request_hash':fingerprint,'choice':selected,'via_warp':via,'owned':forward.owned(candidate,token)}
     save(token,state)
     apply(candidate,original)
     verify(state);state['forward']['state']='ready';save(token,state)
@@ -250,6 +252,7 @@ def handle(request):
     expected['local-reserve-set']={'action','operation','enabled','family','expected'}
     expected['clone']={'action','operation','entry','uuid'}
     expected['clone-plan']={'action','uuid'}
+    if action=='configure' and 'via_warp' in request:expected[action]=expected[action]|{'via_warp'}
     if action not in expected or set(request)!=expected[action]:raise ValueError('Unsupported relay request')
     with locked():
         if action=='inventory':return inventory()

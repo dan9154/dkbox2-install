@@ -60,7 +60,7 @@ def full_config(c):
     if not c.get('dial_ipv4') and c['address'] != NODE['address']:
         raise ValueError('Remote profile requires explicit dial_ipv4')
     dial_ip = c.get('dial_ipv4', NODE['ipv4'])
-    policy = profile(NODE['address'], own_zones=NODE['own_zones'])
+    policy = profile(NODE.get('subscription_address', NODE['address']), own_zones=NODE['own_zones'])
     rules = [{'type': 'field', 'inboundTag': ['client-dns'], 'ip': ['77.88.8.8'], 'outboundTag': 'direct'}, {'type': 'field', 'inboundTag': ['client-dns'], 'outboundTag': 'proxy'}, {'type': 'field', 'port': '53', 'outboundTag': 'dns-out'}]
     for group, tag in [('Block', 'block'), ('Proxy', 'proxy'), ('Direct', 'direct')]:
         for suffix, key in [('Sites', 'domain'), ('Ip', 'ip')]:
@@ -92,7 +92,7 @@ def full_config(c):
 
 def profile_order(c):
     if c.get('warp_test'):
-        return (True, 2, 99, {'ru-youtube': 0, 'de-youtube': 1, 'both': 2, 'interhop-warp': 3, 'interhop-direct': 4}[c['warp_test']['mode']])
+        return (True, 2, 99, {'ru-youtube': 0, 'de-youtube': 1, 'both': 2, 'interhop-warp': 3, 'interhop-direct': 4, 'interhop-youtube': 5}[c['warp_test']['mode']])
     if c.get('managed_route'):
         m = c['managed_route']
         return (m['kind'] == 'cascade', 9, 9, 0, m['entry'], m['id'])

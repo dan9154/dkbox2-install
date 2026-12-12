@@ -102,8 +102,12 @@ def validate_spec(spec):
     if not isinstance(hops, list) or not 1 <= len(hops) < 8:
         raise ValueError('Select 2 to 8 distinct nodes')
     for hop in hops:
-        if not isinstance(hop, dict) or set(hop) != {'node', 'source', 'family', 'ipv6'}:
+        if not isinstance(hop, dict) or set(hop)-{'via_warp'} != {'node', 'source', 'family', 'ipv6'}:
             raise ValueError('Invalid chain hop')
+        from warp_slot_model import link_mode
+        link_mode(hop.get('via_warp','off'))
+        if hop.get('via_warp','off')!='off' and 'warp' not in spec:
+            raise ValueError('Межсерверный WARP требует серверных ступеней каскада')
         node = policy.identifier(hop['node'])
         if node in nodes:
             raise ValueError('A chain cannot revisit a node')
@@ -164,7 +168,7 @@ def create(spec):
                         offer['profile']['dial_ipv4'] != details[index]['ipv4'] or
                         offer.get('ipv6') != ipv6):
                     raise ValueError('Hop offer differs from preview')
-                offers.append({'offer': offer, 'family': hop['family']})
+                offers.append({'offer': offer, 'family': hop['family'],**({'via_warp':hop['via_warp']} if 'via_warp' in hop else {})})
                 lease_deadlines.append(reply['deadline'])
                 if time.time() + 330 >= reply['deadline']:
                     raise ValueError('Hop lease has insufficient acceptance time')
@@ -178,7 +182,8 @@ def create(spec):
                     relay_call(nodes[index+1],{'action':'configure','operation':leases[index],
                         'choice':spec['warp'][nodes[index+1]],
                         'next':following['offer'] if following else None,
-                        'family':following['family'] if following else 'v4'})
+                        'family':following['family'] if following else 'v4',
+                        **({'via_warp':following['via_warp']} if following and 'via_warp' in following else {})})
             if time.time() + 330 >= min(lease_deadlines):
                 raise ValueError('Подготовка WARP заняла срок аренды ступеней; создание отменено')
             result = entry_call(nodes[0], {'action': 'create', 'operation': token,

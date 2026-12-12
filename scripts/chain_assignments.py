@@ -1,4 +1,4 @@
-"""Add one verified local-entry cascade to selected users, preserving access."""
+"""Assign a verified cascade, using the cluster coordinator when enabled."""
 import copy
 import json
 import hashlib
@@ -53,6 +53,18 @@ def publish(profile, users, expected_operation):
         if catalog.get(profile,{}).get('managed_route',{}).get('chain',{}).get('operation')!=expected_operation:
             raise ValueError('Каскад больше не принадлежит этой операции')
         old=json.loads(tx.REGISTRY.read_text());before=json.loads(tx.SERVER.read_text())
+        import cluster_users
+        if cluster_users.enabled():
+            from subscription import load_catalog
+            catalog=load_catalog(Path('/etc/dkbox-xray'))
+            if catalog.get(profile,{}).get('managed_route',{}).get('chain',{}).get('operation')!=expected_operation:raise ValueError('Центральный профиль конфликтует с новым каскадом')
+            new=copy.deepcopy(old);known={u['id'] for u in new['users']}
+            if not set(users)<=known:raise ValueError('Пользователь отсутствует в центральном реестре')
+            for user in new['users']:
+                if user['id'] in users:user['assignments'].setdefault(profile,str(uuid.uuid4()))
+            if new==old:return {'state':'assigned','count':len(users),'changed':False}
+            result=cluster_users.publish(old,new,catalog,data_group(),transaction_id=transaction_id)
+            return {'state':'assigned','count':len(users),'changed':True,'transaction':result['transaction']}
         new,configured,changed=candidate(old,before,catalog,node['address'],profile,users)
         if not changed:return {'state':'assigned','count':len(users),'changed':False}
         result=tx.publish(old,new,configured,changed,data_group(),before,transaction_id=transaction_id)

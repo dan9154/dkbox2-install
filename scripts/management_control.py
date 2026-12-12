@@ -343,6 +343,22 @@ def command(action, params):
             if params['external_tested'] is not True:raise ValueError('External client DNS test required')
             args+=['--external-tested']
         return args,op not in ('status','nodes','plan')
+    if action=='node-retirement-target':
+        fields('request')
+        request=params['request']
+        if not isinstance(request,dict) or len(json.dumps(request))>1024:raise ValueError('Invalid retirement request')
+        op=request.get('operation')
+        if op not in ('prepare','chunk','fence','verify','restore','status','accept','hold'):raise ValueError('Unknown retirement action')
+        return ['python3',str(ROOT/'node_retirement_target.py'),'control',json.dumps(request)],op in ('prepare','fence','restore','accept','hold')
+    if action=='node-cleanup':
+        fields('request')
+        request=params['request']
+        if not isinstance(request,dict) or len(json.dumps(request))>16384:raise ValueError('Invalid cleanup request')
+        op=request.get('operation')
+        if op not in ('dependencies','prepare','apply','accept','rollback','status','verify','hold'):raise ValueError('Unknown cleanup operation')
+        if op in ('apply','accept','rollback','status','verify','hold'):
+            if not isinstance(request.get('id'),str) or not re.fullmatch('[a-f0-9]{32}',request['id']):raise ValueError('Invalid cleanup ID')
+        return ['python3',str(ROOT/'node_retirement_cleanup.py'),'control',json.dumps(request)],op not in ('dependencies','prepare','status','verify')
     if action=='node-retirement-scan':
         fields('identity')
         from node_retirement import validate_identity
@@ -715,7 +731,7 @@ def response_output(raw):
     return raw
 
 
-def execute(request):
+def _execute(request):
     if not isinstance(request,dict):raise ValueError('Request must be an object')
     action=request.get('action');params=request.get('params',{})
     if action in ('operation-status','operation-cancel'):
@@ -759,7 +775,7 @@ def execute(request):
             db.execute("update operations set state='running' where id=?",(operation,))
     interrupted=False
     try:
-        p=subprocess.run(args,text=True,capture_output=True,timeout=1200 if action=='warp-install-apply' else 360,env=dict(os.environ,XRAY_LOCATION_ASSET='/var/lib/dkbox2/geo/current'))
+        p=subprocess.run(args,text=True,capture_output=True,timeout=1200 if action=='warp-install-apply' else 360,env=dict(os.environ,XRAY_LOCATION_ASSET='/var/lib/dkbox2/geo/current',DKBOX_USER_MANAGEMENT_TOKEN=operation if operation and action.startswith('users-') else ''))
         # Handler failure output may contain configuration values: never persist it.
         result={'ok':p.returncode==0,'exit_code':p.returncode,'output':response_output(p.stdout) if p.returncode==0 else 'Handler failed; inspect local service journal and rollback state.'}
         if (action.startswith('lampac-account-') or action=='service-access-set') and p.returncode!=0:
@@ -785,8 +801,20 @@ def execute(request):
         interrupted=True
         result={'ok':False,'exit_code':-1,'output':'Handler interrupted; verify local rollback and service health.'}
     if operation:
+        if action.startswith('users-'):
+            from cluster_users import management_outcome
+            outcome=management_outcome(operation)
+            if outcome is not None:result=outcome;interrupted=outcome['pending']
         with connect() as db:db.execute('update operations set state=?,result=? where id=?',('unknown' if interrupted else 'succeeded' if result['ok'] else 'failed',json.dumps(result),operation))
     return result
+
+
+def execute(request):
+    if not isinstance(request,dict):raise ValueError('Request must be an object')
+    if request.get('phase') in ('preview','apply') or request.get('action')=='operation-cancel':
+        from cluster_fence import access
+        with access():return _execute(request)
+    return _execute(request)
 
 
 def main():

@@ -22,6 +22,9 @@ PATTERNS = (
     'var/lib/dkbox2/chain-management/*/state.json',
     'var/lib/dkbox2/relay-management/*/state.json',
     'var/lib/dkbox2/warp*/*.json', 'var/lib/dkbox-warp*/*.json',
+    'var/lib/dkbox2/warp-slots/*/config.json',
+    'var/lib/dkbox2/dns-devices/registry.json',
+    'var/lib/dkbox2/subscriber-dns/*/state.json',
     'etc/nginx/sites-enabled/*', 'etc/nginx/conf.d/*',
     'opt/lampac/init.conf', 'opt/lampac/users.json',
 )
@@ -79,6 +82,10 @@ def scan(identity, root=Path('/')):
     required = [root / 'etc/dkbox-xray/server.json', root / 'etc/dkbox2/management.json']
     problems = [{'path': str(p.relative_to(root)), 'reason': 'Нет обязательного источника'} for p in required if not p.is_file()]
     dependencies = []
+    historical = []
+    unit_text = '\n'.join(p.read_text(errors='replace') for pattern in
+        ('etc/systemd/system/*.service','etc/systemd/system/*.service.d/*.conf')
+        for p in root.glob(pattern) if p.is_file())
     hashes = []
     for path in files:
         relative = str(path.relative_to(root))
@@ -90,8 +97,19 @@ def scan(identity, root=Path('/')):
             raw = path.read_bytes()
             hashes.append((relative, tx.digest(raw)))
             text = raw.decode('utf-8')
+            if ('/dkbox-warp-tests/' in '/'+relative and
+                    (path.name.startswith('before-') or '.before-' in path.name) and
+                    '/'+relative not in unit_text):
+                historical.append(relative)
+                continue
             if path.suffix == '.json':
                 data = json.loads(text)
+                if '/subscriber-dns/' in relative and data.get('state') in ('revoked','rolled_back'):
+                    historical.append(relative)
+                    continue
+                if relative == 'var/lib/dkbox2/warp-interhop-tests/receipt.json' and data.get('state') in ('accepted','rolled_back'):
+                    historical.append(relative)
+                    continue
                 # Completed rollback history is not a live dependency.
                 if '/chain-management/' in relative or '/relay-management/' in relative:
                     if data.get('state') in ('removed', 'rolled_back'):
@@ -108,7 +126,7 @@ def scan(identity, root=Path('/')):
         except (OSError, ValueError, UnicodeError):
             problems.append({'path': relative, 'reason': 'Источник не удалось полностью проверить'})
     # External DNS, clients and unregistered servers cannot be inferred locally.
-    return {'version': 1, 'node': local, 'at': time.time(), 'dependencies': dependencies,
+    return {'version': 1, 'node': local, 'at': time.time(), 'dependencies': dependencies, 'historical':historical,
             'problems': problems, 'fingerprint': tx.digest(json.dumps(hashes).encode()),
             'scope': 'local DKBOX configuration references; not external DNS or offline clients'}
 
@@ -126,7 +144,7 @@ def rpc(node, action, params=None):
     return json.loads(outer['output'])
 
 
-def plan(node):
+def plan(node, retiring=False):
     node = peer.identifier(node)
     role = json.loads(ROLE.read_text())
     if role['role'] != 'primary' or node in (role['node'], role['primary']):
@@ -135,13 +153,24 @@ def plan(node):
     nodes = aliases(original)
     if node not in nodes:
         raise ValueError('Нода не зарегистрирована')
-    identity = validate_identity(rpc(node, 'node-identity'))
+    cache = ARCHIVE/'identities'/(node+'.json')
+    try:
+        identity = validate_identity(rpc(node, 'node-identity'))
+        if retiring:
+            cache.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
+            tx.atomic(cache,json.dumps({'identity':identity,'ssh_hash':tx.digest(original)}).encode())
+    except (ValueError,OSError,subprocess.SubprocessError):
+        if not retiring or not cache.exists():raise
+        cached=json.loads(cache.read_text())
+        if cached['ssh_hash']!=tx.digest(original):raise ValueError('Реестр изменился; идентичность недоступной ноды требует проверки')
+        identity=validate_identity(cached['identity'])
     if identity['node'] != node or identity.get('primary') != role['node']:
         raise ValueError('Идентичность ноды не совпадает с реестром')
     reports = [scan(identity)]
     if 'ipv6' not in identity:
         reports[0]['problems'].append({'path': '', 'reason': 'Нода не предоставила перечень IPv6; обновите компонент проверки'})
     for name in sorted(nodes):
+        if retiring and name==node:continue
         try:
             report = rpc(name, 'node-retirement-scan', {'identity': identity})
             if report.get('node') != name or report.get('version') != 1:
@@ -161,12 +190,13 @@ def plan(node):
     return result
 
 
-def detach(node, expected, external_review=False):
+def detach(node, expected, external_review=False, backup_sha256=None):
     """Remove only a dependency-free management registration. Keys stay intact."""
     if not external_review:
         raise ValueError('Нужна проверка внешних DNS-записей, клиентов и резервов')
     with peer.locked():
-        current = plan(node)
+        if backup_sha256 is not None and not re.fullmatch('[a-f0-9]{64}',backup_sha256):raise ValueError('Нужен SHA256 проверенного архива уходящей VPS')
+        current = plan(node,retiring=True) if backup_sha256 is not None else plan(node)
         if current['blocked']:
             raise ValueError('Сначала устраните зависимости и неизвестные состояния')
         if current['fingerprint'] != expected:
@@ -181,7 +211,7 @@ def detach(node, expected, external_review=False):
         folder.mkdir(mode=0o700)
         tx.atomic(folder / 'before', before)
         tx.atomic(folder / 'after', after)
-        state = {'node': node, 'state': 'prepared', 'before': tx.digest(before), 'after': tx.digest(after), 'at': time.time(), 'plan': current}
+        state = {'node': node, 'state': 'prepared', 'before': tx.digest(before), 'after': tx.digest(after), 'at': time.time(), 'plan': current, 'verified_archive_sha256':backup_sha256}
         tx.atomic(folder / 'state.json', json.dumps(state).encode())
         peer.audit('node-detach-prepared', {'node': node, 'operation': folder.name})
         if peer.SSH_CONFIG.read_bytes() != before:

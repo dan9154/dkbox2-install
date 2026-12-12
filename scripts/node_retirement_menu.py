@@ -53,14 +53,32 @@ def view(ui, node=None):
         raise ValueError('Вывод нод доступен на главной ноде')
     while True:
         ui.title('📤 Вывод ноды · зависимости и восстановление')
-        ui.print('Удаляется только регистрация свободной ноды. VPN, службы, ключи и данные VPS сохраняются.')
-        ui.print('Полная очистка VPS и автоматический перенос зависимостей пока недоступны.')
-        ui.print('1. Проверить зависимости\n2. Восстановить регистрацию из архива\n0. Назад')
+        ui.print('Сначала очистите зависимости на сохраняемых нодах, затем уберите регистрацию.')
+        ui.print('Ключи и архивы сохраняются. Диск уходящей VPS не стирается.')
+        ui.print('1. Проверить зависимости\n2. Восстановить регистрацию из архива\n3. Очистить зависимости и обновить подписки\n4. Завершить вывод архивированной ноды\n5. Проверка и откат незавершённой очистки\n0. Назад')
+        ui.print('6. 📤 Полное автоматическое удаление: услуги, очередь, архив, DNS и подписки')
         choice = ui.prompt()
         if choice == '0':
             return
         try:
-            if choice == '2':
+            if choice=='6':
+                from node_retirement_full import menu
+                menu(ui,node)
+            elif choice in ('3','5'):
+                cleanup_view(ui,node,new=choice=='3')
+            elif choice=='4':
+                target=node or ui.select_items('Уходящая нода',[{'id':n,'label':n.upper()} for n in retirement.aliases(retirement.peer.SSH_CONFIG.read_bytes())])
+                if not target:continue
+                report=retirement.plan(target,retiring=True)
+                if report['blocked']:
+                    show_dependencies(ui,report['reports']);ui.print('⛔ Есть действующие зависимости или неизвестное состояние.');continue
+                ui.print('На сохраняемых нодах зависимостей не найдено. Проверьте внешние DNS-записи и устройства со старыми профилями.')
+                checksum=ui.prompt('SHA256 проверенного архива уходящей VPS (0 — назад): ').strip()
+                if checksum=='0':continue
+                if ui.confirm_operation('Архив проверен; убрать '+target.upper()+' из управления, сохранив ключи'):
+                    operation=retirement.detach(target,report['fingerprint'],external_review=True,backup_sha256=checksum)
+                    ui.print('✅ Нода выведена из управления. Архив регистрации: '+operation)
+            elif choice == '2':
                 rows = []
                 for file in sorted(retirement.ARCHIVE.glob('*/state.json')):
                     data = json.loads(file.read_text())
@@ -91,3 +109,36 @@ def view(ui, node=None):
         except (ValueError, OSError, RuntimeError) as error:
             ui.print('⚠ ' + str(error))
             ui.prompt('Enter — назад: ')
+
+
+def cleanup_view(ui,node=None,new=True):
+    import node_retirement_batch as batch
+    if new:
+        target=node or ui.select_items('Какую ноду выводим?',[
+            {'id':n,'label':n.upper()} for n in retirement.aliases(retirement.peer.SSH_CONFIG.read_bytes())])
+        if not target:return
+        ui.print('Проверяю все сохраняемые ноды и готовлю резервные копии. Настройки пока не применяются.')
+        state=batch.prepare(target)
+        for peer,plan in state['plans'].items():
+            ui.print('🌐 '+peer.upper()+': профилей убрать '+str(len(plan['removed_profiles']))+
+                     ', пользователей затронуто '+str(len(plan['changed_users'])))
+            ui.print('Перезапуск: '+(', '.join(plan['services']) or 'не требуется'))
+        ui.print('Личные ссылки и оставшиеся UUID сохраняются. Если у пользователя не останется VPN, операция будет заблокирована.')
+        if not ui.confirm_operation('Убрать зависимости '+target.upper()+'; возможны короткие переподключения VPN'):return
+        ui.print('После применения автоматически проверю службы, оставшиеся зависимости и HTTPS-подписки всех нод. Ошибка вызовет откат.')
+        state=batch.apply_checked(state['id'])
+        ui.print('✅ Автоматическая проверка пройдена. Проверка VPN с устройства остаётся отдельной.')
+    else:
+        rows=[s for s in batch.history() if s['state'] in ('awaiting_acceptance','needs_recovery','applying')]
+        selected=ui.select_items('Незавершённые операции',[{'id':s['id'],'label':s['node'].upper()+' · '+{'awaiting_acceptance':'ожидает проверки','needs_recovery':'нужно восстановление','applying':'применение'}[s['state']]} for s in rows])
+        if not selected:return
+        state=batch.read(selected)
+    ui.print('Проверьте подписки и VPN на устройстве. Без подтверждения изменения откатятся через 8 минут после применения каждой ноды.')
+    choice=ui.select_items('Результат проверки',[
+        {'id':'accept','label':'✅ Подписки и трафик проверены — сохранить'},
+        {'id':'rollback','label':'↩ Вернуть прежние настройки'}])
+    if choice=='accept':
+        batch.verify(state['id'])
+        batch.accept(state['id'])
+        ui.print('✅ Очистка подтверждена. Завершите вывод через пункт 4 после проверки архива и внешних зависимостей.')
+    elif choice=='rollback':batch.rollback(state['id']);ui.print('✅ Прежние настройки восстановлены.')

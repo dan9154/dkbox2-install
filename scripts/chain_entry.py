@@ -113,6 +113,7 @@ def create(request):
         import warp_chain_model
         warp_chain_model.require_healthy(request['warp'][node['node']])
         candidate,profile=warp_chain_model.compose(config,catalog,node,name,source,hops,request['warp'])
+        warp_chain_model.require_link(hops[0])
     else:
         candidate, profile = chain_model.compose(config, catalog, node, name, source, hops)
     profile['managed_route']['chain']['operation'] = token

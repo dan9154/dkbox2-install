@@ -63,6 +63,7 @@ def check(node,dns=False,torrserver=False,bootstrap=False):
     if not errors:
         ports=[('0.0.0.0',p,socket.SOCK_STREAM) for p in (80,443)]
         ports += [('127.0.0.1',p,socket.SOCK_STREAM) for p in (8443,9118,2097,18443,10081,10082,10083,10084,10085,10086,10087)]
+        if node.get('cover_website'):ports.append(('127.0.0.1',19180,socket.SOCK_STREAM))
         if dns:ports += [('0.0.0.0',853,socket.SOCK_STREAM),('127.0.0.1',18080,socket.SOCK_STREAM),('127.0.0.1',19199,socket.SOCK_STREAM),('127.0.0.1',5354,socket.SOCK_STREAM),('127.0.0.1',5354,socket.SOCK_DGRAM)]
         if torrserver:ports += [('127.0.0.1',p,socket.SOCK_STREAM) for p in (9085,9088)]
         if node.get('torrserver_site'):

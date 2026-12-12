@@ -4,6 +4,36 @@ from pathlib import Path
 # Kept only for old private migration-script imports. No built-in deployment.
 NODES={}
 HOSTS_FILE=Path(os.environ.get('DKBOX_DNS_HOSTS','/etc/dkbox2/dns-hosts.json'))
+FLEET_FILE=Path('/etc/dkbox2/dns-fleet.json')
+
+
+def ordered(inventory):
+    default=[n for n in ('de','nl','fi','ru') if n in inventory]
+    default+=sorted(set(inventory)-set(default))
+    if not FLEET_FILE.exists():return default
+    stored=json.loads(FLEET_FILE.read_text()).get('order',[])
+    if not isinstance(stored,list) or len(set(stored))!=len(stored):raise ValueError('Invalid DNS order')
+    return [n for n in stored if n in inventory]+[n for n in default if n not in stored]
+
+
+def authorize_fleet_key(key,confirmed_nodes):
+    """New personal keys join auto-DNS only after all published nodes confirm."""
+    if not FLEET_FILE.exists():return
+    import native_transaction as tx
+    from dns_enrollment_policy import key as validate_key
+    validate_key(key)
+    if not set(nodes())<=set(confirmed_nodes):return
+    state=json.loads(FLEET_FILE.read_text());fingerprint=tx.digest(key.encode())
+    if fingerprint not in state['keys']:
+        state['keys'].append(fingerprint);tx.atomic(FLEET_FILE,json.dumps(state).encode(),FLEET_FILE.stat())
+
+
+def forget_fleet_key(key):
+    if not FLEET_FILE.exists():return
+    import native_transaction as tx
+    state=json.loads(FLEET_FILE.read_text());fingerprint=tx.digest(key.encode())
+    if fingerprint in state.get('keys',[]):
+        state['keys'].remove(fingerprint);tx.atomic(FLEET_FILE,json.dumps(state).encode(),FLEET_FILE.stat())
 
 
 def nodes():
@@ -39,8 +69,7 @@ def apply(config,key):
         own_domestic=[dict(domestic,address='https://'+inventory['ru']['host']+'/resolve/'+key,timeoutMs=2000)]
         config['routing']['rules'].insert(0,{'type':'field','inboundTag':['client-dns'],
             'domain':['full:'+inventory['ru']['host']],'outboundTag':'direct'})
-    order=[name for name in ['de','nl','fi','ru'] if name in inventory]
-    order+=sorted(set(inventory)-set(order))
+    order=ordered(inventory)
     config['dns']['servers']=own_domestic+[domestic]+[
         {'address':'https://'+inventory[n]['host']+'/resolve/'+key,'timeoutMs':2000}
         for n in order]+[

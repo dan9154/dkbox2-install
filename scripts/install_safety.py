@@ -24,7 +24,7 @@ PROTECTED=('/etc/dkbox-xray/server.json','/etc/dkbox-xray/pilot-client.json','/e
            '/etc/nginx/conf.d/23-dkbox2-mtproto-acme.conf','/etc/nginx/conf.d/24-dkbox2-mtproto-cover.conf',
            '/etc/nginx/modules-enabled/99-dkbox2-mtproto.conf',
            '/etc/dkbox2-torrserver/registry.json','/var/lib/dkbox2-torrserver/accs.db',
-           '/etc/nginx/conf.d/25-dkbox2-torrserver.conf')
+           '/etc/nginx/conf.d/25-dkbox2-torrserver.conf','/var/www/dkbox2-cover/index.html')
 
 
 def begin(commands,node=None):

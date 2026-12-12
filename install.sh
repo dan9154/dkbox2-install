@@ -2,14 +2,14 @@
 set -euo pipefail
 umask 077
 
-RELEASE_VERSION='0.1.1-rc.1'
+RELEASE_VERSION='0.1.2-rc.1'
 REPOSITORY='dan9154/dkbox2-install'
 VERIFIER_SHA256='ee14be396e7691abe0fb4430cc00f78a220efc8482f6ba55778308655e996938'
 VERIFY_ONLY=0
 case "${1:-}" in
   --verify-only) VERIFY_ONLY=1 ;;
   --help|-h)
-    printf 'DKBOX %s: чистая Ubuntu 24.04 amd64, root, systemd, свои домены.\n' "$RELEASE_VERSION"
+    printf 'DKBOX %s: чистая Ubuntu 24.04 / 26.04 amd64, root, systemd, свои домены.\n' "$RELEASE_VERSION"
     printf 'Не обновляет существующий DKBOX. --verify-only проверяет загрузку без установки.\n'
     exit 0 ;;
   '') ;;
@@ -23,8 +23,8 @@ if [[ "$VERIFY_ONLY" == 0 ]]; then
     [[ ! -e "$path" && ! -L "$path" ]] || { printf 'Существующие данные защищены: %s. Чистая установка отменена.\n' "$path" >&2; exit 1; }
   done
   . /etc/os-release
-  [[ "${ID:-}" == ubuntu && "${VERSION_ID:-}" == 24.04 && "$(uname -m)" == x86_64 ]] || {
-    printf 'Этот первый выпуск проверен только на Ubuntu 24.04 amd64.\n' >&2; exit 1;
+  [[ "${ID:-}" == ubuntu && ( "${VERSION_ID:-}" == 24.04 || "${VERSION_ID:-}" == 26.04 ) && "$(uname -m)" == x86_64 ]] || {
+    printf 'Требуется Ubuntu 24.04 или 26.04 amd64.\n' >&2; exit 1;
   }
   [[ "$(cat /proc/1/comm)" == systemd ]] || { printf 'Требуется systemd.\n' >&2; exit 1; }
   [[ -t 0 ]] || { printf 'Требуется интерактивная SSH-сессия. Не передавайте скрипт через curl | bash.\n' >&2; exit 1; }
@@ -94,15 +94,13 @@ find "$temp_dir/tree" -type d -exec chmod 0755 {} +
 mv -T -- "$temp_dir/tree" /opt/dkbox2
 printf 'Мастер запросит ваши домены, адрес VPS и параметры сервисов.\n'
 printf 'Нужно минимум 2 ГиБ RAM+swap и 4 ГиБ свободного места для установки.\n'
+# The installer runs independently of SSH. Keep its verified distribution after
+# this bootstrap's EXIT trap removes the download directory.
+install -d -m 0700 /var/lib/dkbox2/setup/distribution
+for artifact in dkbox2.tar.gz release.json release.sig; do
+  install -m 0600 "$temp_dir/$artifact" "/var/lib/dkbox2/setup/distribution/$artifact"
+done
+printf '%s\n' "$REPOSITORY" > /var/lib/dkbox2/setup/distribution/repository
+chmod 0600 /var/lib/dkbox2/setup/distribution/repository
+install -m 0755 /opt/dkbox2/templates/dkbox2-setup /usr/local/bin/dkbox2-setup
 python3 /opt/dkbox2/scripts/setup-native.py --apply
-if [[ -f /etc/dkbox2/management.json && -f /opt/dkbox2/scripts/runtime_update.py ]]; then
-  python3 /opt/dkbox2/scripts/install-runtime-updater.py
-  python3 - "$REPOSITORY" <<'PY'
-import json,pathlib,sys
-p=pathlib.Path('/etc/dkbox2-update/source.json')
-if not p.exists():
-    p.write_text(json.dumps({'repository':sys.argv[1]})+'\n');p.chmod(0o600)
-PY
-  install -d -m 0700 /var/lib/dkbox2/runtime-updates
-  python3 /opt/dkbox2/scripts/runtime_update.py enrol --package "$temp_dir" --allow-local-baseline > /var/lib/dkbox2/runtime-updates/initial-registration.json
-fi

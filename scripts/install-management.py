@@ -76,8 +76,8 @@ def main():
         shutil.copyfile(ROOT/'templates'/name,Path('/etc/systemd/system')/name)
     subprocess.run(['systemctl','daemon-reload'],check=True)
     subprocess.run(['systemctl','enable','--now','dkbox2-config-recovery.timer'],check=True)
-    relay_recovery=['dkbox2-relay-exit-recovery','dkbox2-chain-entry-recovery','dkbox2-core-recovery']
-    if settings['role']=='primary':relay_recovery.extend(['dkbox2-relay-recovery','dkbox2-chain-recovery'])
+    relay_recovery=['dkbox2-relay-exit-recovery','dkbox2-chain-entry-recovery','dkbox2-core-recovery','dkbox2-dns-enrollment-node-recovery']
+    if settings['role']=='primary':relay_recovery.extend(['dkbox2-relay-recovery','dkbox2-chain-recovery','dkbox2-dns-enrollment-recovery'])
     for base in relay_recovery:
         for suffix in ('.service','.timer'):
             shutil.copyfile(ROOT/'templates'/(base+suffix),Path('/etc/systemd/system')/(base+suffix))

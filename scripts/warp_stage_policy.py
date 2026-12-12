@@ -20,7 +20,7 @@ def digest(value):
 
 
 def prepare(config, catalog, profile, operation, choice, next_offer=None,
-            next_family='v4', local_offer=None):
+            next_family='v4', local_offer=None, via_warp='off'):
     """Compile ONE stage, returning its candidate and private integrity receipt.
 
     Entry uses a unique catalog profile. Later stages use a dedicated lease,
@@ -28,6 +28,8 @@ def prepare(config, catalog, profile, operation, choice, next_offer=None,
     This function is not permission to change a working chain's topology.
     """
     relay_model.operation(operation)
+    warp_slot_model.link_mode(via_warp)
+    if next_offer is None and via_warp!='off':raise ValueError('У последней ступени нет следующей ноды')
     if not isinstance(choice, dict) or set(choice) != {'traffic', 'family'}:
         raise ValueError('Выберите трафик и режим WARP этой ступени')
     warp_slot_model.validate(choice['family'])
@@ -104,6 +106,7 @@ def prepare(config, catalog, profile, operation, choice, next_offer=None,
         if outbound.get('proxySettings') or outbound.get('streamSettings', {}).get('sockopt', {}).get('dialerProxy'):
             raise ValueError('Вложенный туннель запрещён для серверной ступени')
         result['outbounds'].append(outbound)
+        warp_slot_model.attach_link(result,outbound,via_warp)
     row = {'type': 'field', 'ruleTag': marker + '-next', 'user': emails,
            'network': 'tcp,udp', 'outboundTag': destination}
     for old in route_rows:
@@ -116,7 +119,7 @@ def prepare(config, catalog, profile, operation, choice, next_offer=None,
     rules.insert(pos, row)
     return result, {'version': 1, 'operation': operation, 'profile': profile,
                     'before': digest(config), 'after': digest(result),
-                    'choice': dict(choice), 'required_slot': choice['family'] if choice['traffic'] != 'off' else None}
+                    'choice': dict(choice), 'via_warp':via_warp, 'required_slot': choice['family'] if choice['traffic'] != 'off' else None}
 
 
 def restore(current, original, receipt):

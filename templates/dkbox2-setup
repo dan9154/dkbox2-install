@@ -1,0 +1,2 @@
+#!/bin/sh
+exec python3 /opt/dkbox2/scripts/setup-native.py --apply "$@"

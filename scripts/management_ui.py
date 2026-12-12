@@ -1742,6 +1742,7 @@ def main(dns_menu,xray_menu):
     from runtime_update_menu import view as runtime_update_view
     p=Path('/etc/dkbox2/management.json');role=json.loads(p.read_text()) if p.exists() else {}
     while True:
+        role=json.loads(p.read_text()) if p.exists() else {}
         title('🧰 DKBOX 2.0 · '+{'ru':'🇷🇺','fi':'🇫🇮','de':'🇩🇪','nl':'🇳🇱'}.get(role.get('node'),'🌐')+' '+role.get('node','?').upper()+' · '+('главная' if role.get('role')=='primary' else 'нода'),root=True,section='main')
         # Keep the original DKBOX subjects/order; handlers target native Xray.
         actions=[('🔌 Подключения VLESS',vpn_menu)]
@@ -1755,12 +1756,20 @@ def main(dns_menu,xray_menu):
             ('⬆ Обновление всего DKBOX',lambda:runtime_update_view(sys.modules[__name__])),
             ('⬆ Обновления Xray',core_menu),('📋 История операций',history_menu)]
         if role.get('role')=='primary':actions.append(('📬 Центральные задания',jobs_menu))
+        if Path('/etc/dkbox2/cluster-console.json').is_file():
+            from cluster_menu import view as cluster_view
+            actions.append(('🌐 Управление всей схемой',lambda:cluster_view(sys.modules[__name__])))
         for index,(label,_) in enumerate(actions,1):menu(str(index)+'. '+label)
         menu('0. Выход · M. Главное меню')
         try:
             c=prompt()
             if c=='0':return
-            if c.isdigit() and 1<=int(c)<=len(actions):actions[int(c)-1][1]()
+            if c.isdigit() and 1<=int(c)<=len(actions):
+                action=actions[int(c)-1][1]
+                if actions[int(c)-1][0]=='🌐 Управление всей схемой':action()
+                else:
+                    from cluster_fence import access
+                    with access(coordinator=action in (central_menu,cascades_menu,users_menu,jobs_menu)):action()
             else:print('Неизвестный пункт')
         except (MainMenu,RefreshSection):continue
         except (EOFError,KeyboardInterrupt):print('\nВыход');return
