@@ -87,7 +87,9 @@ def install(value):
     tx.atomic(RECEIPT, json.dumps(state).encode())
     try:
         CONFIG_DIR.mkdir(mode=0o750); os.chown(CONFIG_DIR, 0, group.gr_gid)
+        CONFIG_DIR.chmod(0o750)
         BINARY_DIR.mkdir(mode=0o755)
+        BINARY_DIR.chmod(0o755)
         STATE_DIR.mkdir(mode=0o700); os.chown(STATE_DIR, identity.pw_uid, group.gr_gid)
         tx.atomic(CONFIG_DIR / 'registry.json', (json.dumps(value, indent=2) + '\n').encode())
         runtime = CONFIG_DIR / 'config.toml'; tx.atomic(runtime, model.render(value)); runtime.chmod(0o640); os.chown(runtime, 0, group.gr_gid)

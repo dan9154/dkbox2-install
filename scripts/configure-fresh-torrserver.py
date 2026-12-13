@@ -54,7 +54,13 @@ def main():
         with ts.locked():installer.install(node['owner'])
         atomic(FRONT,https.render(node,port));FRONT.chmod(0o644);reload_nginx()
         value=ts.load()
-        checks=https.check('127.0.0.1',port,node['torrserver_site'],value['owner'],value['users'][value['owner']])
+        import time
+        for attempt in range(20):
+            try:
+                checks=https.check('127.0.0.1',port,node['torrserver_site'],value['owner'],value['users'][value['owner']]);break
+            except (OSError,RuntimeError):
+                if attempt==19:raise
+                time.sleep(.25)
         stage.update(state='awaiting_external_acceptance',checks=checks);atomic(RECEIPT,ts.encoded(stage))
         print(json.dumps({'stage':'standalone TorrServer HTTPS','checks':checks,'external_playback_test_required':True,
                           'vpn_users_changed':False,'credentials':'local administrator menu only'}))

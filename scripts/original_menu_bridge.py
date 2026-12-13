@@ -287,16 +287,26 @@ def guard(node=None):
     original.load=load_state
     original.guard_nodes_menu=lambda ui:native.central_menu()
     from dns_guard_summary import summary as dns_summary
+    from media_guard_menu import summary as media_summary
     original_home_summary=original.guard_home_summary
     original_status_details=original.guard_security_home
-    original.guard_home_summary=lambda report:original_home_summary(report)+'\n\n'+dns_summary()
-    original.guard_security_home=lambda report:original_status_details(report)+'\n\n'+dns_summary()
+    original_dashboard=original.guard_dashboard_menu
+    def dashboard(ui,report,hours,items):
+        choice,value=original_dashboard(ui,report,hours,items+[('media_auth','🔐 Защита входа Lampac / TorrServer')])
+        if choice=='media_auth':
+            native.run_visible(['python3','/opt/dkbox2/scripts/media_guard_menu.py'])
+            return 'refresh',value
+        return choice,value
+    original.guard_dashboard_menu=dashboard
+    original.guard_home_summary=lambda report:original_home_summary(report)+'\n\n'+dns_summary()+'\n'+media_summary()
+    original.guard_security_home=lambda report:original_status_details(report)+'\n\n'+dns_summary()+'\n'+media_summary()
     try:original.guard_menu(original.UI())
     except original.MainMenu:raise native.MainMenu()
     except original.Cancelled:return
     finally:
         original.guard_home_summary=original_home_summary
         original.guard_security_home=original_status_details
+        original.guard_dashboard_menu=original_dashboard
         native.console.entered()
 
 if __name__=='__main__':

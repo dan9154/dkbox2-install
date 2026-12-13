@@ -19,8 +19,9 @@ def _profile_title(c):
         labels = {'ru-fi-ipv4': '🇷🇺 → 🇫🇮 КАСКАД • IPv4', 'ru-fi-ip4': '🇷🇺 → 🇫🇮 КАСКАД • IPv4', 'ru-fi-ipv6': '🇷🇺 → 🇫🇮 КАСКАД • IPv6', 'ru-fi-ip6': '🇷🇺 → 🇫🇮 КАСКАД • IPv6', 'ru-fi-auto': '🇷🇺 → 🇫🇮 КАСКАД • AUTO 6→4', 'ru-nl-ip4': '🇷🇺 → 🇳🇱 КАСКАД • IPv4', 'ru-de-ip4': '🇷🇺 → 🇩🇪 КАСКАД • IPv4', 'ru-de-ip6': '🇷🇺 → 🇩🇪 КАСКАД • IPv6', 'ru-de-auto': '🇷🇺 → 🇩🇪 КАСКАД • AUTO 6→4'}
         label = labels[cascade]
     else:
-        node = c['address'].split('.')[0]
-        label = flags.get(node, '🌐') + ' ПРЯМОЙ • ' + node.upper()
+        from node_identity import flag, country
+        node = c.get('node_id') or (NODE['node'] if c['address'] == NODE['address'] else c['address'].split('.')[0])
+        label = flag(c.get('country_code') or country(node)) + ' ПРЯМОЙ • ' + node.upper()
     if c.get('experimental'):
         label = '🧪 ТЕСТ • ' + label
     if c.get('matrix_variant'):

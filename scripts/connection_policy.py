@@ -28,18 +28,20 @@ def source_label(source,node):
 
 
 def managed_title(c):
-    m=c['managed_route'];flags={'ru':'🇷🇺','fi':'🇫🇮','de':'🇩🇪','nl':'🇳🇱'}
-    entry=flags.get(m['entry'],'🌐')+' '+m['entry'].upper()
+    from node_identity import label
+    m=c['managed_route'];countries=dict(m.get('node_countries',{}))
+    if c.get('country_code'):countries[m['entry']]=c['country_code']
+    entry=label(m['entry'],countries)
     route=entry+' → '+m['label'] if m['kind']=='cascade' else entry+' • ПРЯМОЙ'
     transport={'raw':'RAW REALITY Vision','xhttp':'XHTTP TLS','xhttp-reality':'XHTTP REALITY','ws':'WS TLS','grpc':'gRPC TLS'}.get(c.get('transport','raw'),c.get('transport','raw'))
     if c.get('encryption','none')!='none':transport+=' ML-KEM'
     if m.get('relay'):
         relay=m['relay'];peer=relay['exit'];family={'v4':'IPv4','v6':'IPv6','auto':'AUTO IPv6→IPv4'}[relay['family']]
-        route=entry+' → '+flags.get(peer,'🌐')+' '+peer.upper()
+        route=entry+' → '+label(peer,countries)
         transport+=' → '+relay.get('transport_label','межсерверный транспорт')+' • '+family
     if m.get('chain'):
         chain=m['chain']
-        route=' → '.join(flags.get(node,'🌐')+' '+node.upper() for node in chain['nodes'])
+        route=' → '.join(label(node,countries) for node in chain['nodes'])
         transport+=' • '+', '.join({'v4':'IPv4','v6':'IPv6'}[hop['family']] for hop in chain['hops'])
     return ('🧪 ' if c.get('experimental') else '')+route+' • '+transport+' • '+m['id']
 
@@ -154,6 +156,9 @@ def create(config,catalog,node,name,source_id,destination,entry_uuid=None):
     inbound,template=next((i,c) for i in result['inbounds'] for c in i.get('settings',{}).get('clients',[]) if c.get('id')==source['uuid'])
     client=copy.deepcopy(template);client.update(id=entry_uuid,email=email);inbound['settings']['clients'].append(client)
     meta={'id':name,'entry':node['node'],'kind':selected['kind'],'destination':destination,'label':selected['label'],'family':selected.get('family'),'email':email,'source':source_id,'inbound':inbound['tag']}
+    from node_identity import known_countries
+    countries=known_countries(node)
+    if countries:meta['node_countries']=countries
     if selected['kind']=='cascade':
         rules=result['routing']['rules']
         if node['node']=='ru':

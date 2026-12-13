@@ -121,8 +121,9 @@ def _profile_title(c):
         }
         label=labels[cascade]
     else:
-        node=c['address'].split('.')[0]
-        label=flags.get(node,'🌐')+' ПРЯМОЙ • '+node.upper()
+        from node_identity import flag,country
+        node=c.get('node_id') or (NODE['node'] if c['address']==NODE['address'] else c['address'].split('.')[0])
+        label=flag(c.get('country_code') or country(node))+' ПРЯМОЙ • '+node.upper()
     if c.get('experimental'):label='🧪 ТЕСТ • '+label
     if c.get('matrix_variant'):return label+' • '+c['entry_transport_label']+' → '+c['relay_transport_label']+' 443'
     if c.get('relay_transport')=='xhttp-reality':return label+' • XHTTP TLS → XHTTP REALITY 443'

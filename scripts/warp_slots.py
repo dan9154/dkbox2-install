@@ -244,6 +244,18 @@ def install(family):
     raise ValueError('Выход не прошёл проверку и остановлен. Рабочие назначения сохранены.')
 
 
+def verify_new_auto(folder):
+    # A fresh selector can accept its API socket before forwarding is ready.
+    # Retry application probes, never manufacture health or rotate identities.
+    for attempt in range(3):
+        warp_auto.tick(folder)
+        write_health(folder,probe('auto'),force_api=True)
+        result=status('auto')
+        if result['healthy']:return result
+        if attempt<2:time.sleep(1)
+    raise ValueError('AUTO не прошёл прикладную проверку после трёх попыток')
+
+
 def install_auto():
     """Fresh AUTO: independent IPv4/IPv6 sources, no duplicate WARP identity."""
     folder=ROOT/'auto';name=unit('auto');unit_path=Path('/etc/systemd/system')/name
@@ -262,15 +274,13 @@ def install_auto():
     atomic(unit_path,service('auto').encode());unit_path.chmod(0o644)
     run(['systemctl','daemon-reload']);run(['systemctl','enable','--now',name])
     try:
-        for _ in range(30):
-            try:
-                with socket.create_connection(('127.0.0.1',19681),timeout=.1):break
-            except OSError:time.sleep(.1)
-        warp_auto.tick(folder)
-        write_health(folder,probe('auto'),force_api=True)
-        result=status('auto')
-        if not result['healthy']:raise ValueError('AUTO не прошёл прикладную проверку')
-        return result
+        for port in (19681,PORTS['auto']):
+            for attempt in range(30):
+                try:
+                    with socket.create_connection(('127.0.0.1',port),timeout=.1):break
+                except OSError:time.sleep(.1)
+            else:raise ValueError('AUTO не открыл служебный порт')
+        return verify_new_auto(folder)
     except Exception:
         run(['systemctl','disable','--now',name]);raise
 

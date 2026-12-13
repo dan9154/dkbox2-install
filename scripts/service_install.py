@@ -129,6 +129,7 @@ def run_job(ident):
    c=m.load(m.CONFIG);enabled={key for key in m.MODULES if m.is_enabled(c,key)}|{'torrserver'}
    run('manage-lampac-modules.py','apply','--enabled',','.join(sorted(enabled)))
   elif service=='guard':run('install-management.py','--apply')
+  if service in ('lampac','embedded-ts','torrserver'):run('install-media-auth-guard.py','--apply')
   current=snapshot()
   if current!=state['snapshot']:raise ValueError('Параллельное изменение базовой конфигурации; требуется проверка')
   # Persist only approved public optional service names after successful checks.

@@ -46,7 +46,7 @@ def recover_due():
     if state['state']=='accepted':return {'state':'accepted','changed':False}
     due=(state['state'] in ('failed','expired') or state.get('boot_id')!=safety.boot_id()
          or state['deadline']<=time.time()
-         or (state['state']=='awaiting_external_acceptance' and state['finished']+900<=time.time()))
+         or (state['state']=='awaiting_external_acceptance' and safety.acceptance_deadline(state)<=time.time()))
     if not due:return {'state':state['state'],'changed':False}
     return expire()
 
@@ -59,7 +59,7 @@ def accept(external_tested,telegram_tested=False,torrserver_tested=False):
     if telegram and telegram_tested is not True:raise ValueError('Confirm external Telegram 443 testing with --telegram-tested')
     standalone=any(s['script']=='configure-fresh-torrserver.py' for s in state['stages'])
     if standalone and torrserver_tested is not True:raise ValueError('Confirm external TorrServer authentication and playback with --torrserver-tested')
-    if state['finished']+900<time.time() or state['deadline']<=time.time():raise ValueError('Acceptance deadline expired')
+    if safety.acceptance_deadline(state)<time.time() or state['deadline']<=time.time():raise ValueError('Acceptance deadline expired')
     if state.get('boot_id',safety.boot_id())!=safety.boot_id():raise ValueError('Installation rebooted before acceptance; inspect recovery state')
     session=os.environ.get('SSH_CONNECTION','')
     if not session or session==state['ssh_session']:raise ValueError('Verify access in a new SSH session first')
@@ -92,7 +92,7 @@ def accept(external_tested,telegram_tested=False,torrserver_tested=False):
         receipt=json.loads((safety.RECEIPT.parent/'torrserver.json').read_text())
         if receipt['state']!='awaiting_external_acceptance':raise ValueError('Standalone TorrServer stage is incomplete')
         https.check(node['ipv4'],443,node['torrserver_site'],value['owner'],value['users'][value['owner']])
-    if state['finished']+900<time.time() or state['deadline']<=time.time():raise ValueError('Acceptance deadline expired during checks')
+    if safety.acceptance_deadline(state)<time.time() or state['deadline']<=time.time():raise ValueError('Acceptance deadline expired during checks')
     if safety.fingerprint()!=state['fingerprint']:raise ValueError('Configuration changed during acceptance checks')
     # Root's explicit external-test attestation is distinct from local checks.
     state.update(state='accepted',accepted=time.time(),external_tests='operator_attested',local_checks=True);save(state)

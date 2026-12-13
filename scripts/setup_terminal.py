@@ -98,8 +98,8 @@ class Terminal:
 
     def installation(self,view,detail=False,offset=0):
         """Persistent foreground progress screen, compact on a phone."""
-        footer='L журнал · D диагностика · Q свернуть'
-        if view['state']=='awaiting_external_acceptance':footer+=' · A подтвердить'
+        footer='K доступы · P проверки · L журнал · D ошибки · Q выйти'
+        if view['state']=='awaiting_external_acceptance':footer+=' · A приёмка'
         if view['state']=='accepted':footer+=' · M управление'
         if detail:
             self.draw('Журнал установки',view['events'] or ['Ожидание первого этапа'],footer+' · ↑↓ прокрутка',offset=offset)
@@ -107,7 +107,7 @@ class Terminal:
         if not self.screen:
             percent=str(round(view['percent'],1))+'%' if view['percent'] is not None else 'подготовка'
             self.draw('Установка · '+view['title'],[percent+' по этапам · '+str(view['done'])+'/'+str(view['total']),
-                'Прошло: '+view['elapsed'],view['current'],*view['messages']],footer)
+                'Прошло: '+view['elapsed'],view['current'],*view.get('activity',[]),*view['messages']],footer)
             return
         s=self.screen;c=self.curses;h,w=self.size;s.erase()
         margin=2 if w<70 else max(4,(w-104)//2);width=max(1,w-2*margin)
@@ -118,28 +118,24 @@ class Terminal:
                 text=clip(text,width);x=max(margin,(w-cells(text))//2) if center else margin
                 try:s.addstr(y,x,text,attr)
                 except c.error:pass
-        logo=['████  █  █ ████   ███  █   █',
-              '█   █ █ █  █   █ █   █  █ █ ',
-              '█   █ ██   ████  █   █   █  ',
-              '█   █ █ █  █   █ █   █  █ █ ',
-              '████  █  █ ████   ███  █   █']
+        # Wordmark stays readable in a 40-column phone terminal; no giant art.
         y=1
-        if h>=28 and width>=30:
-            y=max(1,min(4,h//9))
-            for line in logo:put(y,line,cyan,True);y+=1
-        else:put(y,'D K B O X',cyan,True);y+=1
-        put(y,'2.0  ·  УСТАНОВКА',c.A_BOLD,True);y+=2
+        put(y,'[ DKBOX 2.0 ]',cyan,True);y+=1
+        put(y,'УСТАНОВКА СЕРВЕРА',c.A_BOLD,True);y+=2
         if view.get('notice'):put(y,view['notice'],amber,True);y+=1
         put(y,view['title'],c.A_BOLD);y+=2
         label=f"{view['percent']:.1f}%" if view['percent'] is not None else '—'
         bar_width=max(1,width-cells(label)-2)
-        filled=int(bar_width*view['done']/view['total']) if view['total'] else 0
+        filled=int(bar_width*(view['percent'] or 0)/100)
         put(y,'━'*filled+'─'*(bar_width-filled)+'  '+label,cyan);y+=1
         caption=str(view['done'])+' из '+str(view['total'])+' этапов · '+view['elapsed']
         for line in wrap(caption,width):put(y,line,c.A_DIM);y+=1
         y+=1
         lead='Последний этап: ' if view['state'] in ('failed','expired','interrupted','launch_failed') else 'Сейчас: '
         for line in wrap(lead+view['current'],width):put(y,line,c.A_BOLD);y+=1
+        for message in view.get('activity',[]):
+            for line in wrap(message,width):
+                if y<h-5:put(y,line,cyan);y+=1
         if view['stage_time'] and h-y>6:put(y,'Этот этап: '+view['stage_time'],c.A_DIM);y+=1
         if view['following'] and not view['messages'] and h-y>7:
             for line in wrap('Далее: '+view['following'],width):put(y,line,c.A_DIM);y+=1
@@ -166,7 +162,7 @@ class Terminal:
                 parts=wrap(label,max(1,self.size[1]-8));first=len(rows)
                 rows.extend([('› ' if i==index else '  ')+parts[0]]+['    '+p for p in parts[1:]])
                 if i==index:selected=(first,len(rows)-1)
-            self.draw(title,rows,help+'  ↑↓ выбор · Enter принять · Esc назад',selected=selected)
+            self.draw(title,rows,'↑↓ выбор · Enter принять · Esc назад  '+help,selected=selected)
             k=self.key()
             if k in ('esc','cancel'):return None
             if k in ('up','k'):index=(index-1)%len(items)
@@ -179,7 +175,7 @@ class Terminal:
         if not self.screen:self.draw(title,rows,'Enter — продолжить');self.key();return
         offset=0
         while True:
-            self.draw(title,rows,'↑↓ прокрутка · Enter / Esc — назад',offset=offset)
+            self.draw(title,rows,'Enter — продолжить / закрыть · ↑↓ прокрутка',offset=offset)
             k=self.key()
             if k in ('enter','esc','cancel'):return
             if k=='down':offset=min(max(0,len(rows)-1),offset+1)

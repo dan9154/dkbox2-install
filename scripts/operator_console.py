@@ -128,7 +128,8 @@ def node_label(node):
             from pathlib import Path
             node=json.loads(Path('/etc/dkbox2/management.json').read_text())['node']
         except (OSError,ValueError,KeyError):return 'эта нода'
-    return {'ru':'🇷🇺','fi':'🇫🇮','de':'🇩🇪','nl':'🇳🇱'}.get(node.lower(),'🌐')+' '+node.upper()
+    from node_identity import label
+    return label(node)
 
 
 def mark_output():

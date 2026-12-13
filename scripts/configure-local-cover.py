@@ -7,13 +7,20 @@ NODE=load_node(required=True)
 def run(*args):
     return subprocess.run(args, check=True, text=True, capture_output=True).stdout
 
+def prepare_acme_webroot(root):
+    # The installer runs with umask 0077. Only public ACME directories need
+    # traversal by nginx; never relax the installer or certificate-key umask.
+    for directory in (root, root/'.well-known', root/'.well-known/acme-challenge'):
+        directory.mkdir(mode=0o755, parents=True, exist_ok=True)
+        directory.chmod(0o755)
+
 def main():
     if os.geteuid() != 0: raise SystemExit('root required')
     for host in [NODE['site'], NODE['address'], *([NODE['dns_host']] if NODE.get('dns_host') else [])]:
         if socket.gethostbyname(host) != NODE['ipv4']: raise SystemExit('Unexpected DNS: '+host)
     run('systemctl','is-active','lampac')
     cfg=pathlib.Path('/etc/nginx/conf.d/dkbox-local-cover.conf')
-    root=pathlib.Path('/var/lib/dkbox-acme');root.mkdir(parents=True,mode=0o755,exist_ok=True)
+    root=pathlib.Path('/var/lib/dkbox-acme');prepare_acme_webroot(root)
     http='server {\n    listen 80;\n    server_name __COVER_HOST__ __DIAL_HOSTS__;\n    location ^~ /.well-known/acme-challenge/ { root /var/lib/dkbox-acme; }\n    location / { return 301 https://$host$request_uri; }\n}\n'
     http=http.replace('__COVER_HOST__',NODE['site']).replace('__DIAL_HOSTS__',NODE['address']+(' '+NODE['dns_host'] if NODE.get('dns_host') else ''))
     if cfg.exists() and cfg.read_text()!=http:

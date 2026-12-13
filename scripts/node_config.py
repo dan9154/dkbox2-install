@@ -26,6 +26,9 @@ def validate_node(node):
     ipaddress.IPv4Address(node['ipv4'])
     if node.get('routing_region','ru' if node['node']=='ru' else 'foreign') not in ('ru','foreign'):
         raise ValueError('routing_region must be ru or foreign')
+    if 'country_code' in node:
+        from node_identity import valid
+        if node['country_code']!='ZZ' and not valid(node['country_code']):raise ValueError('Invalid country_code')
     dns_host = node.get('dns_host')
     if dns_host is not None and (not isinstance(dns_host, str) or not dns_host or dns_host in (node['site'], node['address'])):
         raise ValueError('Dedicated DNS hostname required')

@@ -151,7 +151,15 @@ def reload_nginx():
 def verify_sites():
     value = mtg.load(); mtg.verify(value)
     node = json.loads(NODE.read_text())
-    for host in (node['site'], value['site_host']): probe(host)
+    # reload is asynchronous; old workers may briefly accept the previous
+    # listener and serve its certificate. Require verified TLS, with a bounded
+    # readiness window, instead of immediately rolling back a valid reload.
+    for host in (node['site'], value['site_host']):
+        for attempt in range(20):
+            try:probe(host);break
+            except (OSError,RuntimeError):
+                if attempt==19:raise
+                time.sleep(.25)
 
 
 def restore(identifier):

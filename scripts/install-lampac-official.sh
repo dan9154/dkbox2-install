@@ -76,7 +76,7 @@ for ((index = 0; index < ${#arguments[@]}; index++)); do
   esac
 done
 
-"${DKBOX_REAL_CURL}" "$@"
+python3 "${DKBOX_CURL_HELPER}" "$@"
 if [[ "$url" == "$DKBOX_LAMPAC_RELEASE_URL" && -n "$output" && "$output" != "/dev/null" ]]; then
   printf '%s  %s\n' "$DKBOX_LAMPAC_SHA256" "$output" | sha256sum --check --status || {
     printf 'Ошибка: SHA256 архива Lampac не совпал.\n' >&2
@@ -88,6 +88,7 @@ EOF
 chmod 0700 "${shim_dir}/curl"
 
 export DKBOX_REAL_CURL="$real_curl"
+export DKBOX_CURL_HELPER="${SCRIPT_DIR}/installer_curl.py"
 export DKBOX_LAMPAC_RELEASE_URL="https://github.com/lampac-nextgen/lampac/releases/download/${VERSION}/lampac-nextgen.zip"
 export DKBOX_LAMPAC_SHA256="$RELEASE_ASSET_SHA256"
 

@@ -16,6 +16,8 @@ def build(original,nginx,node,pilot,encryption,decryption):
     config=copy.deepcopy(original);clients={};locations=''
     for transport,port in zip(TRANSPORTS,(10081,10082,10083,10084,10086)):
         client={'transport':'xhttp' if transport=='mlkem' else transport,'uuid':str(uuid.uuid4()),'address':node['address'],'sni':node['site'],'dial_ipv4':node['ipv4']}
+        client['node_id']=node['node']
+        if node.get('country_code'):client['country_code']=node['country_code']
         if transport=='grpc':
             client['service_name']='media'+uuid.uuid4().hex;path='/'+client['service_name']+'/'
             stream={'network':'grpc','grpcSettings':{'serviceName':client['service_name']}}

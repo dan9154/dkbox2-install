@@ -1759,11 +1759,14 @@ def main(dns_menu,xray_menu):
         if Path('/etc/dkbox2/cluster-console.json').is_file():
             from cluster_menu import view as cluster_view
             actions.append(('🌐 Управление всей схемой',lambda:cluster_view(sys.modules[__name__])))
+        menu('A. 🔐 Мои доступы на этой ноде')
         for index,(label,_) in enumerate(actions,1):menu(str(index)+'. '+label)
         menu('0. Выход · M. Главное меню')
         try:
             c=prompt()
             if c=='0':return
+            if c.lower() in ('a','ф'):
+                run_visible(['python3','/opt/dkbox2/scripts/owner_access.py']);continue
             if c.isdigit() and 1<=int(c)<=len(actions):
                 action=actions[int(c)-1][1]
                 if actions[int(c)-1][0]=='🌐 Управление всей схемой':action()

@@ -28,11 +28,14 @@ def form(ui,values,apply=False):
         for f in fields:
             value=values[f.key]
             label='введён' if f.secret and value else dict(f.choices).get(value,value) or 'не задано'
+            if f.key=='country_code' and value=='AUTO':label='Автоматически'+(' · '+values['_detected_country'] if values.get('_country_ip')==values.get('ipv4') and values.get('_detected_country') else '')
             if f.multiple:label=', '.join(dict(f.choices)[k] for k in value.split() if k in dict(f.choices)) or 'только метаданные'
             items.append((f.key,f.label+': '+label))
         items += [('next','Далее →' if page<len(pages)-1 else 'Проверить и показать план →'),('back','← Назад'),('exit','Сохранить выбор и выйти' if apply else 'Выйти')]
         selected=min(selected,len(items)-1)
+        if title=='DNS и защита':items.insert(len(fields),('dns_info','ℹ Основной DNS, резервы и текущие настройки'))
         choice=ui.select(str(page+1)+'/'+str(len(pages))+' · '+title,items,selected)
+        if choice=='dns_info':ui.message('Как будет работать DNS',model.dns_summary(values));continue
         if choice in (None,'back'):
             if page:page-=1;selected=0;continue
             choice='exit'
@@ -45,6 +48,11 @@ def form(ui,values,apply=False):
             try:
                 for f in fields:values[f.key]=model.validate_field(f,values[f.key])
             except ValueError as e:ui.message('Проверьте поле',model.explain(e));continue
+            if title=='Нода' and values.get('country_code')=='AUTO' and values.get('_country_ip')!=values['ipv4']:
+                ui.draw('Страна ноды',['Определяю страну по публичному IP; ожидание не более 4 секунд…'])
+                from node_identity import lookup,flag
+                values['_detected_country']=lookup(values['ipv4']);values['_country_ip']=values['ipv4']
+                ui.message('Страна ноды',flag(values['_detected_country'])+' '+(values['_detected_country'] or 'Не удалось определить. Можно исправить поле «Страна и флаг».'))
             if apply:session.save_draft(values)
             if page<len(pages)-1:page+=1;selected=0;continue
             try:node,args=model.configuration(values)
@@ -66,6 +74,7 @@ def review(ui,values,node,args,apply):
     try:stages=session.plan(node,args)
     except (ValueError,OSError) as e:ui.message('План не прошёл проверку',model.explain(e));return False
     text='\n'.join(k+': '+v for k,v in model.summary(node,args))
+    text+='\n\n'+model.dns_summary(values)
     text+='\n\nЭтапы:\n'+'\n'.join(str(i+1)+'. '+s['label'] for i,s in enumerate(stages))
     text+='\n\nСуществующие ноды и подписки не меняются. '+('Будет применён подготовленный локальный план кластера. Общее DNS-переключение — отдельный этап.' if '--cluster-plan' in args else 'Новая нода ещё не присоединена к управлению.')
     ui.message('План установки',text)
@@ -107,6 +116,20 @@ def status_view(ui):
         rows=view['events']
         ui.installation(view,detail,offset)
         key=ui.key(timeout=750) if ui.screen else ui.key()
+        if key.lower() in ('k','л'):
+            from owner_access import show
+            try:show(ui)
+            except (OSError,ValueError,KeyError,TypeError):
+                ui.message('Доступы не прочитаны','Не удалось сверить сохранённые доступы. Проверьте диагностику; чужие или случайные коды не подставляются.')
+        if key.lower() in ('p','з'):
+            ui.message('Как проверить установку',
+                '1. K — доступы владельца. Выберите сервис: там адрес, пароль или личная ссылка.\n\n'
+                '2. VPN: добавьте подписку в клиент телефона, включите профиль, откройте сайты и проверьте внешний IP. Сам пинг недостаточен.\n\n'
+                '3. Lampac: войдите по своей ссылке, откройте каталог, несколько постеров и онлайн-модуль.\n\n'
+                '4. Встроенный и отдельный TorrServer проверяются отдельно: вход, воспроизведение разрешённого материала, перемотка.\n\n'
+                '5. Telegram: подключитесь по ссылке, проверьте сообщения и небольшой файл.\n\n'
+                '6. Откройте второй SSH-сеанс прежним ключом. Затем A — отметьте выполненные проверки.\n\n'
+                'Если сервис остановлен или есть ошибка, не подтверждайте приёмку. Доступы сохраняются; диагностика — D.')
         if key.lower() in ('m','ь') and state=='accepted':return 'menu'
         if key.lower() in ('q','й','esc','cancel','0'):
             ui.message('Выход из наблюдения','Установка не отменена. Её выполняет отдельная служба. Вернуться: dkbox2-setup или python3 /opt/dkbox2/scripts/setup-native.py --status. Срок внешней приёмки продолжает действовать.')
@@ -119,10 +142,22 @@ def status_view(ui):
         if key=='pgup':offset=max(0,offset-max(1,ui.size[0]-8))
         if key.lower() in ('a','ф'):
             if state!='awaiting_external_acceptance':ui.message('Приёмка недоступна','Сначала должны успешно завершиться все этапы.');continue
-            check=ui.select('Внешние проверки',[
-                ('back','← Ещё не проверено'),('accept','Подтверждаю VPN, HTTPS и новый вход SSH')],
-                help='Для Telegram/TS также обязательна проверка доступа и воспроизведения.')
-            if check=='accept':
+            required=['VPN: сайты открываются, внешний IP соответствует новой ноде',
+                      'HTTPS и Lampac: вход, каталог и постеры работают', 'Прежний ключ работает в новом SSH-сеансе']
+            if any(s['script']=='configure-fresh-lampac.py' for s in stages):
+                try:
+                    from owner_access import cards
+                    if any(name=='Встроенный TorrServer Lampac' for name,_ in cards()[1]):
+                        required.append('Встроенный TorrServer: воспроизведение и перемотка работают')
+                except (OSError,ValueError,KeyError):
+                    ui.message('Доступы не прочитаны','Нельзя подтвердить проверки без сверки выбранных сервисов.');continue
+            if any(s['script']=='configure-fresh-mtproto.py' for s in stages):required.append('Telegram: сообщения и файл загружаются через новый прокси')
+            if any(s['script']=='configure-fresh-torrserver.py' for s in stages):required.append('Отдельный TorrServer: вход, воспроизведение и перемотка работают')
+            confirmed=True
+            for label in required:
+                if ui.select('Подтверждение проверки', [('no','← Ещё не проверено / есть ошибка'),('yes','✓ '+label)])!='yes':
+                    confirmed=False;break
+            if confirmed:
                 try:
                     ui.draw('Приёмка',['Проверяю конфигурации, службы и новую SSH-сессию…'])
                     session.accept(any(s['script']=='configure-fresh-mtproto.py' for s in stages),any(s['script']=='configure-fresh-torrserver.py' for s in stages))
@@ -145,7 +180,7 @@ def main(apply=False,plain=False,status=False):
             'Для этой версии нужны свои домены. Сертификат на IP и автоматическое присоединение к кластеру пока не завершены.',
             'Режим: '+('установка после предпросмотра и подтверждения' if apply else 'предпросмотр, без изменений VPS')]
         ui.message('Перед началом','\n'.join(info))
-        values={'_ipv4':facts['ipv4'][0] if len(facts['ipv4'])==1 else '', '_management_ip':facts['management_ip']}
+        values={'_ipv4':facts['ipv4'][0] if len(facts['ipv4'])==1 else '', '_management_ip':facts['management_ip'], '_system_dns':session.current_dns()}
         if apply:
             draft=session.load_draft()
             if draft and ui.select('Сохранённый выбор',[('resume','Продолжить заполнение'),('new','Начать настройки заново')])=='resume':values.update(draft)

@@ -30,6 +30,9 @@ PROTECTED=('/etc/dkbox-xray/server.json','/etc/dkbox-xray/pilot-client.json','/e
 def begin(commands,node=None):
     if RECEIPT.exists():raise ValueError('Previous fresh installation receipt exists; inspect it instead of reinstalling')
     RECEIPT.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
+    # Services traverse this shared parent to reach public geodata. Private
+    # receipts/logs stay in the 0700 install subdirectory.
+    if RECEIPT.parent.name=='install':RECEIPT.parent.parent.chmod(0o751)
     commands=[list(c) for c in commands]
     if node is not None:
         # The interactive wizard removes its temporary directory on exit. Keep
@@ -40,7 +43,7 @@ def begin(commands,node=None):
         for command in commands:
             if '--config' in command:command[command.index('--config')+1]=str(config)
     state={'version':1,'token':secrets.token_hex(24),'state':'installing','started':time.time(),
-           'deadline':time.time()+7200,'boot_id':boot_id(),'ssh_session':os.environ.get('SSH_CONNECTION',''),
+           'deadline':time.time()+7200,'acceptance_seconds':3600,'boot_id':boot_id(),'ssh_session':os.environ.get('SSH_CONNECTION',''),
            'stages':[{'script':Path(c[1]).name,'state':'pending','command':c,
                       'script_sha256':hashlib.sha256(Path(c[1]).read_bytes()).hexdigest() if Path(c[1]).is_file() else None} for c in commands],'timers':[]}
     save(state);return state['token']
@@ -69,8 +72,15 @@ def save(state):
 def _save(state):
     atomic(RECEIPT,json.dumps(state).encode())
     GATE.parent.mkdir(parents=True,exist_ok=True)
-    deadline=min(state['deadline'],state.get('finished',state['deadline'])+900) if state['state']=='awaiting_external_acceptance' else state['deadline']
+    GATE.parent.chmod(0o751)
+    deadline=acceptance_deadline(state) if state['state']=='awaiting_external_acceptance' else state['deadline']
     atomic(GATE,json.dumps({'state':state['state'],'boot_id':state.get('boot_id'),'deadline':deadline}).encode());GATE.chmod(0o644)
+
+
+def acceptance_deadline(state):
+    seconds=state.get('acceptance_seconds',900)
+    if type(seconds) is not int or not 900<=seconds<=3600:raise ValueError('Invalid acceptance window')
+    return min(state['deadline'],state.get('finished',state['deadline'])+seconds)
 
 
 def may_start(gate,current_boot,now):
@@ -149,14 +159,18 @@ def run_stage(index):
     command=stage['command'];script=Path(command[1])
     if not stage.get('script_sha256') or hashlib.sha256(script.read_bytes()).hexdigest()!=stage['script_sha256']:raise ValueError('Installer script changed after plan was recorded')
     logs=RECEIPT.parent/'logs';logs.mkdir(mode=0o700,exist_ok=True);logs.chmod(0o700)
-    logfile=logs/(str(index).zfill(2)+'-'+stage['script']+'.log')
+    attempt=stage.get('recovery_attempt',0)
+    if type(attempt) is not int or not 0<=attempt<=10:raise ValueError('Invalid recovery log attempt')
+    suffix=('.retry-'+str(attempt)) if attempt else ''
+    logfile=logs/(str(index).zfill(2)+'-'+stage['script']+suffix+'.log')
     if logfile.exists():raise ValueError('Existing stage log protected; no automatic replay')
     record_stage(index,'running')
+    progress=RECEIPT.parent/'progress.json';progress.unlink(missing_ok=True)
     child=None;code=None;error_type=None
     try:
         with logfile.open('xb') as output:
             logfile.chmod(0o600)
-            child=subprocess.Popen(command,stdout=output,stderr=subprocess.STDOUT,start_new_session=os.name=='posix')
+            child=subprocess.Popen(command,stdout=output,stderr=subprocess.STDOUT,start_new_session=os.name=='posix',env=dict(os.environ,DKBOX_INSTALL_PROGRESS=str(progress)))
             code=child.wait(timeout=max(1,state['deadline']-time.time()))
             if code:raise subprocess.CalledProcessError(code,command)
     except BaseException as error:
@@ -180,7 +194,7 @@ def status():
     if not RECEIPT.exists():return {'installed_through_coordinator':False,'state':'no_receipt','stages':[]}
     state=json.loads(RECEIPT.read_text())
     # Never export tokens, SSH session, raw arguments or private log contents.
-    return {'installed_through_coordinator':True,**{k:state[k] for k in ('state','started','finished','accepted','failed_stage','deadline') if k in state},
+    return {'installed_through_coordinator':True,**{k:state[k] for k in ('state','started','finished','accepted','failed_stage','deadline','acceptance_seconds') if k in state},
             'stages':[{k:s[k] for k in ('script','state','updated','exit_code','error_type') if k in s} for s in state['stages']],
             'logs':'root-only on node; not exposed over management RPC','automatic_resume':False}
 

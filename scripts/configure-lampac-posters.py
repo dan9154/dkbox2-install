@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import time
 import urllib.request
+import urllib.parse
 import lampac_transaction as lampac
 import lampac_dns_policy
 import native_transaction as tx
@@ -51,10 +52,15 @@ def main():
         result['modules_backup']=state.get('backup')
     # Validate actual image bytes, not just HTTP status or service readiness.
     url='http://127.0.0.1:9118/tmdb/img/t/p/w300/8Gxv8gSFCU0XGDykEGv7zR1n2ua.jpg'
-    if not closed:
-        with urllib.request.urlopen(url,timeout=25) as response:
-            data=response.read();assert response.status==200 and data[:2]==b'\xff\xd8'
-        result['jpeg_bytes']=len(data)
+    if closed:
+        users=config.get('accsdb',{}).get('users',[])
+        if not users or not users[0].get('id'):raise ValueError('Closed Lampac has no access to verify posters')
+        url+='?'+urllib.parse.urlencode({'account_email':users[0]['id']})
+    with urllib.request.urlopen(url,timeout=25) as response:
+        data=response.read(4*1024*1024+1)
+        if response.status!=200 or data[:2]!=b'\xff\xd8' or len(data)>4*1024*1024:
+            raise RuntimeError('Lampac did not return a bounded JPEG image')
+    result['jpeg_bytes']=len(data)
     assert tx.digest(vpn.read_bytes())==before
     assert lampac.snapshot()[str(lampac.USERS)]==accounts
     result.update(vpn_unchanged=True,users_unchanged=True)

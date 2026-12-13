@@ -17,11 +17,14 @@ UNIT='dkbox2-fresh-setup'
 RECEIPT=Path('/var/lib/dkbox2/install/transaction.json')
 STAGE_NAMES={
  'bootstrap-fi.py':'Базовые пакеты, Xray, Lampac и сертификат',
+ 'bootstrap-acme-continuation.py':'Продолжение после HTTPS: Xray и списки',
+ 'bootstrap-policy-continuation.py':'Продолжение: проверка Xray и подписки',
  'configure-fresh-transports.py':'Подключения и транспорты',
  'install-management.py':'Меню управления',
  'configure-web-realip.py':'Определение исходного IP',
  'install-native-web-guard.py':'Защита веб-сервисов',
  'configure-fresh-lampac.py':'Личные доступы Lampac',
+ 'install-media-auth-guard.py':'Защита входа Lampac и TorrServer',
  'install-dns-local.py':'OxiDNS, DoH и DoT',
  'configure-lampac-posters.py':'Постеры Lampac',
  'manage-system-dns.py':'DNS операционной системы',
@@ -213,6 +216,8 @@ def status():
         # A tiny launch window is not a failed installation.
         launch=SESSION/'launched.json'
         if p.returncode and launch.exists() and time.time()-launch.stat().st_mtime>15:value['state']='interrupted'
+    from install_progress import read
+    if value['state']=='installing':value['activity']=read(RECEIPT.parent/'progress.json')
     return value
 
 
@@ -237,22 +242,31 @@ def progress_data(value, now=None):
         return (str(hours)+' ч ' if hours else '')+str(minutes)+' мин '+str(seconds).zfill(2)+' с'
     end=value.get('finished',now)
     elapsed=duration(end-value['started']) if value.get('started') else 'подготовка'
-    target=next((s for s in stages if s['state']=='failed'),None) if state=='failed' else None
+    target=next((s for s in stages if s['state']=='failed'),None) if state in ('failed','expired') else None
     target=target or next((s for s in stages if s['state']=='running'),None)
     current=STAGE_NAMES.get(target['script'],'Установочный этап') if target else STATES.get(state,'Ожидание состояния')
     stage_time=duration(now-target['updated']) if target and target['state']=='running' and target.get('updated') and state not in ('failed','expired','interrupted') else ''
     following=next((STAGE_NAMES.get(s['script'],'Установочный этап') for s in stages if s['state']=='pending'),None)
+    activity=[];fraction=0
+    a=value.get('activity')
+    if state=='installing' and a:
+        from install_progress import LABELS
+        activity.append(LABELS.get(a.get('kind'),'Подэтап'))
+        if a.get('total') and 0<=a.get('completed',0)<a['total']:fraction=a.get('completed',0)/a['total']
+        if 'bytes' in a:activity.append(f"Получено {a['bytes']/1048576:.1f} МиБ · {a.get('rate',0)/1024:.0f} КиБ/с · попытка {int(a.get('attempt',1))}/3")
+        if a.get('at') and now-a['at']>10:activity.append('Обновлено '+duration(now-a['at'])+' назад; ожидается ответ процесса')
     messages=[]
     if state=='awaiting_external_acceptance':
-        left=max(0,int(min(value['deadline'],value['finished']+900)-now))
+        left=max(0,int(min(value['deadline'],value['finished']+value.get('acceptance_seconds',900))-now))
         messages.append('До подтверждения: '+duration(left)+'. Проверьте VPN, HTTPS и новый вход SSH. Затем A — подтвердить. Без приёмки VPN остановится.')
     elif state=='accepted':messages.append('Проверки подтверждены. M — открыть управление DKBOX.')
     elif state in ('failed','expired','interrupted','launch_failed'):
-        messages.append('Установка не подтверждена. D — диагностика. Повтор поверх сохранённых данных запрещён.')
+        messages.append('Процесс остановлен; время больше не увеличивается. D — причина ошибки. Повтор чистой установки запрещён.')
     if value.get('updater')=='failed':messages.append('Обновлятор: регистрация не завершена; нужна проверка.')
     if value.get('updater')=='not_packaged':messages.append('Комплект без подписанного выпуска: обновлятор подключается отдельно.')
-    return {'state':state,'title':STATES.get(state,'Ожидание состояния'),'done':complete,'total':total,
-        'percent':100*complete/total if total else None,'elapsed':elapsed,'current':current,'stage_time':stage_time,
+    title='Ошибка установки — процесс остановлен' if target and target['state']=='failed' else STATES.get(state,'Ожидание состояния')
+    return {'state':state,'title':title,'done':complete,'total':total,
+        'percent':100*(complete+fraction)/total if total else None,'activity':activity,'elapsed':elapsed,'current':current,'stage_time':stage_time,
         'following':following,'messages':messages,'events':safe_events(value)}
 
 
@@ -281,6 +295,7 @@ def diagnostics(value):
         with path.open('rb') as f:f.seek(max(0,path.stat().st_size-8192));tail=f.read(8192).decode('utf-8','replace')
         matches=[message for needle,message in rules if needle.lower() in tail.lower()]
         rows+=matches[:3]
+    if value.get('state')=='expired':rows.insert(0,'Срок внешней приёмки истёк. Защита запрещает запуск новых VPN, адаптера подписок и выбранных TS/Telegram; это не подтверждает поломку этих сервисов.')
     if not rows:rows.append('Подробная причина пока не определена. Откройте журнал этапов.')
     rows+=['Настройки и резервные копии сохранены. Повторная чистая установка поверх частичного результата запрещена.',
            'Полные технические журналы доступны root в /var/lib/dkbox2/install/logs и /var/lib/dkbox2/setup/installer.log. Они могут содержать доступы и не выводятся в общий экран.']
@@ -301,3 +316,24 @@ def accept(telegram=False,torrserver=False):
 if __name__=='__main__':
     if sys.argv[1:]==['worker']:worker()
     else:raise SystemExit('Недопустимый режим')
+
+
+def current_dns():
+    """Only resolver IPs, not arbitrary machine configuration or domain searches."""
+    try:
+        servers=[]
+        for line in Path('/etc/resolv.conf').read_text().splitlines():
+            parts=line.split()
+            if len(parts)>=2 and parts[0]=='nameserver':servers.append(str(ipaddress.ip_address(parts[1])))
+        text=', '.join(servers) or 'не задан'
+        if any(ipaddress.ip_address(x).is_loopback for x in servers):
+            r=subprocess.run(['resolvectl','dns'],capture_output=True,text=True,timeout=3)
+            upstream=[]
+            for line in r.stdout.splitlines():
+                for token in line.partition(':')[2].split():
+                    try:ip=str(ipaddress.ip_address(token))
+                    except ValueError:continue
+                    if ip not in upstream:upstream.append(ip)
+            text+=' → '+(', '.join(upstream) or 'upstream не определён')
+        return text
+    except (OSError,ValueError,subprocess.SubprocessError):return 'не удалось прочитать'

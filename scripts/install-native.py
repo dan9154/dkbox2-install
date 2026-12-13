@@ -58,6 +58,7 @@ def build_plan(mode,config,role,primary,dns=False,management_ips=(),lampac=None,
     if warp:plan.append([sys.executable,str(ROOT/'scripts/install-warp-native.py'),'--apply'])
     if telegram:plan.append([sys.executable,str(ROOT/'scripts/configure-fresh-mtproto.py')])
     if standalone_ts:plan.append([sys.executable,str(ROOT/'scripts/configure-fresh-torrserver.py')])
+    if lampac or standalone_ts:plan.append([sys.executable,str(ROOT/'scripts/install-media-auth-guard.py'),'--apply'])
     return plan+cluster
 
 
@@ -221,9 +222,9 @@ def main():
             subprocess.run(['systemctl','stop','dkbox-xray','dkbox2-subscription']+(['dkbox2-mtproto'] if a.telegram=='yes' else [])+(['dkbox2-torrserver-guard','dkbox2-torrserver'] if a.standalone_torrserver=='yes' else []),check=False,capture_output=True)
             raise RuntimeError('Fresh stage failed; VPN stopped. Inspect the root-only installation receipt; do not reinstall over it.') from None
     safety.finish()
-    subprocess.run(['systemd-run','--unit=dkbox2-install-acceptance','--on-active=15m','/usr/bin/python3',str(ROOT/'scripts/accept-native-install.py'),'expire'],check=True,capture_output=True)
+    subprocess.run(['systemd-run','--unit=dkbox2-install-acceptance','--on-active=60m','/usr/bin/python3',str(ROOT/'scripts/accept-native-install.py'),'expire'],check=True,capture_output=True)
     if a.mode=='fresh':
-        print('Fresh node awaits external transport/source-IP tests'+(' and Telegram on 443' if a.telegram=='yes' else '')+(' and TorrServer authentication/playback' if a.standalone_torrserver=='yes' else '')+'. After testing, open a NEW SSH session and run: '+acceptance_command(a.telegram=='yes',a.standalone_torrserver=='yes')+'. Without acceptance VPN stops in 15 minutes. Do not send users here before acceptance.')
+        print('Fresh node awaits external transport/source-IP tests'+(' and Telegram on 443' if a.telegram=='yes' else '')+(' and TorrServer authentication/playback' if a.standalone_torrserver=='yes' else '')+'. After testing, open a NEW SSH session and run: '+acceptance_command(a.telegram=='yes',a.standalone_torrserver=='yes')+'. Without acceptance VPN stops within 60 minutes (or the original installation deadline). Do not send users here before acceptance.')
 
 
 if __name__=='__main__':main()

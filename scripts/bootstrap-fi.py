@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 from node_config import load_node
+from install_progress import emit
 
 ROOT=Path(__file__).resolve().parent.parent
 
@@ -51,18 +52,26 @@ def main():
     os.environ['DKBOX_NODE_CONFIG']=str(ROOT/'config/node.json')
     # Package upgrades must not restart the installer service mid-transaction.
     os.environ['NEEDRESTART_MODE']='l'
+    emit('packages-index',completed=0,total=9)
     run('apt-get','update')
+    emit('packages',completed=1,total=9)
     run('apt-get','install','-y','nginx','certbot','curl','unzip','python3','python3-cryptography','ca-certificates','nftables','fail2ban','logrotate','openssh-client')
     if n.get('telegram_site'):run('apt-get','install','-y','libnginx-mod-stream')
     default=Path('/etc/nginx/sites-enabled/default')
     if default.is_symlink():default.unlink()
+    emit('lampac',completed=2,total=9)
     run('bash',str(ROOT/'scripts/install-lampac-official.sh'),'--apply')
+    emit('cover',completed=3,total=9)
     run(sys.executable,str(ROOT/'scripts/configure-lampac-cover.py'))
+    emit('tls',completed=4,total=9)
     run(sys.executable,str(ROOT/'scripts/configure-local-cover.py'))
+    emit('xray',completed=5,total=9)
     run(sys.executable,str(ROOT/'scripts/install-xray-pilot.py'),
         '--version',n['xray_version'],'--sni',n['site'],'--address',n['address'],
         '--target','127.0.0.1:8443')
+    emit('geodata',completed=6,total=9)
     run(sys.executable,str(ROOT/'scripts/update-geodata.py'))
+    emit('policy',completed=7,total=9)
     try:
         run(sys.executable,str(ROOT/'scripts/apply-node-policy.py'))
     except Exception:
@@ -72,6 +81,7 @@ def main():
         shutil.copyfile(ROOT/'templates'/name,Path('/etc/systemd/system')/name)
     run('systemctl','daemon-reload')
     run('systemctl','enable','--now','dkbox2-geodata.timer')
+    emit('health',completed=8,total=9)
     run('systemctl','is-active','dkbox-xray','lampac','nginx','dkbox2-subscription')
     run('nginx','-t')
     import hashlib

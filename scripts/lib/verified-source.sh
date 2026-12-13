@@ -31,7 +31,8 @@ dkbox_download_verified_installer() {
 
   dkbox_require_command curl
   curl --fail --location --silent --show-error --retry 3 \
-    --proto '=https' --tlsv1.2 \
+    --proto '=https' --proto-redir '=https' --tlsv1.2 \
+    --connect-timeout 15 --max-time 180 --speed-limit 1024 --speed-time 30 --retry-max-time 240 \
     --output "$destination" "$url"
   [[ -s "$destination" ]] || {
     printf 'Ошибка: загружен пустой файл %s\n' "$destination" >&2

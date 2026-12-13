@@ -78,6 +78,7 @@ def steps(values):
     own = v.get('dns', 'yes') == 'yes'
     identity = [field('name', 'Название новой ноды', help='Например: Варшава. Служебное имя создаётся автоматически.'),
         field('ipv4', 'Публичный IPv4 VPS', v.get('_ipv4', ''), help='Адрес этой новой VPS, не домашнего роутера.'),
+        field('country_code','Страна и флаг','AUTO',help='AUTO — определить по публичному IP (country.is). Можно исправить кодом RU, PL, DE и т. д.; ZZ — неизвестно. Это не меняет правила маршрутизации.'),
         field('region', 'Маршрутизация', 'foreign', [('foreign','Зарубежная нода'),('ru','Российская нода')]),
         field('role', 'Роль после установки', 'secondary', [('secondary','Дополнительная нода'),('primary','Первая главная нода')],
             'Для замены главной сначала установите дополнительную. Перенос роли — после проверки, без второго независимого центра.'),
@@ -109,19 +110,24 @@ def steps(values):
             field('web_heading','Заголовок материала'),field('web_text','Текст материала',help='Свои материалы для этой ноды. Одинаковые тексты на разных нодах не используйте.')]))
     modes = [('keep','Оставить текущий'),('public','Публичные с резервом')]
     if own: modes.append(('own','Наш DNS с публичным резервом'))
-    pages.append(('DNS и защита',[
-        field('system_dns','DNS операционной системы','keep',modes),
+    dns_fields=[
+        field('system_dns','DNS операционной системы','own' if own else 'keep',modes,
+            'Сейчас: '+v.get('_system_dns','не прочитан')+'. Свой DNS: ОС → OxiDNS на этой VPS.'),
         field('xray_dns','DNS серверного Xray','own' if own else 'public',modes),
         field('client_dns','DNS VPN-клиента владельца','own' if own else 'public',modes,
-            'Персональный DNS выдаётся владельцу. Для будущих пользователей собственные ключи выдаются отдельно; публичный резерв сохраняется.'),
-        field('providers','Резервные DoH для Xray','cloudflare google',help='Минимум два по порядку: cloudflare google quad9 adguard controld dnssb.'),
-        field('client_providers','Резервные DoH для VPN-клиентов','cloudflare google',help='Независимый список по порядку: cloudflare google quad9 adguard controld dnssb.'),
-        field('reserves','Два резервных DNS для ОС','1.1.1.1 8.8.8.8'),
-        field('guard','Режим Guard','standard',[('standard','Стандартная защита'),('observe','Наблюдение')]),
-        field('management_ip','IP администратора',v.get('_management_ip',''),help='Исключение от блокировки. В SSH подставляется адрес текущего подключения.')]))
+            'Персональный DNS выдаётся владельцу. Публичный резерв сохраняется.')]
+    if v.get('xray_dns','own' if own else 'public')!='keep':
+        dns_fields.append(field('providers','Аварийные DoH Xray','cloudflare google',help='Обход своего DNS при отказе: cloudflare google quad9 adguard controld dnssb.'))
+    if v.get('client_dns','own' if own else 'public')!='keep':
+        dns_fields.append(field('client_providers','Аварийные DoH VPN-клиента','cloudflare google',help='Независимый от серверного список, минимум два провайдера.'))
+    if v.get('system_dns','own' if own else 'keep')!='keep':
+        dns_fields.append(field('reserves','Аварийные IP DNS для ОС','1.1.1.1 8.8.8.8'))
+    dns_fields += [field('guard','Режим Guard','standard',[('standard','Стандартная защита'),('observe','Наблюдение')]),
+        field('management_ip','IP администратора',v.get('_management_ip',''),help='Исключение от блокировки. В SSH подставляется адрес текущего подключения.')]
+    pages.append(('DNS и защита',dns_fields))
     pages.append(('Проверка и выпуск',[
         field('version','Версия Xray',TESTED_XRAY,help='Проверенная комплектом версия. Другую версию необходимо проверить до выдачи пользователям.'),
-        field('dns_prepare','DNS-записи','manual',[('manual','Создам записи у своего провайдера'),('cloudflare','Создать отсутствующие через Cloudflare')]),
+        field('dns_prepare','DNS-записи','manual',[('manual','Записи готовы / управляю вручную'),('cloudflare','Создать отсутствующие через Cloudflare')]),
     ]))
     if v.get('dns_prepare') == 'cloudflare':
         pages[-1][1].append(field('cf_token','Cloudflare API token',help='Zone Read + DNS Write. Не попадёт в конфигурацию ноды, общий журнал или Git.',secret=True))
@@ -162,6 +168,9 @@ def validate_field(f, value):
     if f.choices and value not in dict(f.choices): raise ValueError('Выберите один из предложенных вариантов')
     if f.key in ('site_zone','vpn_zone','site','address','dns_host','torrserver_site','telegram_site','telegram_address'):
         return hostname(value)
+    if f.key == 'country_code':
+        value=value.upper()
+        if value not in ('AUTO','ZZ') and not re.fullmatch('[A-Z]{2}',value):raise ValueError('Укажите AUTO или двухбуквенный код страны')
     if f.key == 'ipv4':
         try: return str(ipaddress.IPv4Address(value))
         except ValueError: raise ValueError('Неверный IPv4-адрес') from None
@@ -194,10 +203,15 @@ def configuration(values):
     for _,fields in steps(v):
         fill_defaults(v,fields)
         for f in fields: v[f.key] = validate_field(f,v[f.key])
+    # Hidden values are not applied by keep mode, but CLI requires defaults.
+    for key,default in [('reserves','1.1.1.1 8.8.8.8'),('providers','cloudflare google'),('client_providers','cloudflare google')]:
+        if not any(f.key==key for _,fs in steps(v) for f in fs):v[key]=default
     ident=slug(v['name']);owner=slug(v['owner'])
     node={'node':ident,'owner':owner,'ipv4':v['ipv4'],'routing_region':v['region'],
         'site':v['site'],'address':v['address'],'own_zones':list(dict.fromkeys([v['site_zone'],v['vpn_zone']])),
         'xray_version':v['version']}
+    code=v.get('_detected_country','') if v['country_code']=='AUTO' else v['country_code']
+    node['country_code']=code or 'ZZ'
     if v['role']=='secondary' and ident==v['primary_name']: raise ValueError('Имя новой ноды совпало с главной. Измените название новой ноды.')
     if v['dns']=='yes':node['dns_host']=v['dns_host']
     if v['standalone_ts']=='yes':node['torrserver_site']=v['torrserver_site']
@@ -228,7 +242,8 @@ def configuration(values):
 
 def summary(node,args):
     role=args[args.index('--role')+1]
-    rows=[('Нода',node['node']),('Владелец',node['owner']),('IPv4',node['ipv4']),
+    from node_identity import flag
+    rows=[('Нода',flag(node.get('country_code',''))+' '+node['node']),('Страна',node.get('country_code','не определена')),('Владелец',node['owner']),('IPv4',node['ipv4']),
         ('Роль','Первая главная' if role=='primary' else 'Дополнительная; присоединение отдельно'),
         ('Lampac / SNI',node['site']),('Подключение / подписка',node['address']),
         ('Корень адреса подключения','Обычный сайт' if node.get('cover_website') else 'Lampac')]
@@ -236,7 +251,26 @@ def summary(node,args):
         if node.get(key):rows.append((label,node[key]))
     for key,label in [('--dns','Свой DNS'),('--warp','WARP'),('--torrserver','Встроенный TS'),('--standalone-torrserver','Отдельный TS'),('--telegram','Telegram-прокси')]:
         rows.append((label,'Установить' if args[args.index(key)+1]=='yes' else 'Не устанавливать'))
-    rows += [('Xray',node['xray_version']),('После установки','Внешние проверки и новая SSH-сессия в течение 15 минут; иначе VPN остановится')]
+    rows += [('Xray',node['xray_version']),('После установки','Внешние проверки и новый вход SSH: до 60 минут после установки, в пределах общего срока 2 часа; иначе новые сервисы остановятся')]
     if '--cluster-plan' in args:rows.append(('Кластер','Подготовленный план; DNS-переключение отдельно'))
     if node.get('subscription_address'):rows.append(('Общий HTTPS подписок',node['subscription_address']))
     return rows
+
+
+def dns_summary(values):
+    own=values.get('dns','yes')=='yes'
+    current='Сейчас DNS ОС: '+values.get('_system_dns','не удалось прочитать')
+    rows=[current]
+    if own:
+        primary='Яндекс (77.88.8.8)' if values.get('region')=='ru' else 'Cloudflare'
+        rows += ['OxiDNS: основной источник — '+primary,
+            'Резервы OxiDNS: '+('Cloudflare, ' if values.get('region')=='ru' else '')+'Google, Quad9, AdGuard, Control D, DNS.SB.',
+            'Резервы включаются по задержке/ошибке; это не отправка каждого запроса всем сразу.']
+    for key,label in [('system_dns','ОС'),('xray_dns','Xray'),('client_dns','VPN-клиент')]:
+        mode=values.get(key,'own' if own else 'keep' if key=='system_dns' else 'public')
+        target={'keep':'сохранить текущий DNS','own':'наш OxiDNS → основной источник и его резервы','public':'публичные DNS'}[mode]
+        rows.append(label+': '+target)
+        if mode!='keep':
+            reserve=values.get('reserves','1.1.1.1 8.8.8.8') if key=='system_dns' else values.get('providers' if key=='xray_dns' else 'client_providers','cloudflare google')
+            rows.append('Аварийный резерв '+label+': '+reserve)
+    return '\n'.join(rows)

@@ -3887,6 +3887,20 @@ WEB_JAIL = "dkbox-nginx-scanner"
 WEB_BAN_DIRECTIVE = 'if ($dkbox_guard_web_banned) { return 403; }'
 
 
+def native_web_ban_safe(server: str, services: str) -> bool:
+    root_ban = 'location / { ' + WEB_BAN_DIRECTIVE
+    if WEB_BAN_DIRECTIVE in server or root_ban not in services:
+        return False
+    remaining = services.replace(root_ban, 'location / {')
+    # Native embedded TorrServer has two explicit website routes through the
+    # permissions proxy. Never allow the ban in arbitrary transport/DNS paths.
+    pattern = (r'location\s+(?:=\s+/ts|\^~\s+/ts/)\s*\{\s*'
+               + re.escape(WEB_BAN_DIRECTIVE)
+               + r'\s*proxy_pass\s+http://127\.0\.0\.1:9088;[^{}]*\}')
+    remaining = re.sub(pattern, lambda m: m.group(0).replace(WEB_BAN_DIRECTIVE, ''), remaining)
+    return WEB_BAN_DIRECTIVE not in remaining
+
+
 def web_ban_layout(
     server_path: pathlib.Path = pathlib.Path('/etc/nginx/dkbox-web-guard/server.conf'),
     services_path: pathlib.Path = pathlib.Path('/etc/nginx/conf.d/20-dkbox-services.conf'),
@@ -3899,9 +3913,7 @@ def web_ban_layout(
             services = native.read_text(encoding='utf-8')
         except (OSError, UnicodeError) as error:
             return {'safe': False, 'reason': str(error)}
-        root_ban = 'location / { ' + WEB_BAN_DIRECTIVE
-        if (WEB_BAN_DIRECTIVE in server or root_ban not in services or
-                WEB_BAN_DIRECTIVE in services.replace(root_ban, 'location / {')):
+        if not native_web_ban_safe(server, services):
             return {'safe': False, 'reason': 'Native Xray: веб-бан вне корневого маршрута'}
         return {'safe': True}
     try:

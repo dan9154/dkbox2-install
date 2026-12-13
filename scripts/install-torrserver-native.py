@@ -63,6 +63,7 @@ def install(owner):
     atomic(RECEIPT, ts.encoded(state))
     try:
         CONFIG.mkdir(mode=0o700); BINARY.mkdir(mode=0o755); DATA.mkdir(mode=0o700)
+        BINARY.chmod(0o755)
         os.chown(DATA, user.pw_uid, group.gr_gid)
         atomic(ts.CONFIG, ts.encoded(value)); atomic(ts.ACCOUNTS, ts.encoded(value['users']))
         os.chown(ts.ACCOUNTS, user.pw_uid, group.gr_gid)

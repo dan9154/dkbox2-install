@@ -157,6 +157,10 @@ def register(node, address, port, host_key, expected_fingerprint, primary):
             except BaseException:
                 if SSH_CONFIG.read_bytes() == data:tx.atomic(SSH_CONFIG, original)
                 raise
+            from node_identity import valid
+            code=identity.get('country_code')
+            if valid(code) or code=='ZZ':
+                tx.atomic(folder/'identity.json',json.dumps({'node':node,'country_code':code}).encode())
             audit('peer-registered', {'node': node, 'address': address, 'port': port, 'host_fingerprint': expected_fingerprint})
         except BaseException:
             # Keep the new private key and audit backups; only remove unused

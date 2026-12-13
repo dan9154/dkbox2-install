@@ -25,6 +25,8 @@ def fetch(url):
 
 def main():
     ROOT.mkdir(parents=True, exist_ok=True, mode=0o755)
+    ROOT.parent.chmod(0o751)
+    ROOT.chmod(0o755)
     with (ROOT/'.lock').open('w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX|fcntl.LOCK_NB)
         with tempfile.TemporaryDirectory(dir=ROOT) as td:

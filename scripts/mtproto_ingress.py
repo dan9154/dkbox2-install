@@ -41,7 +41,8 @@ def build(cover, site_host, certificate, private_key):
     }
 }
 '''.replace('HOSTNAME', site_host)
-    fallback = '''server {
+    fallback = '''log_format dkbox_mtg_source "$remote_addr $realip_remote_addr $proxy_protocol_addr $status";
+server {
     listen 127.0.0.1:1443 ssl proxy_protocol;
     server_name HOSTNAME;
     ssl_certificate CERTIFICATE;
@@ -49,7 +50,7 @@ def build(cover, site_host, certificate, private_key):
     ssl_protocols TLSv1.2 TLSv1.3;
     set_real_ip_from 127.0.0.1;
     real_ip_header proxy_protocol;
-    access_log /var/log/nginx/dkbox-source.log dkbox_source;
+    access_log /var/log/nginx/dkbox-source.log dkbox_mtg_source;
     include /etc/nginx/dkbox-web-guard/server.conf;
     location ~* ^/(admin|dashboard|weblog|stats|settings|passwd|ts|torrserver)(/|$) { return 404; }
     location / {
