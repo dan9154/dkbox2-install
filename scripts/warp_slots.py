@@ -298,11 +298,14 @@ def enable_masque(family):
         atomic(folder/'config.json',json.dumps(candidate).encode())
         run(['systemctl','restart',unit(family)])
         time.sleep(1)
-        for attempt in range(3):
+        consecutive=0
+        for attempt in range(8):
             write_health(folder,probe(family))
-            if not status(family)['healthy']:raise ValueError('MASQUE не прошёл прикладную проверку')
-            time.sleep(1)
-        return status(family)
+            sample=status(family)
+            consecutive=consecutive+1 if sample['healthy'] else 0
+            if consecutive>=3:return sample
+            if attempt<7:time.sleep(2)
+        raise ValueError('MASQUE не прошёл прикладную проверку после ожидания запуска')
     except Exception:
         atomic(folder/'config.json',previous)
         run(['systemctl','restart',unit(family)])

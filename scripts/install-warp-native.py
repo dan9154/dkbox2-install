@@ -9,7 +9,14 @@ VERSION='2.3.1'
 
 def run(args,timeout=90,**kw):
  p=subprocess.run(args,capture_output=True,timeout=timeout,**kw)
- if p.returncode:raise RuntimeError('Этап установки WARP не завершён: '+Path(args[0]).name)
+ if p.returncode:
+  # Details stay in a private local log; do not expose credentials in the menu.
+  folder=Path('/var/lib/dkbox2/install/logs');folder.mkdir(parents=True,exist_ok=True,mode=0o700)
+  import tempfile
+  fd,name=tempfile.mkstemp(prefix='warp-child-',suffix='.log',dir=folder)
+  with os.fdopen(fd,'wb') as log:
+   for value in (p.stdout,p.stderr):log.write(value.encode() if isinstance(value,str) else value or b'')
+  raise RuntimeError('Этап установки WARP не завершён: '+Path(args[0]).name+'; подробности: '+name)
  return p
 
 def plan(with_slots=True):

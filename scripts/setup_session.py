@@ -295,7 +295,9 @@ def diagnostics(value):
         with path.open('rb') as f:f.seek(max(0,path.stat().st_size-8192));tail=f.read(8192).decode('utf-8','replace')
         matches=[message for needle,message in rules if needle.lower() in tail.lower()]
         rows+=matches[:3]
-    if value.get('state')=='expired':rows.insert(0,'Срок внешней приёмки истёк. Защита запрещает запуск новых VPN, адаптера подписок и выбранных TS/Telegram; это не подтверждает поломку этих сервисов.')
+    if value.get('state')=='expired':
+        reason='Установка остановлена после ошибки этапа.' if any(s.get('state')=='failed' for s in value.get('stages',[])) else 'Приёмка закрыта по сроку или после перезагрузки.'
+        rows.insert(0,reason+' Защита запрещает запуск новых VPN, адаптера подписок и выбранных TS/Telegram; это не подтверждает поломку этих сервисов.')
     if not rows:rows.append('Подробная причина пока не определена. Откройте журнал этапов.')
     rows+=['Настройки и резервные копии сохранены. Повторная чистая установка поверх частичного результата запрещена.',
            'Полные технические журналы доступны root в /var/lib/dkbox2/install/logs и /var/lib/dkbox2/setup/installer.log. Они могут содержать доступы и не выводятся в общий экран.']

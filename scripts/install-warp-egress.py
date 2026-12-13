@@ -4,7 +4,7 @@
 Requires a local, node-specific wgcf registration. Existing configurations and
 keys are never replaced. Default AUTO starts with IPv4; IPv6 is only a reserve.
 """
-import argparse,configparser,json,os,socket,subprocess
+import argparse,configparser,json,os,socket,subprocess,time
 from pathlib import Path
 import warp_settings
 from warp_transaction import atomic,healthy
@@ -24,6 +24,15 @@ def build(profile,endpoint):
  'routing':{'rules':[{'type':'field','inboundTag':['warp-egress'],'outboundTag':'warp'}]}}
 
 def run(args):return subprocess.run(args,capture_output=True,check=True,timeout=40)
+
+def wait_ready(probe=healthy,clock=time.monotonic,sleep=time.sleep):
+ # A newly registered tunnel may reject early sockets while starting. Keep
+ # the same process alive for a bounded warm-up instead of resetting it.
+ deadline=clock()+30
+ while True:
+  if probe():return True
+  if clock()>=deadline:return False
+  sleep(2)
 
 def main():
  p=argparse.ArgumentParser();p.add_argument('--mode',choices=['ipv4-only','ipv6-only','auto'],default='auto');p.add_argument('--apply',action='store_true');a=p.parse_args()
@@ -74,7 +83,7 @@ WantedBy=multi-user.target
    cfg['outbounds'][0]['settings']['peers'][0]['endpoint']=endpoint
    atomic(ROOT/'warp-egress.json',json.dumps(cfg).encode())
    run(['systemctl','restart','dkbox-warp-egress.service'])
-   if healthy():selected=endpoint;break
+   if wait_ready():selected=endpoint;break
   if selected is None:raise RuntimeError('WARP не прошёл проверку; новые службы остановлены, ключи сохранены')
   run(['systemctl','enable','dkbox-warp-egress.service'])
   run(['python3',str(Path(__file__).with_name('install-warp-test-recovery.py'))])
