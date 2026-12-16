@@ -99,6 +99,8 @@ def view(ui):
                     ui.print('Версия: '+state['version']+'; файлов: '+str(len(state['changes'])))
                     for row in state['changes'][:12]:ui.print(('Удалить: ' if row['after'] is None else 'Обновить: ')+row['path'])
                     if len(state['changes'])>12:ui.print('Полный список: /var/lib/dkbox2/runtime-updates/'+identifier+'/state.json')
+                    if Path('/var/lib/dkbox-warp-tests/warp-egress.json').is_file():
+                        ui.print('При активном старом WARP обновление перенесёт его на AUTO. Возможен краткий обрыв WARP. При ошибке — откат.')
                     ui.print('Будут перезапущены затронутые службы DKBOX. Резервная копия создаётся до изменения.\nЗа 10 минут проверьте подписку, VPN, DNS и услуги. Без подтверждения — автоматический откат, в том числе после перезагрузки.')
                     if ui.prompt('Введите ПРИМЕНИТЬ для продолжения: ').strip().upper()!='ПРИМЕНИТЬ':continue
                     result=command('apply','--id',identifier)
@@ -109,4 +111,8 @@ def view(ui):
                     if ui.prompt('Вернуть резервную копию? Введите ВЕРНУТЬ: ').strip().upper()!='ВЕРНУТЬ':continue
                     result=command('rollback','--id',identifier)
                 ui.print(LABELS.get(result['state'],result['state']))
+                if result.get('warp',{}).get('phase')=='verified':
+                    ui.print('WARP перенесён на AUTO. HTTPS и UDP проверены.')
+                elif result.get('warp',{}).get('phase')=='restored':
+                    ui.print('Предыдущая конфигурация WARP восстановлена и проверена.')
         except (ValueError,RuntimeError,OSError,subprocess.SubprocessError) as error:ui.print('Не выполнено: '+str(error))

@@ -43,6 +43,195 @@ def dump(path, value):
     atomic(path, (json.dumps(value, ensure_ascii=False, indent=2)+'\n').encode())
 
 
+class WarpUpgrade:
+    """Fixed migration only. Recovery must also work outside the runtime tree."""
+    old = 'dkbox-warp-egress.service'
+    timer = 'dkbox-warp-tests-recovery.timer'
+    auto = 'dkbox2-warp-slot-auto.service'
+    health = 'dkbox2-warp-slots-health.timer'
+
+    def __init__(self, updater, state):
+        self.u, self.state = updater, state
+        self.folder = updater.state(state['id'])
+        self.legacy = updater.path('/var/lib/dkbox-warp-tests')
+        self.slots = updater.path('/var/lib/dkbox2/warp-slots')
+        self.cfg = self.slots/'auto/config.json'
+        self.mode = self.cfg.parent/'default-mode'
+        self.engine = updater.path('/usr/local/lib/dkbox2-updater/runtime_update.py')
+
+    def system(self, *args):
+        return self.u.services.run('systemctl', *args)
+
+    @contextmanager
+    def locked(self):
+        import fcntl
+        with (self.slots/'.lock').open('a') as first, (self.legacy/'recovery.lock').open('a') as second:
+            for stream in (first,second):
+                end=time.monotonic()+15
+                while True:
+                    try:
+                        fcntl.flock(stream,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic()>=end: raise TimeoutError('WARP занят')
+                        time.sleep(.2)
+            yield
+
+    def plan(self):
+        import warp_auto, warp_slots, warp_management, warp_dns_chain
+        if warp_auto.shared(): raise ValueError('Конфликт общего WARP и AUTO')
+        legacy=json.loads((self.legacy/'warp-egress.json').read_bytes())
+        expected=dict(tag='warp-egress',listen='127.0.0.1',port=19492,protocol='socks',
+                      settings=dict(auth='noauth',udp=True))
+        if legacy.get('inbounds')!=[expected] or legacy.get('routing',{}).get('rules')!=[
+                dict(type='field',inboundTag=['warp-egress'],outboundTag='warp')]:
+            raise ValueError('Нестандартные маршруты общего WARP')
+        if json.loads(self.cfg.read_bytes())!=warp_auto.build():
+            raise ValueError('Нестандартный AUTO. Перенос остановлен')
+        for unit in (self.old,self.timer,self.auto,self.health):
+            for check in ('is-enabled','is-active'): self.system(check,'--quiet',unit)
+        for receipt in (self.legacy/'operations').glob('*/result.json'):
+            info=json.loads(receipt.read_bytes())
+            if info.get('pending') or info.get('slots_pending'): raise ValueError('Незавершённая операция WARP')
+        if (self.slots/'pending-dns').exists(): raise ValueError('Выполняется настройка DNS')
+        status=warp_management.status()
+        mode=status.get('outer_mode')
+        if status.get('unit')!='dkbox-warp-egress' or mode not in ('auto',*warp_auto.SOURCES):
+            raise ValueError('Не удалось однозначно определить режим WARP')
+        if self.mode.exists() and warp_auto.node_mode()!=mode: raise ValueError('Конфликт настроек WARP')
+        providers=warp_dns_chain.states()
+        if set(providers)!=set(warp_auto.SOURCES) or len(set(providers.values()))!=1:
+            raise ValueError('Проверьте DNS выходов WARP')
+        if set(providers.values())!={'fleet'} and not (
+                set(providers.values())=={'slots-cloudflare'} and status.get('dns_provider')=='cloudflare'):
+            raise ValueError('Нельзя автоматически заменить выбранный DNS')
+        for family in ('auto',*warp_auto.SOURCES):
+            if not warp_slots.probe(family): raise ValueError('Недоступен WARP '+family)
+        if not warp_slots.status('auto').get('healthy'): raise ValueError('AUTO не прошёл проверку')
+        candidate=self.folder/'auto.candidate'
+        atomic(candidate,json.dumps(warp_auto.node_config()).encode())
+        warp_slots.run([warp_slots.XRAY,'run','-test','-c',str(candidate)])
+        return mode,candidate.read_bytes()
+
+    def verify(self):
+        import warp_auto, warp_dns_chain
+        from chain_probe import udp_dns
+        row=self.state['warp']
+        if sha(self.cfg)!=row['after'] or warp_auto.node_mode()!=row['mode']:
+            raise ValueError('Изменились настройки WARP')
+        for unit in (self.old,self.timer):
+            if self.system('show','-p','ActiveState','--value',unit).strip()!='inactive':
+                raise ValueError('Старая служба WARP всё ещё активна')
+            if self.system('show','-p','UnitFileState','--value',unit).strip()!='disabled':
+                raise ValueError('Старая служба WARP не отключена')
+        self.system('is-active','--quiet',self.auto)
+        for family,port in [('node',19492),('auto',19680)]:
+            if not warp_dns_chain.verify(family) or not udp_dns(port):
+                raise ValueError('WARP не прошёл проверку HTTPS и UDP')
+
+    def start_auto(self):
+        import warp_auto
+        self.system('restart',self.auto)
+        for _ in range(40):
+            try:
+                warp_auto.tick()
+                return
+            except (OSError, RuntimeError, subprocess.SubprocessError): time.sleep(.15)
+        raise RuntimeError('Не удалось запустить AUTO')
+
+    def apply(self):
+        if 'warp' in self.state:
+            with self.locked(): self.verify()
+            return
+        if not (self.legacy/'warp-egress.json').is_file(): return
+        if self.u.prefix!=Path('/') and isinstance(self.u.services,Services):
+            raise ValueError('WARP requires an isolated service adapter')
+        if self.system('show','-p','ActiveState','--value',self.old).strip()!='active':
+            if self.system('show','-p','UnitFileState','--value',self.old).strip() in ('disabled','masked',''):
+                return
+            raise ValueError('Старая служба WARP недоступна')
+        if self.slots.is_symlink() or self.cfg.parent.is_symlink() or self.legacy.is_symlink():
+            raise ValueError('Небезопасный каталог WARP')
+        if self.cfg.is_symlink() or self.mode.is_symlink() or self.engine.is_symlink():
+            raise ValueError('Недопустимая ссылка WARP')
+        if not self.cfg.exists():
+            raise ValueError('Для замены старого WARP необходимы настроенные выходы и AUTO')
+        with self.locked():
+            old=self.cfg.read_bytes()
+            plan=self.plan()
+            if plan is None: return
+            mode,proposed=plan
+            source=self.u.root/'scripts/runtime_update.py'
+            expected=self.state['new_receipt']['files']['/opt/dkbox2/scripts/runtime_update.py']['sha256']
+            if sha(source)!=expected: raise ValueError('Изменён модуль восстановления')
+            engine=self.engine.read_bytes()
+            previous=json.loads(self.u.receipt.read_bytes())['files'].get('/opt/dkbox2/scripts/runtime_update.py',{})
+            if sha(self.engine) not in (expected,previous.get('sha256')):
+                raise ValueError('Неизвестная версия механизма восстановления')
+            self.u.services.armed()
+            atomic(self.folder/'auto.before',old)
+            atomic(self.folder/'engine.before',engine)
+            if self.cfg.read_bytes()!=old: raise ValueError('Настройки AUTO изменились')
+            self.state['warp']=dict(before=sha(self.folder/'auto.before'),after=hashlib.sha256(proposed).hexdigest(),
+                engine=sha(self.folder/'engine.before'),mode=mode,create_mode=not self.mode.exists() and mode!='auto',
+                phase='prepared')
+            self.u.save(self.state['id'],self.state)
+            # Old versions only load the new updater at acceptance. Arm the
+            # independent rescue timer with this transaction format first.
+            if sha(self.engine)!=expected: atomic(self.engine,source.read_bytes())
+            if sha(self.engine)!=expected: raise RuntimeError('Не готово восстановление WARP')
+            if self.cfg.read_bytes()!=old or time.time()>=self.state['deadline']:
+                raise ValueError('Состояние WARP изменилось или истёк срок операции')
+            self.system('disable','--now',self.timer)
+            self.system('disable','--now',self.old)
+            if self.state['warp']['create_mode']: atomic(self.mode,mode.encode())
+            atomic(self.cfg,proposed)
+            self.start_auto()
+            self.verify()
+            self.state['warp']['phase']='verified'
+            self.u.save(self.state['id'],self.state)
+
+    def restore(self):
+        row=self.state['warp']
+        with self.locked():
+            if sha(self.folder/'auto.before')!=row['before'] or sha(self.cfg) not in (row['before'],row['after']):
+                raise ValueError('Нельзя безопасно восстановить AUTO')
+            if self.mode.is_symlink() or self.cfg.is_symlink():
+                raise ValueError('Небезопасная ссылка WARP')
+            if row['create_mode'] and self.mode.exists():
+                if self.mode.read_bytes()!=row['mode'].encode(): raise ValueError('Режим WARP изменён')
+                self.mode.unlink()
+            atomic(self.cfg,(self.folder/'auto.before').read_bytes())
+            try:
+                self.system('restart',self.auto)
+            finally:
+                self.system('enable','--now',self.old,self.timer)
+            self.system('is-active','--quiet',self.old,self.timer,self.auto)
+
+    def finish_restore(self):
+        row=self.state['warp']
+        # Trigger the installed watcher now. AUTO starts blocked on restart.
+        self.system('start','dkbox2-warp-slots-health.service')
+        for unit in (self.auto,self.old,self.timer):
+            self.system('is-enabled','--quiet',unit)
+            self.system('is-active','--quiet',unit)
+        for port in (19492,19680):
+            for attempt in range(10):
+                try:
+                    trace=self.u.services.run('curl','--noproxy','','-fsS','--max-time','4',
+                        '--proxy','socks5h://127.0.0.1:'+str(port),'https://1.1.1.1/cdn-cgi/trace')
+                    if set(trace.splitlines()) & {'warp=on','warp=plus'}: break
+                except subprocess.SubprocessError: pass
+                time.sleep(1)
+            else: raise RuntimeError('Восстановление WARP не подтверждено')
+        if sha(self.cfg)!=row['before'] or sha(self.folder/'engine.before')!=row['engine']:
+            raise ValueError('Повреждена копия WARP')
+        if sha(self.engine) not in (row['engine'],self.state['new_receipt']['files']['/opt/dkbox2/scripts/runtime_update.py']['sha256']):
+            raise ValueError('Внешнее изменение механизма восстановления')
+        atomic(self.engine,(self.folder/'engine.before').read_bytes())
+        row['phase']='restored'
+
+
 class Updater:
     def __init__(self, prefix=Path('/'), services=None):
         self.prefix = Path(prefix).resolve()
@@ -239,6 +428,7 @@ class Updater:
                 self.services.activate(state['services'])
                 self.services.validate()
                 if not self.protected_matches(state): raise ValueError('Protected configuration changed')
+                WarpUpgrade(self,state).apply()
                 state.update(state='awaiting_acceptance',applied=time.time()); self.save(identifier,state)
             except BaseException:
                 self._rollback(identifier)
@@ -257,6 +447,7 @@ class Updater:
                 if row['before'] and sha(folder/'backup'/row['path'].lstrip('/')) != row['before']:
                     raise ValueError('Damaged backup')
             state['state']='rolling_back'; self.save(identifier,state)
+            if 'warp' in state: WarpUpgrade(self,state).restore()
             for row in reversed(state['changes']):
                 path = self.safe(row['path'])
                 if row['before']:
@@ -264,6 +455,7 @@ class Updater:
                 elif path.exists(): path.unlink()
             self.services.activate(state['services']); self.services.validate()
             if not self.protected_matches(state): raise ValueError('Protected configuration drift needs review')
+            if 'warp' in state: WarpUpgrade(self,state).finish_restore()
             state.update(state='rolled_back',restored=time.time()); self.save(identifier,state)
         except BaseException as error:
             state.update(state='recovery_needed',error=type(error).__name__); self.save(identifier,state)
@@ -286,6 +478,15 @@ class Updater:
                 if row['after'] is None and self.safe(row['path']).exists():
                     raise ValueError('Removed file reappeared')
             self.services.validate()
+            try:
+                # The previous public updater runs apply() from its old process.
+                # accept() is the first invocation of the newly installed code.
+                WarpUpgrade(self,state).apply()
+                if time.time()>=state['deadline']: raise TimeoutError('Истекло время проверки обновления')
+                if not self.protected_matches(state): raise ValueError('Изменились защищённые настройки')
+            except BaseException:
+                self._rollback(identifier)
+                raise
             # State committed first: interrupted receipt write can be completed by recovery.
             state.update(state='committed',accepted=time.time()); self.save(identifier,state)
             dump(self.receipt,state['new_receipt'])
