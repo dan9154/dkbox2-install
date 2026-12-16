@@ -23,6 +23,12 @@ def save(token,state):tx.atomic(BASE/token/'state.json',json.dumps(state).encode
 
 
 def activate():
+    from warp_link_bridge import sync
+    sync()
+    private=SUBSCRIPTION.parent.parent/'config/private-routing-policy.json'
+    if private.exists():
+        DROPINS.mkdir(parents=True,exist_ok=True)
+        tx.atomic(DROPINS/'routing-policy.conf',('[Service]\nLoadCredential=routing-policy.json:'+str(private)+'\n').encode())
     tx.run(['systemctl','daemon-reload'])
     tx.run(['systemctl','restart','dkbox-xray','dkbox2-subscription'])
     tx.run(['systemctl','is-active','--quiet','dkbox-xray','dkbox2-subscription'])
@@ -72,7 +78,7 @@ def rollback(token):
     with lock():return _rollback(token)
 
 
-def apply(name,config,profile,expected):
+def apply(name,config,profile,expected,*,update_link=False):
     identifier(name)
     with lock():
         from native_core_update import ensure_idle
@@ -87,12 +93,25 @@ def apply(name,config,profile,expected):
         BASE.mkdir(parents=True,exist_ok=True,mode=0o700);DROPINS.mkdir(parents=True,exist_ok=True)
         token=uuid.uuid4().hex;folder=BASE/token;folder.mkdir(mode=0o700)
         action='create' if profile is not None else 'remove'
+        if update_link:
+            if profile is None or not expected['profile'] or not expected['dropin']:
+                raise ValueError('Нужен существующий профиль каскада')
+            import warp_slot_model
+            files_before=paths(name)
+            old=json.loads(files_before['profile'].read_bytes())
+            family=profile['managed_route']['chain']['hops'][0]['via_warp']
+            server,allowed,_=warp_slot_model.switch_link(json.loads(files_before['server'].read_bytes()),old,family)
+            if profile!=allowed or config!=server:raise ValueError('Изменения выходят за пределы одного канала')
+            action='link'
         if action=='create' and (expected['profile'] or expected['dropin']):raise ValueError('Refusing to overwrite an existing profile/drop-in')
         if action=='remove' and (not expected['profile'] or not expected['dropin']):raise ValueError('Managed publication is incomplete; manual reconciliation required')
         files={'server':(json.dumps(config,ensure_ascii=False,indent=2)+'\n').encode(),
                'subscription':extend_subscription(SUBSCRIPTION.read_text()).encode(),
                'profile':json.dumps(profile,ensure_ascii=False).encode() if profile is not None else None,
                'dropin':('[Service]\nLoadCredential='+profile_id(name)+'.json:'+str(paths(name)['profile'])+'\n').encode() if profile is not None else None}
+        if update_link:
+            # Do not rewrite subscription logic or change credentials in this transaction.
+            for k in ('dropin','subscription'):files[k]=paths(name)[k].read_bytes()
         modes={};owners={}
         for key,path in paths(name).items():
             if path.exists():
@@ -131,7 +150,7 @@ def accept(token,external_tested):
         if state['deadline']<=time.time():raise ValueError('Acceptance expired during service checks')
         if snapshot(state['name'])!=state['after']:raise ValueError('Connection files changed during service checks')
         state['state']='committed';save(token,state);tx.run(['systemctl','stop','dkbox2-connection-'+token+'.timer'])
-        return {'id':token,'state':'committed','external_test':'operator attestation','verified_files':True}
+        return {'id':token,'state':'committed','external_test':'isolated relay HTTPS/UDP' if state.get('action')=='link' else 'operator attestation','verified_files':True}
 
 
 def recover_due():

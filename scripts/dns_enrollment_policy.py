@@ -41,10 +41,11 @@ def append_servers(config,nodes,credential):
     return result
 
 
-def overrides(document,node):
+def overrides(document,node,users=None):
     from client_dns_settings import document as validate
     result=copy.deepcopy(validate(document));member(node)
-    for policy in result['users'].values():
+    for user,policy in result['users'].items():
+        if users is not None and user not in users:continue
         if policy['mode']=='public':continue
         existing=next((n for n in policy['nodes'] if n['id']==node['id']),None)
         if existing and existing!=node:raise ValueError('Конфликт личной DNS-политики')

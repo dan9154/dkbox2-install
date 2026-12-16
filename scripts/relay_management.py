@@ -113,6 +113,8 @@ def create(name,source,peer,exit_source,family,ipv6=None):
             call(peer,{'action':'prepare','operation':token,'entry':node['node'],'source':exit_source,'ipv6':ipv6})
             reply=call(peer,{'action':'offer','operation':token});offer=reply['offer']
             if offer['exit']!=peer or offer['operation']!=token or offer['profile']['dial_ipv4']!=info['exit']['ipv4'] or offer.get('ipv6')!=ipv6:raise ValueError('Exit offer does not match previewed node')
+            if family=='v4' and len(info['exit']['ipv6'])==1:
+                offer=dict(offer,ipv6=info['exit']['ipv6'][0])
             updated,profile=model.compose(config,catalog,node,name,source,offer,family)
             if time.time()+330>=reply['deadline']:raise ValueError('Exit lease has insufficient time for acceptance')
             local=native.apply(name,updated,profile,expected)

@@ -32,7 +32,7 @@ def identities(config, catalog, profile):
     if profile not in catalog:
         raise ValueError('Профиль отсутствует в каталоге этой ноды')
     source = catalog[profile]
-    if source.get('warp_test'):
+    if source.get('warp_test') and source.get('managed_route',{}).get('chain',{}).get('mode')!='server-forward':
         raise ValueError('Этот профиль обслуживается отдельным тестовым ядром')
     ident = source.get('uuid')
     if not ident or sum(p.get('uuid') == ident for p in catalog.values()) != 1:
@@ -100,7 +100,7 @@ def boundary(rules):
 
 def candidate(config, catalog, profile, mode, selected_family='node'):
     if any(r.get('ruleTag')==tag(profile)+'-reserve' for r in config['routing']['rules']):
-        raise ValueError('Сначала отключите резерв YouTube в карточке каскада')
+        raise ValueError('Сначала отключите резерв WARP в карточке каскада')
     slots.validate(selected_family)
     if mode not in MODES:
         raise ValueError('Неизвестный режим WARP')

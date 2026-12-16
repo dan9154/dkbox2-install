@@ -39,6 +39,17 @@ def compose(config, catalog, entry, name, source, hops):
     if not isinstance(hops, list) or not 1 <= len(hops) < MAX_NODES:
         raise ValueError('A chain needs 2 to 8 distinct nodes')
     entry_id = connections.identifier(entry['node'])
+    if len(hops) == 1 and hops[0].get('family') == 'auto':
+        if set(hops[0]) != {'offer', 'family'}:
+            raise ValueError('Invalid AUTO chain hop')
+        offer = hops[0]['offer']
+        result, profile = relay.compose(config, catalog, entry, name, source, offer, 'auto')
+        profile['managed_route']['chain'] = {
+            'mode': 'dual-stack-relay', 'nodes': [entry_id, offer['exit']],
+            'hops': [{'node': offer['exit'], 'operation': offer['operation'],
+                      'family': 'auto', 'tag': 'managed-relay-' + name}],
+        }
+        return result, profile
     nodes = [entry_id]
     operations = set()
     tags = []
@@ -89,6 +100,10 @@ def detach(config, meta):
     if not isinstance(chain, dict) or not 1 <= len(chain.get('hops', [])) < MAX_NODES:
         raise ValueError('Missing managed chain')
     name = connections.identifier(meta['id'])
+    if chain.get('mode') == 'dual-stack-relay':
+        if len(chain['hops']) != 1 or chain['hops'][0]['tag'] != 'managed-relay-' + name:
+            raise ValueError('Invalid AUTO chain ownership')
+        return relay.detach(config, meta)
     tags = [hop['tag'] for hop in chain['hops']]
     if len(set(tags)) != len(tags) or tags != [f'managed-chain-{name}-hop-{i}' for i in range(1, len(tags) + 1)]:
         raise ValueError('Invalid managed chain tags')

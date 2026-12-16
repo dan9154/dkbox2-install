@@ -29,6 +29,9 @@ def load_plan(path):
         if not value.is_absolute() or value.is_symlink() or not value.is_file():raise ValueError('Prepared private input missing: '+key)
     if hashlib.sha256(Path(p['binary']).read_bytes()).hexdigest()!=p['binary_sha256']:raise ValueError('Cluster binary checksum mismatch')
     snapshot=json.loads(Path(p['snapshot']).read_text());state=snapshot['state']
+    bundle=snapshot.get('bundle',{})
+    if bundle.get('version')!=1 or not isinstance(bundle.get('entries'),dict) or not bundle['entries']:
+        raise ValueError('Prepared nonempty subscription bundle required before installation')
     if p['node'] not in state['members'] or state['primary'] not in state['members']:raise ValueError('Node absent from cluster snapshot')
     if len(set(state['members']))!=len(state['members']) or any(not re.fullmatch('[a-z][a-z0-9-]{0,20}',n) for n in state['members']):raise ValueError('Invalid members')
     key=Path(p['health_key']).read_text().strip()
@@ -89,7 +92,18 @@ def install(plan,snapshot,root=Path('/'),run=subprocess.run,health=None):
     root=Path(root);node=json.loads((root/'opt/dkbox2/config/node.json').read_text());role=json.loads((root/'etc/dkbox2/management.json').read_text())
     if node['node']!=plan['node'] or role['primary']!=snapshot['state']['primary'] or role['role']!=('primary' if plan['node']==role['primary'] else 'secondary'):raise ValueError('Installation role differs from cluster plan')
     db=root/'var/lib/dkbox2/cluster/state.db'
-    if db.exists() or (root/'etc/dkbox2/cluster-console.json').exists():raise ValueError('Cluster already installed; preserve its database and use management')
+    receipt=root/'var/lib/dkbox2/cluster/install.json'
+    if (root/'etc/dkbox2/cluster-console.json').exists():raise ValueError('Cluster already installed; preserve its database and use management')
+    resume=db.exists()
+    if resume:
+        if not receipt.is_file() or receipt.is_symlink() or json.loads(receipt.read_text())!={'state':'preparing','node':plan['node']}:
+            raise ValueError('Existing database is not an unfinished installation')
+        observed=run([str(root/'opt/dkbox2/bin/dkbox-cluster'),'-db',str(db),'-node',plan['node'],'export'],text=True,capture_output=True,check=True,timeout=30)
+        saved=json.loads(observed.stdout)
+        expected_state=dict(snapshot['state'])
+        if not expected_state.get('snapshot'):expected_state['snapshot']=saved['state']['snapshot']
+        if saved!={'state':expected_state,'bundle':snapshot['bundle']}:
+            raise ValueError('Unfinished database differs from prepared snapshot; preserve and inspect')
     payload=files(plan)
     if node.get('subscription_website') is not None:
         from cover_website import render
@@ -102,7 +116,7 @@ def install(plan,snapshot,root=Path('/'),run=subprocess.run,health=None):
         path=root/name
         if path.is_symlink() or any(parent.is_symlink() for parent in path.parents):raise ValueError('Symlink installation path')
         if path.exists() and path.read_bytes()!=payload[name]:raise ValueError('Existing runtime differs; do not overwrite: '+name)
-    receipt=root/'var/lib/dkbox2/cluster/install.json';atomic(receipt,json.dumps({'state':'preparing','node':plan['node']}).encode())
+    atomic(receipt,json.dumps({'state':'preparing','node':plan['node']}).encode())
     # Keep console hidden until the local adapter answers with the exact state.
     console=payload.pop('etc/dkbox2/cluster-console.json')
     for name,data in payload.items():
@@ -112,7 +126,7 @@ def install(plan,snapshot,root=Path('/'),run=subprocess.run,health=None):
             (root/name).parent.chmod(0o755)
             (root/name).chmod(0o644)
     binary=root/'opt/dkbox2/bin/dkbox-cluster';binary.chmod(0o755)
-    initialized=run([str(binary),'-db',str(db),'-node',plan['node'],'init'],input=json.dumps(snapshot),text=True,capture_output=True,check=True,timeout=60)
+    if not resume:run([str(binary),'-db',str(db),'-node',plan['node'],'init'],input=json.dumps(snapshot),text=True,capture_output=True,check=True,timeout=60)
     expected=run([str(binary),'-db',str(db),'-node',plan['node'],'status'],text=True,capture_output=True,check=True,timeout=30)
     expected=json.loads(expected.stdout)['state']
     run(['systemctl','daemon-reload'],check=True,capture_output=True,timeout=30)

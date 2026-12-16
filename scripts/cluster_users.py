@@ -182,7 +182,12 @@ class Entry:
                 from native_core_update import ensure_idle
                 ensure_idle(check_cluster_users=False)
             catalog={Path(n).stem:json.loads((self.root/'etc/dkbox-xray'/n).read_text()) for n in [key+'.json' for key in request['catalog']] if re.fullmatch(r'[a-z0-9-]+\.json',n)}
-            if catalog!=request['catalog']:raise ValueError('Entry templates changed')
+            from node_config import explicit_profile_address
+            node=json.loads((self.root/'opt/dkbox2/config/node.json').read_text())
+            # The coordinator may have materialized the former local default
+            # during handover. Compare the same explicit endpoint on both ends.
+            if catalog!=request['catalog'] and ({k:explicit_profile_address(v,node) for k,v in catalog.items()} !=
+                {k:explicit_profile_address(v,node) for k,v in request['catalog'].items()}):raise ValueError('Entry templates changed')
             address=self.user_inventory()['address'];before=self.server.read_bytes();configured=json.loads(before)
             seen=set()
             for pair in request['pairs']:

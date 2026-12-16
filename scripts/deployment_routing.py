@@ -1,6 +1,7 @@
 """Standard routing rules with optional per-installation overrides."""
 import copy
 import json
+import os
 from pathlib import Path
 
 DEFAULTS = json.loads((Path(__file__).resolve().parents[1] /
@@ -8,8 +9,10 @@ DEFAULTS = json.loads((Path(__file__).resolve().parents[1] /
 
 
 def routing_policy(root=None):
+    credential=Path(os.environ['CREDENTIALS_DIRECTORY'])/'routing-policy.json' if root is None and os.environ.get('CREDENTIALS_DIRECTORY') else None
     root = Path(root) if root is not None else Path(__file__).resolve().parents[1]
     path = root / 'config/private-routing-policy.json'
+    if credential is not None and credential.exists():path=credential
     if not path.exists():
         return copy.deepcopy(DEFAULTS)
     value = json.loads(path.read_text(encoding='utf-8'))

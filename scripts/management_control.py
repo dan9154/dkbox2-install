@@ -25,6 +25,27 @@ def command(action, params):
     if not isinstance(params,dict):raise ValueError('Parameters must be an object')
     def fields(*names):
         if set(params)!=set(names):raise ValueError('Unexpected or missing parameters')
+    if action in ('chain-route-probe','chain-route-rules'):
+        fields('operation')
+        from relay_model import operation
+        return ['python3',str(ROOT/'chain_warp.py'),action.split('-')[-1],'--operation',operation(params['operation'])],False
+    if action in ('chain-link-plan','chain-link-set'):
+        fields('operation','family',*(['expected'] if action.endswith('set') else []))
+        from relay_model import operation
+        if params['family'] not in ('auto','ipv4-only'):raise ValueError('Недопустимый канал WARP')
+        args=['python3',str(ROOT/'chain_warp.py'),'link-apply' if action.endswith('set') else 'link-plan','--operation',operation(params['operation']),'--family',params['family']]
+        if action.endswith('set'):
+            if not isinstance(params['expected'],str) or not re.fullmatch('[a-f0-9]{64}',params['expected']):raise ValueError('Повторите предпросмотр')
+            args+=['--expected',params['expected']]
+        return args,action.endswith('set')
+    if action in ('chain-youtube-plan','chain-youtube-set'):
+        fields('operation',*(['expected'] if action.endswith('set') else []))
+        from relay_model import operation
+        args=['python3',str(ROOT/'chain_warp.py'),'youtube-apply' if action.endswith('set') else 'youtube-plan','--operation',operation(params['operation'])]
+        if action.endswith('set'):
+            if not isinstance(params['expected'],str) or not re.fullmatch('[a-f0-9]{64}',params['expected']):raise ValueError('Повторите предпросмотр маршрута')
+            args+=['--expected',params['expected']]
+        return args,action.endswith('set')
     if action in ('chain-local-reserve-plan','chain-local-reserve-set'):
         fields('operation','enabled','family',*(['expected'] if action.endswith('set') else []))
         from relay_model import operation
@@ -366,6 +387,12 @@ def command(action, params):
         return ['python3',str(ROOT/'node_retirement.py'),'--identity',json.dumps(identity)],False
     if action=='node-identity':
         fields();return ['python3',str(ROOT/'node-identity.py')],False
+    if action=='link-monitor-sync':
+        fields('inventory')
+        from link_monitor_fleet import checked
+        from node_config import load_node
+        checked(params['inventory'],load_node(required=True)['node'])
+        return ['python3',str(ROOT/'link_monitor_fleet.py'),'--apply',json.dumps(params['inventory'])],True
     if action=='link-monitor-json':
         fields();return ['python3',str(ROOT/'link_monitor.py'),'--status','--json'],False
     if action=='link-monitor-fleet':
@@ -691,6 +718,9 @@ def fingerprint():
         p=Path(path);digest.update(path.encode());digest.update(p.read_bytes() if p.exists() else b'absent')
     for path in ('/var/lib/dkbox2/users/dns-keys.json','/etc/dkbox2/management.json','/etc/dkbox2/peers/ssh_config'):
         p=Path(path);digest.update(path.encode());digest.update(p.read_bytes() if p.exists() else b'absent')
+    from coordinator_dns import DIRECTORY as coordinator_dns_directory
+    for name in ('keys.json','policy.json','base.json'):
+        p=coordinator_dns_directory/name;digest.update(str(p).encode());digest.update(p.read_bytes() if p.exists() else b'absent')
     for path in ('/etc/dkbox2-mtproto/registry.json','/etc/dkbox2-mtproto/config.toml'):
         p=Path(path);digest.update(path.encode());digest.update(p.read_bytes() if p.exists() else b'absent')
     for path in ('/etc/dkbox2-torrserver/registry.json','/var/lib/dkbox2-torrserver/accs.db','/etc/nginx/conf.d/25-dkbox2-torrserver.conf'):

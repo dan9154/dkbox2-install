@@ -53,6 +53,10 @@ def build(config,catalog,profile,on):
  if any(o['tag'].startswith(primary['tag']) for o in result['outbounds']) or any(b['tag']==m for b in routing.get('balancers',[])):raise ValueError('Конфликт меток резерва')
  if any(primary['tag'].startswith(prefix) for b in routing.get('balancers',[]) for prefix in b.get('selector',[])):raise ValueError('Чужая группа захватит выход резерва')
  # Reserve application requires a loopback-only API for YouTube overrides.
+ if 'api' not in result:
+  if any(i.get('port')==10095 for i in result.get('inbounds',[])):raise ValueError('Порт локального API занят входом')
+  result['api']={'tag':'dkbox-warp-reserve-api','listen':'127.0.0.1:10095','services':['StatsService']}
+  result.setdefault('stats',{})
  api=result.get('api',{})
  if not str(api.get('listen','')).startswith('127.0.0.1:'):raise ValueError('Для проверки YouTube нужен локальный Xray API')
  if 'RoutingService' not in api.setdefault('services',[]):api['services'].append('RoutingService')
@@ -79,3 +83,75 @@ def stage_build(config,operation,client,on):
  for r in result['routing']['rules']:
   if r.get('ruleTag')==profiles.tag(profile):r['ruleTag']=stage+'-warp'
  return result
+
+def selected_tag(endpoint,group):
+ """Read the override before the default selection. Ambiguous output is unknown."""
+ import subprocess,warp_reserve_health as health
+ p=subprocess.run([health.XRAY,'api','bi','--server='+endpoint,group],text=True,
+                  capture_output=True,timeout=2)
+ if p.returncode:return None
+ prefix,sep,selected=p.stdout.partition('- Selects:')
+ if not sep or '- Selecting Override:' not in prefix:return None
+ override=prefix.split('- Selecting Override:',1)[1]
+ for block in (override,selected):
+  rows=[line.split() for line in block.splitlines() if line.strip()]
+  if not rows or rows==[['1']]:continue
+  if len(rows)!=1 or len(rows[0])!=2 or rows[0][0]!='1':return None
+  return rows[0][1]
+ return None
+
+
+def channel_status(config,profile,choice,via=None):
+ """Expose only fixed mode names. Never leak group tags or addresses."""
+ import time,json,subprocess,hashlib
+ import warp_slot_model as slots,warp_reserve_health as health
+ info={}
+ errors=(OSError,ValueError,TypeError,KeyError,IndexError,subprocess.SubprocessError)
+ if via=='auto' or choice.get('family')=='auto':
+  try:
+   import warp_auto as auto
+   _,port=auto.validate(json.loads((auto.ROOT/'config.json').read_bytes()))
+   info['auto_managed']=True
+   state=json.loads((auto.ROOT/'selection.json').read_bytes())
+   if state.get('applied') and 0<=time.time()-state['checked_at']<45:
+    if state['status']=='both_unhealthy':info['auto_current']='failed'
+    elif state['status']=='healthy':
+     tag=selected_tag('127.0.0.1:'+str(port),auto.GROUP)
+     if tag and auto.TAGS.get(state['selected'])==tag and state['selected'] in auto.SOURCES:
+      info['auto_current']=state['selected']
+  except errors:pass
+ if not enabled(config,profile):return info
+ try:
+  group=marker(profile)
+  row=next((r for r in health.groups(config) if r['tag']==group),None)
+  if not row:return info
+  ports={p:f for f,p in slots.PORTS.items()}
+  fallback=next(o for o in config['outbounds'] if o['tag']==row['fallback'])
+  primary=ports[row['port']]
+  reserve=ports.get(health.local_port(fallback))
+  if not reserve and fallback.get('protocol')=='socks':return info
+  info.update(primary=primary,backup=reserve or 'next')
+  raw=health.CONFIG.read_bytes()
+  check=json.loads(health.STATE.read_bytes())
+  if (check['version']!=hashlib.sha256(raw).hexdigest() or json.loads(raw)!=config
+      or not 0<=time.time()-check['checked_at']<60):return info
+  events=[e for e in check.get('transitions',[]) if e.get('group')==group and e.get('applied') is True]
+  changes=[]
+  previous=None
+  for event in events:
+   status=event.get('status')
+   if status not in ('primary','reserve','recovering_primary','manual_test_primary','manual_test_fallback'):continue
+   side='primary' if status in ('primary','manual_test_primary') else 'backup'
+   if previous and side!=previous:
+    changes.append({k:event.get(k) for k in ('at','status','primary_http','fallback_http')})
+   previous=side
+  if changes:info['changes']=changes[-3:]
+  state=check['groups'][group]
+  if not state['applied']:return info
+  if state['status']=='both_unhealthy':info['current']='failed'
+  else:
+   tag=selected_tag(health.api(config),group)
+   if tag==group+'-primary':info['current']=primary
+   elif tag==row['fallback']:info['current']=info['backup']
+ except errors:pass
+ return info

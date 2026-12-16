@@ -10,11 +10,15 @@ from xray_dns_policy import PROVIDERS
 
 POLICY = Path(os.environ.get('DKBOX_CLIENT_DNS_POLICY', '/var/lib/dkbox2/users/client-dns.json'))
 BASE_POLICY = Path(os.environ.get('DKBOX_CLIENT_DNS_BASE_FILE','/etc/dkbox2/client-dns-base.json'))
+from coordinator_dns import path as coordinator_path
+if 'DKBOX_CLIENT_DNS_POLICY' not in os.environ:POLICY=coordinator_path(POLICY)
+if 'DKBOX_CLIENT_DNS_BASE_FILE' not in os.environ:BASE_POLICY=coordinator_path(BASE_POLICY)
 
 
 def native_base():
     if not BASE_POLICY.exists():return False
     value=json.loads(BASE_POLICY.read_text())
+    if value=={'mode':'legacy'}:return False
     if value!={'mode':'native'}:raise ValueError('Unknown base client DNS mode')
     return True
 

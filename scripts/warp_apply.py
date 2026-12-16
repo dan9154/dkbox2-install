@@ -11,6 +11,8 @@ XRAY='/usr/local/lib/dkbox-xray/xray'
 def run(args):return subprocess.run(args,capture_output=True,text=True,timeout=25)
 def digest(b):return hashlib.sha256(b).hexdigest()
 def plan(settings_override=None):
+ import warp_auto
+ if warp_auto.shared():return {'allowed':False,'reasons':['Используйте выбор режима ноды и DNS выходов.']}
  cpath=ROOT/'warp-egress.json';reasons=[]
  if not cpath.exists():return {'allowed':False,'reasons':['Нужна отдельная служба тестового выхода WARP.']}
  c=json.loads(cpath.read_text());out=next(o for o in c['outbounds'] if o.get('tag')=='warp' and o.get('protocol')=='wireguard')

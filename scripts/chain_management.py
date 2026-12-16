@@ -64,7 +64,7 @@ def entry_call(node, request):
         raise ValueError('Entry has no registered restricted channel')
     result = subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8',
                              '-F', str(relays.SSH), 'dkbox2-' + node, 'chain-entry'],
-                            input=json.dumps(request), text=True, capture_output=True, timeout=150)
+                            input=json.dumps(request), text=True, capture_output=True, timeout=235 if request.get('action') in ('link-set','warp-probe') else 150)
     if result.returncode or len(result.stdout) > 65536:
         raise RuntimeError('Entry did not confirm the chain operation')
     data = json.loads(result.stdout)
@@ -90,7 +90,7 @@ def inventory(node=None):
 
 
 def validate_spec(spec):
-    if not isinstance(spec, dict) or not {'name','entry','source','hops'}<=set(spec) or set(spec)-{'name','entry','source','hops','users','warp'}:
+    if not isinstance(spec, dict) or not {'name','entry','source','hops'}<=set(spec) or set(spec)-{'name','entry','source','hops','users','warp','warp_template'}:
         raise ValueError('Invalid chain selection')
     from chain_assignments import selection
     selection(spec.get('users',[]))
@@ -114,11 +114,20 @@ def validate_spec(spec):
         nodes.append(node)
         if not isinstance(hop['source'], str) or not hop['source']:
             raise ValueError('Choose a transport for each hop')
-        if hop['family'] not in ('v4', 'v6') or (hop['family'] == 'v4' and hop['ipv6'] is not None):
-            raise ValueError('Choose IPv4 or a specific IPv6 for each hop')
+        if hop['family'] not in ('v4', 'v6', 'auto') or (hop['family'] == 'v4' and hop['ipv6'] is not None):
+            raise ValueError('Choose IPv4, IPv6 or AUTO')
+        if hop['family'] == 'auto' and (len(hops) != 1 or 'warp' in spec):
+            raise ValueError('AUTO этого конструктора доступен для двух нод без межсерверного WARP')
+        if hop['family'] in ('v6','auto'):
+            import ipaddress
+            ipaddress.IPv6Address(hop['ipv6'])
     if 'warp' in spec:
         from warp_chain_model import choices
         choices(spec['warp'],nodes)
+    if 'warp_template' in spec:
+        if len(hops)!=1 or spec.get('users') or 'warp' not in spec:raise ValueError('Шаблон только для владельца')
+        from warp_test_templates import match
+        match(spec)
     return name, nodes
 
 
@@ -140,7 +149,7 @@ def create(spec):
             info = inventory(hop['node'])['relay']
             if hop['source'] not in {source['id'] for source in info['sources']}:
                 raise ValueError('Hop transport unavailable')
-            if hop['family'] == 'v6' and hop['ipv6'] not in info['ipv6']:
+            if hop['family'] in ('v6', 'auto') and hop['ipv6'] not in info['ipv6']:
                 raise ValueError('Hop IPv6 address unavailable')
             details.append(info)
         token = uuid.uuid4().hex
@@ -159,7 +168,7 @@ def create(spec):
             lease_deadlines = []
             for index, hop in enumerate(spec['hops']):
                 node = hop['node']
-                ipv6 = hop['ipv6'] if hop['family'] == 'v6' else None
+                ipv6 = hop['ipv6'] if hop['family'] in ('v6', 'auto') else None
                 relay_call(node, {'action': 'prepare', 'operation': leases[index],
                                   'entry': nodes[index], 'source': hop['source'], 'ipv6': ipv6})
                 reply = relay_call(node, {'action': 'offer', 'operation': leases[index]})
@@ -168,6 +177,8 @@ def create(spec):
                         offer['profile']['dial_ipv4'] != details[index]['ipv4'] or
                         offer.get('ipv6') != ipv6):
                     raise ValueError('Hop offer differs from preview')
+                if hop['family']=='v4' and len(details[index]['ipv6'])==1:
+                    offer=dict(offer,ipv6=details[index]['ipv6'][0])
                 offers.append({'offer': offer, 'family': hop['family'],**({'via_warp':hop['via_warp']} if 'via_warp' in hop else {})})
                 lease_deadlines.append(reply['deadline'])
                 if time.time() + 330 >= reply['deadline']:
@@ -190,7 +201,7 @@ def create(spec):
                                             'entry': nodes[0], 'name': name,
                                             'source': spec['source'], 'hops': offers,
                                             **({'users':spec['users']} if spec.get('users') else {}),
-                                            **({'warp':spec['warp']} if 'warp' in spec else {})})
+                                            **{k:spec[k] for k in ('warp','warp_template') if k in spec}})
             if result['state'] != 'awaiting_acceptance' or time.time() + 30 >= result['deadline']:
                 raise ValueError('Entry did not publish an accept-ready profile')
             state.update(state='awaiting_acceptance', deadline=result['deadline'])

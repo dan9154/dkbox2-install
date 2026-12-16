@@ -50,6 +50,12 @@ def outbound(offer,address,tag):
     from connection_codec import full_config
     profile=copy.deepcopy(offer['profile']);profile['dial_ipv4']=str(ipaddress.ip_address(address))
     result=full_config(profile)['outbounds'][0];result['tag']=tag
+    # Persist a verified address pair inside the owned outbound, not in client links.
+    other = offer.get('ipv6') if ipaddress.ip_address(address).version == 4 else offer['profile'].get('dial_ipv4')
+    if other:
+        peer = ipaddress.ip_address(other)
+        if peer.is_global and not peer.is_multicast and peer.version != ipaddress.ip_address(address).version:
+            result['dkboxAlternate'] = str(peer)
     return result
 
 

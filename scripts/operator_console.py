@@ -63,6 +63,8 @@ def cells(text):
 
 def wrap(line,limit=None):
     limit=limit or width()
+    # Preserve the alignment of pre-sized route tables.
+    if ' │ ' in line and cells(line)<=limit:return [line.rstrip()]
     # Keep copyable URLs as a single logical line (terminal soft wrapping).
     if re.fullmatch(r'[a-z][a-z0-9+.-]*://\S+',line.strip(),re.I):return [line.strip()]
     indent=line[:len(line)-len(line.lstrip())];words=line.split();rows=[];current=indent

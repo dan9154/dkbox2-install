@@ -114,6 +114,9 @@ def steps(values):
         field('system_dns','DNS операционной системы','own' if own else 'keep',modes,
             'Сейчас: '+v.get('_system_dns','не прочитан')+'. Свой DNS: ОС → OxiDNS на этой VPS.'),
         field('xray_dns','DNS серверного Xray','own' if own else 'public',modes),
+        field('server_routing','Проверка IP назначения на сервере','standard',
+              [('standard','Обычная · IPIfNonMatch'),('ondemand','Расширенная · IPOnDemand (эксперимент)')],
+              'Расширенная проверяет IP через DNS. Возможны задержки и блокировка смешанных адресов.'),
         field('client_dns','DNS VPN-клиента владельца','own' if own else 'public',modes,
             'Персональный DNS выдаётся владельцу. Публичный резерв сохраняется.')]
     if v.get('xray_dns','own' if own else 'public')!='keep':
@@ -210,6 +213,7 @@ def configuration(values):
     node={'node':ident,'owner':owner,'ipv4':v['ipv4'],'routing_region':v['region'],
         'site':v['site'],'address':v['address'],'own_zones':list(dict.fromkeys([v['site_zone'],v['vpn_zone']])),
         'xray_version':v['version']}
+    if v['server_routing']=='ondemand':node['server_routing']='ondemand'
     code=v.get('_detected_country','') if v['country_code']=='AUTO' else v['country_code']
     node['country_code']=code or 'ZZ'
     if v['role']=='secondary' and ident==v['primary_name']: raise ValueError('Имя новой ноды совпало с главной. Измените название новой ноды.')
@@ -251,6 +255,7 @@ def summary(node,args):
         if node.get(key):rows.append((label,node[key]))
     for key,label in [('--dns','Свой DNS'),('--warp','WARP'),('--torrserver','Встроенный TS'),('--standalone-torrserver','Отдельный TS'),('--telegram','Telegram-прокси')]:
         rows.append((label,'Установить' if args[args.index(key)+1]=='yes' else 'Не устанавливать'))
+    rows.append(('Проверка IP сервера','IPOnDemand · эксперимент' if node.get('server_routing')=='ondemand' else 'IPIfNonMatch'))
     rows += [('Xray',node['xray_version']),('После установки','Внешние проверки и новый вход SSH: до 60 минут после установки, в пределах общего срока 2 часа; иначе новые сервисы остановятся')]
     if '--cluster-plan' in args:rows.append(('Кластер','Подготовленный план; DNS-переключение отдельно'))
     if node.get('subscription_address'):rows.append(('Общий HTTPS подписок',node['subscription_address']))

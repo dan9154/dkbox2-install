@@ -42,7 +42,8 @@ def managed_title(c):
     if m.get('chain'):
         chain=m['chain']
         route=' → '.join(label(node,countries) for node in chain['nodes'])
-        transport+=' • '+', '.join({'v4':'IPv4','v6':'IPv6'}[hop['family']] for hop in chain['hops'])
+        if not m.get('relay'):
+            transport+=' • '+', '.join({'v4':'IPv4','v6':'IPv6','auto':'AUTO IPv6→IPv4'}[hop['family']] for hop in chain['hops'])
     return ('🧪 ' if c.get('experimental') else '')+route+' • '+transport+' • '+m['id']
 
 
@@ -143,6 +144,7 @@ def destinations(config):
 
 
 def create(config,catalog,node,name,source_id,destination,entry_uuid=None):
+    russian = node.get('routing_region', 'ru' if node['node']=='ru' else 'foreign') == 'ru'
     identifier(name);key=profile_id(name)
     if key in catalog:raise ValueError('Connection ID already exists')
     if source_id not in {s['id'] for s in sources(config,catalog,node)}:raise ValueError('Choose an existing local direct transport')
@@ -161,7 +163,7 @@ def create(config,catalog,node,name,source_id,destination,entry_uuid=None):
     if countries:meta['node_countries']=countries
     if selected['kind']=='cascade':
         rules=result['routing']['rules']
-        if node['node']=='ru':
+        if russian:
             if rules[-1]!={'type':'field','network':'tcp,udp','outboundTag':'block'}:raise ValueError('Russian cascade requires its audited final block')
             position=len(rules)-1
         else:
@@ -174,9 +176,9 @@ def create(config,catalog,node,name,source_id,destination,entry_uuid=None):
                     raise ValueError('An unscoped route precedes the managed cascade')
             position=len(rules)
         route={'type':'field','ruleTag':'dkbox-managed-'+name,'user':[email]}
-        if node['node']=='ru':route['network']='tcp,udp'
+        if russian:route['network']='tcp,udp'
         route['balancerTag' if destination.startswith('bal:') else 'outboundTag']=selected['target']
-        if node['node']=='ru':
+        if russian:
             from cascade_youtube import inventory,layout
             youtube=inventory(result,'ru')
             if youtube['supported'] and youtube['mode']=='relay':
@@ -202,6 +204,13 @@ def remove(config,catalog,registry,name,allow_relay=False):
         matches.extend((inbound,c) for c in inbound.get('settings',{}).get('clients',[]) if c.get('id')==profile['uuid'])
     if len(matches)!=1 or matches[0][1].get('email')!=meta['email'] or matches[0][0]['tag']!=meta['inbound']:raise ValueError('Managed credential changed outside this manager')
     expected='dkbox-managed-'+name;rules=result['routing']['rules']
+    # A validated per-cascade YouTube exception owns the same identity and
+    # must disappear with its route, without touching other overrides.
+    youtube_tag='dkbox-youtube-'+expected
+    if any(r.get('ruleTag')==youtube_tag for r in rules):
+        from cascade_youtube import _parts
+        _parts(result)
+        rules[:]=[r for r in rules if r.get('ruleTag')!=youtube_tag]
     for rule in rules:
         if meta['email'] in rule.get('user',[]) and (rule.get('ruleTag')!=expected or rule.get('user')!=[meta['email']]):raise ValueError('Credential is referenced by another routing rule')
     matches[0][0]['settings']['clients'].remove(matches[0][1])

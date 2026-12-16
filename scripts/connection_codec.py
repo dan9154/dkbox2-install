@@ -93,7 +93,9 @@ def full_config(c):
 
 def profile_order(c):
     if c.get('warp_test'):
-        return (True, 2, 99, {'ru-youtube': 0, 'de-youtube': 1, 'both': 2, 'interhop-warp': 3, 'interhop-direct': 4, 'interhop-youtube': 5}[c['warp_test']['mode']])
+        test = c['warp_test']
+        modes = {'ru-youtube': 0, 'de-youtube': 1, 'both': 2, 'interhop-warp': 3, 'interhop-direct': 4, 'interhop-youtube': 5}
+        return (2, test.get('entry', 'ru'), test.get('exit', 'de'), modes.get(test.get('mode'), 99), test.get('label', ''))
     if c.get('managed_route'):
         m = c['managed_route']
         return (m['kind'] == 'cascade', 9, 9, 0, m['entry'], m['id'])

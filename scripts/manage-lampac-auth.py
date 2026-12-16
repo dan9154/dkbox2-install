@@ -122,13 +122,26 @@ def set_enabled(enabled: bool) -> dict:
         config = apply(config, [p.name for p in MODULE_ROOT.iterdir() if p.is_dir()])
     def verify():
         for _ in range(45):
-            if lampac_ready(enabled):return
+            if lampac_ready(enabled):
+                sync_media_guard()
+                return
             time.sleep(1)
         raise RuntimeError("Lampac не подтвердил выбранный режим авторизации")
-    operation=transaction.apply({CONFIG:(json.dumps(config,ensure_ascii=False,indent=2)+'\n').encode()},expected,verify)
+    try:
+        operation=transaction.apply({CONFIG:(json.dumps(config,ensure_ascii=False,indent=2)+'\n').encode()},expected,verify)
+    except BaseException:
+        # The Lampac transaction restores its previous access mode. Reconcile
+        # Nginx too if verification failed after changing the guard locations.
+        sync_media_guard()
+        raise
     result = status()
     result.update(operation)
     return result
+
+
+def sync_media_guard():
+    script=pathlib.Path(__file__).with_name('install-media-auth-guard.py')
+    subprocess.run(['/usr/bin/python3',str(script),'--apply'],check=True,capture_output=True,timeout=90)
 
 
 def parser() -> argparse.ArgumentParser:

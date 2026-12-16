@@ -7,6 +7,27 @@ import re
 from node_config import validate_node
 
 
+def existing_route(cover, local_owner, coordinator_owner):
+    """Move only the subscription upstream; retain a distinct local owner URL.
+
+    Never fall back on 404: that could resurrect a revoked personal key from
+    the previous coordinator's registry. Only the exact local owner is exempt.
+    """
+    for path in (local_owner, coordinator_owner):
+        if not isinstance(path,str) or not re.fullmatch(r'/sub/[a-zA-Z0-9_-]{20,256}',path):
+            raise ValueError('Validated owner subscription paths required')
+    old='proxy_pass http://127.0.0.1:2097;'
+    new='proxy_pass $dkbox2_subscription_upstream;'
+    if cover.count(old)+cover.count(new)!=1 or 'location ^~ /sub/ {' not in cover:
+        raise ValueError('Ambiguous existing subscription vhost; preserve it')
+    mapping=['map $uri $dkbox2_subscription_upstream {','    default http://127.0.0.1:2098;']
+    if local_owner!=coordinator_owner:
+        for path in (local_owner,local_owner+'/open'):
+            mapping.append('    '+path+' http://127.0.0.1:2097;')
+    mapping.append('}')
+    return cover.replace(old,new), '\n'.join(mapping)+'\n'
+
+
 def render(node,cover):
     validate_node(node)
     host=node.get('subscription_address')

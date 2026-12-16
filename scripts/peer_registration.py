@@ -125,10 +125,17 @@ def probe(path, node, primary, address):
     return value
 
 
-def register(node, address, port, host_key, expected_fingerprint, primary):
+def register(node, address, port, host_key, expected_fingerprint, primary, future_primary=None):
     node = identifier(node); primary = identifier(primary); address = str(ipaddress.IPv4Address(address))
     host_key = public_key(host_key)
-    if node == primary:raise ValueError('Cannot register primary as its own peer')
+    if future_primary is not None:
+        # Local-admin preparation for a planned role transfer, not promotion.
+        # The remote identity still names the current coordinator until commit.
+        role=json.loads(Path('/etc/dkbox2/management.json').read_text())
+        if (os.geteuid()!=0 or os.environ.get('SSH_ORIGINAL_COMMAND') or
+            future_primary!=role['node'] or primary!=role['primary'] or node==future_primary):
+            raise ValueError('Invalid future coordinator preparation')
+    elif node == primary:raise ValueError('Cannot register primary as its own peer')
     if fingerprint(host_key) != expected_fingerprint:raise ValueError('Server host key fingerprint mismatch')
     with locked():
         folder = BASE / node; key = folder / 'identity'

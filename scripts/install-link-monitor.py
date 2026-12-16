@@ -60,7 +60,12 @@ def main():
         config = inventory_targets(json.loads(args.inventory.read_text()), node)
     else:
         existing = Path('/etc/dkbox2/link-monitor.json')
-        config = json.loads((args.config or existing).read_text()) if (args.config or existing).exists() else {'targets':[]}
+        saved = Path('/etc/dkbox2/link-inventory.json')
+        if not args.config and not existing.exists() and saved.is_file():
+            node=json.loads(Path('/opt/dkbox2/config/node.json').read_text())['node']
+            config=inventory_targets(json.loads(saved.read_text()),node)
+        else:
+            config = json.loads((args.config or existing).read_text()) if (args.config or existing).exists() else {'targets':[]}
     targets(config)
     if os.geteuid() != 0:
         raise SystemExit('Run installer as root')

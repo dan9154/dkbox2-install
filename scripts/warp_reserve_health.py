@@ -7,6 +7,30 @@ from native_transaction import atomic
 CONFIG=Path('/etc/dkbox-xray/server.json')
 STATE=Path('/var/lib/dkbox2/warp-reserve-health.json')
 XRAY='/usr/local/lib/dkbox-xray/xray'
+TEST_HOLD=Path('/run/dkbox2-warp-test-hold.json')
+
+def test_hold(row,version,now):
+ """Root-only, one-group diagnostic lease. Expiry never extends itself."""
+ try:
+  st=TEST_HOLD.lstat()
+  import stat
+  if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_mode & 0o077:return None
+  value=json.loads(TEST_HOLD.read_text())
+  if set(value)!={'group','version','target','created_at','expires_at'}:return None
+  if value['group']!=row['tag'] or value['version']!=version or value['target'] not in ('primary','fallback'):return None
+  start,end=value['created_at'],value['expires_at']
+  if type(start) not in (int,float) or type(end) not in (int,float) or not start<=now<end or not 0<end-start<=180:return None
+  return value
+ except (OSError,ValueError,TypeError):return None
+
+def selection(previous,primary,fallback,row,version,now):
+ automatic=choose(previous.get('automatic',previous),primary,fallback)
+ value=dict(automatic);hold=test_hold(row,version,now)
+ target=row['fallback'] if automatic['forced'] else None
+ if hold:
+  target=row['tag']+'-primary' if hold['target']=='primary' else row['fallback']
+  value.update(automatic=automatic,forced=hold['target']=='fallback',status='manual_test_'+hold['target'],test_expires_at=hold['expires_at'])
+ return value,target
 
 def choose(previous,primary,fallback):
  """Never promote a failed reserve; count distinct real probes on return."""
@@ -22,22 +46,45 @@ def choose(previous,primary,fallback):
  else:status='both_unhealthy'
  return {'forced':forced,'status':status,'recovery_successes':successes,'primary_sample':primary.get('checked_at')}
 
-def route_probe(config,tag):
- """Probe a remote reserve through an isolated copy, never the main core."""
+def route_probe_config(config,tag,port):
+ """Keep a simple forwarded path small; retain routing for loopback/AUTO.
+
+ Copying every unrelated cascade and geosite into each short-lived check can
+ exhaust its startup allowance on a busy node. Follow only transport proxies
+ for a terminal outbound. No live configuration is edited.
+ """
  c=copy.deepcopy(config)
- with socket.socket() as sock:
-  sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
  c['inbounds']=[{'tag':'comments-probe','listen':'127.0.0.1','port':port,'protocol':'socks','settings':{'auth':'noauth'}}]
- c['routing']['rules'].insert(0,{'type':'field','inboundTag':['comments-probe'],'outboundTag':tag})
+ rule={'type':'field','inboundTag':['comments-probe'],'outboundTag':tag}
+ out={o['tag']:o for o in c['outbounds']};needed=[];pending=[tag];loopback=False
+ while pending:
+  name=pending.pop()
+  if name in needed:continue
+  if name not in out:raise ValueError('Missing probe transport dependency')
+  o=out[name];needed.append(name);loopback |= o.get('protocol')=='loopback'
+  for dep in (o.get('proxySettings',{}).get('tag'),o.get('streamSettings',{}).get('sockopt',{}).get('dialerProxy')):
+   if dep:pending.append(dep)
+ if not loopback:
+  c['outbounds']=[out[name] for name in needed]
+  c['routing']={'rules':[rule]};c.pop('observatory',None);c.pop('burstObservatory',None)
+ else:c['routing']['rules'].insert(0,rule)
  c.pop('api',None)
+ c.pop('metrics',None)
  # Retain observatory dependency for copied AUTO/leastPing routing.
  if c.get('observatory'):c['observatory']['probeInterval']='3600s'
  c['log']={'loglevel':'none'}
+ return c
+
+def route_probe(config,tag):
+ """Probe a remote reserve through an isolated copy, never the main core."""
+ with socket.socket() as sock:
+  sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+ c=route_probe_config(config,tag,port)
  with tempfile.TemporaryDirectory(prefix='dkbox-api-reserve-') as name:
   path=Path(name)/'config.json';path.write_text(json.dumps(c));path.chmod(0o600)
   process=subprocess.Popen([XRAY,'run','-config',str(path)],env=dict(os.environ,XRAY_LOCATION_ASSET='/var/lib/dkbox2/geo/current'),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
   try:
-   for _ in range(30):
+   for _ in range(100):
     if process.poll() is not None:break
     try:
      with socket.create_connection(('127.0.0.1',port),timeout=.1):return warp_health.youtube_api(port,ephemeral=True)
@@ -53,10 +100,66 @@ def local_port(outbound):
  servers=outbound.get('settings',{}).get('servers',[])
  if outbound.get('protocol')=='socks' and len(servers)==1 and servers[0].get('address')=='127.0.0.1' and servers[0].get('port') in warp_health.PORTS:return servers[0]['port']
 
+PAIR_RUNTIME=Path('/run/dkbox-xray-pairs/config.json')
+
+def selected_pairs(endpoint,groups):
+ """One read-only Xray call. Match explicit tags only; never rely on output order."""
+ p=subprocess.run([XRAY,'api','bi','--server='+endpoint,*groups],text=True,
+                  capture_output=True,timeout=5)
+ if p.returncode:return {}
+ valid={g+suffix:g for g in groups for suffix in ('-main','-spare')}
+ result={}
+ for part in p.stdout.split('- Selecting Override:')[1:]:
+  override,sep,selected=part.partition('- Selects:')
+  if not sep:continue
+  rows=[line.split() for line in override.splitlines() if line.strip()]
+  if not rows or rows==[['1']]:rows=[line.split() for line in selected.splitlines() if line.strip()]
+  if len(rows)!=1 or len(rows[0])!=2 or rows[0][0]!='1':continue
+  tag=rows[0][1]
+  if tag in valid:
+   group=valid[tag]
+   result[group]=tag if group not in result else None
+ return result
+
+def probe_routes(config,rows):
+ """Use trusted source data for probes. Only the active tag comes from Xray."""
+ routes={r['fallback'] for r in rows if r['fallback_key'].startswith('route:')}
+ if not routes or not PAIR_RUNTIME.is_file():return config,{}
+ import dual_links,warp_reserve
+ rendered,_=dual_links.compile_links(config)
+ out={o['tag']:o for o in rendered['outbounds']}
+ pairs={}
+ for tag in sorted(routes):
+  group=dual_links.PREFIX+hashlib.sha256(tag.encode()).hexdigest()[:20]
+  if out[tag].get('settings',{}).get('inboundTag')!=group+'-return':continue
+  pairs[tag]=group
+ if not pairs:return config,{}
+ try:
+  if len(pairs)==1:
+   group=next(iter(pairs.values()))
+   result={group:warp_reserve.selected_tag(api(config),group)}
+  else:result=selected_pairs(api(config),list(pairs.values()))
+ except (OSError,ValueError,subprocess.SubprocessError):result={}
+ return rendered,{tag:result[g] if result.get(g) in (g+'-main',g+'-spare') else None for tag,g in pairs.items()}
+
+def probe_delay(sample,active,recovering):
+ """Back off explicit API refusals without delaying the first failover."""
+ if sample.get('http_code') in (403,429):
+  count=sample.get('refusals',1)
+  if sample.get('rejection')=='automated_queries' or sample.get('http_code')==429:
+   return min(180,60*count)
+  return min(90,30*count)
+ if sample.get('reason') in ('probe_core_unavailable','probe_failed'):return 15
+ if sample.get('reason') in ('rejected','unavailable_or_schema_changed'):return 30
+ return (45 if recovering else 90) if active else 240
+
 def observations(config,rows,old,now):
  targets={}
  # Observe installed local slots even when no profile has been assigned yet.
+ import warp_auto
+ shared=warp_auto.shared()
  for port in sorted(warp_health.PORTS-{19491}):
+  if shared and port==19492:continue
   try:
    with socket.create_connection(('127.0.0.1',port),timeout=.1):targets[str(port)]=('local',port)
   except OSError:pass
@@ -66,12 +169,37 @@ def observations(config,rows,old,now):
   port=local_port(out[row['fallback']])
   row['fallback_key']=str(port) if port else 'route:'+row['fallback']
   targets[row['fallback_key']]=('local',port) if port else ('route',row['fallback'])
- def check(item):
+ probe_config,selected=probe_routes(config,rows)
+ active={str(r['port']) for r in rows}
+ recovering={str(r['port']) for r in rows if r.get('recovering')}
+ active.update(r['fallback_key'] for r in rows if r.get('recovering'))
+ def check(item,force=False):
   key,(kind,target)=item;cached=old.get(key,{})
-  if 0<=now-cached.get('checked_at',0)<300:return key,cached
-  try:return key,warp_health.youtube_api(target) if kind=='local' else route_probe(config,target)
+  path=selected.get(target,target)
+  if path is None:return key,{'ok':False,'reason':'route_unknown','checked_at':now}
+  if target in selected and cached.get('path')!=path:cached={}
+  ttl=probe_delay(cached,key in active,key in recovering)
+  if not force and 'checked_at' in cached and 0<=now-cached['checked_at']<ttl:return key,cached
+  try:
+   if kind=='local':sample=warp_health.youtube_api(target)
+   elif target not in selected:sample=route_probe(config,target)
+   else:sample=dict(route_probe(probe_config,path),path=path)
+   if sample.get('http_code') in (403,429):
+    sample=dict(sample,refusals=min(3,cached.get('refusals',0)+1))
+   return key,sample
   except (OSError,ValueError,subprocess.SubprocessError):return key,{'ok':False,'reason':'probe_failed','checked_at':time.time()}
- with ThreadPoolExecutor(max_workers=2) as pool:return dict(pool.map(check,targets.items()))
+ with ThreadPoolExecutor(max_workers=2) as pool:
+  samples=dict(pool.map(check,targets.items()))
+  # Never promote a successful but old sample after an active exit fails.
+  # Refresh once per target, even when several groups share the same slot.
+  refresh=set()
+  for row in rows:
+   current,other=str(row['port']),row['fallback_key']
+   if row.get('recovering'):current,other=other,current
+   if not samples[current].get('ok') and samples[other].get('ok') and now-samples[other].get('checked_at',0)>=15:
+    refresh.add(other)
+  samples.update(pool.map(lambda key:check((key,targets[key]),True),refresh))
+  return samples
 
 def decision(previous,ok):
  failed=0 if ok else previous.get('failures',0)+1
@@ -103,18 +231,29 @@ def tick():
  old=json.loads(STATE.read_bytes()) if STATE.exists() else {}
  previous=old.get('groups',{}) if old.get('version')==version else {}
  now=time.time();cached=old.get('api_checks',{}) if old.get('version')==version else {}
+ for r in rows:
+  prior=previous.get(r['tag'],{})
+  r['recovering']=prior.get('automatic',prior).get('forced',False)
  api_checks=observations(config,rows,cached,now)
  state={'version':version,'checked_at':now,'groups':{},'api_checks':api_checks}
+ state['transitions']=old.get('transitions',[])[-96:] if previous else []
  for r in rows:
   primary=api_checks[str(r['port'])];fallback=api_checks[r['fallback_key']]
-  value=choose(previous.get(r['tag'],{}),primary,fallback)
+  value,target=selection(previous.get(r['tag'],{}),primary,fallback,r,version,time.time())
   value['youtube']=primary;value['fallback_youtube']=fallback
   # Reissue the exact owned override each cycle: API resets after a core restart.
   if CONFIG.read_bytes()!=raw:raise ValueError('Configuration changed during probe')
   args=[XRAY,'api','bo','--server='+endpoint,'-b',r['tag']]
-  args += [r['fallback']] if value['forced'] else ['-r']
+  args += [target] if target else ['-r']
   p=subprocess.run(args,capture_output=True,timeout=5)
   value['applied']=p.returncode==0
+  prior=previous.get(r['tag'],{})
+  if (prior.get('status'),prior.get('applied'))!=(value['status'],value['applied']):
+   state['transitions'].append({'at':time.time(),'group':r['tag'],'status':value['status'],
+    'primary_reason':primary.get('rejection') or primary.get('reason'),
+    'fallback_reason':fallback.get('rejection') or fallback.get('reason'),
+    'primary_http':primary.get('http_code'),'fallback_http':fallback.get('http_code'),'applied':value['applied']})
+   state['transitions']=state['transitions'][-96:]
   state['groups'][r['tag']]=value
  STATE.parent.mkdir(parents=True,exist_ok=True,mode=0o700);atomic(STATE,json.dumps(state).encode())
  return {'groups':len(rows),'forced':sum(v['forced'] for v in state['groups'].values()),'errors':sum(not v['applied'] for v in state['groups'].values())}

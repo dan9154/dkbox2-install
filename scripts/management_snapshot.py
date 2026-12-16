@@ -16,9 +16,9 @@ from contextlib import closing
 
 TREES=('var/lib/dkbox2/users','var/lib/dkbox2/onboarding','var/lib/dkbox2/user-access',
        'var/lib/dkbox2/chain-management','var/lib/dkbox2/relay-management',
-       'var/lib/dkbox2/subscriber-dns','var/lib/dkbox2/dns-enrollment')
+       'var/lib/dkbox2/subscriber-dns','var/lib/dkbox2/dns-enrollment','var/lib/dkbox2/cascade-enrollment')
 FILES=('etc/dkbox-xray/subscription.json','etc/dkbox2/client-dns-base.json',
-       'etc/dkbox2/dns-hosts.json','etc/dkbox2/dns-fleet.json',
+       'etc/dkbox2/dns-hosts.json','etc/dkbox2/dns-fleet.json','etc/dkbox2/cascade-enrollment.json',
        'opt/dkbox2/config/private-routing-policy.json','opt/dkbox2/config/android-bypass-packages.json')
 DATABASES={'var/lib/dkbox2/management/jobs.sqlite':'jobs',
            'var/lib/dkbox2/management/operations.sqlite':'operations',
@@ -119,9 +119,21 @@ def export(root,destination):
             if header==b'SQLite format 3\x00':
                 target=Path(tmp)/str(i);sqlite_copy(p,target,DATABASES.get(name));data=target.read_bytes()
             else:data=p.read_bytes()
+            if name.startswith('etc/dkbox-xray/') and name.endswith('-client.json'):
+                value=json.loads(data)
+                if value.get('address') and not value.get('dial_ipv4'):
+                    from node_config import explicit_profile_address
+                    value=explicit_profile_address(value,json.loads((root/'opt/dkbox2/config/node.json').read_text()))
+                    data=json.dumps(value,ensure_ascii=False).encode()
             total+=len(data)
             if total>LIMIT:raise ValueError('Archive limit exceeded')
             contents[name]=data;manifest['files'].append({'path':name,'sha256':hashlib.sha256(data).hexdigest(),'size':len(data)})
+        # Absence on legacy coordinators means legacy rendering, not the
+        # destination's fresh-install native DNS mode.
+        base='etc/dkbox2/client-dns-base.json'
+        if base not in contents:
+            data=b'{"mode":"legacy"}';contents[base]=data;total+=len(data)
+            manifest['files'].append({'path':base,'sha256':hashlib.sha256(data).hexdigest(),'size':len(data)})
         # Exclusive create: never overwrite an existing recovery archive.
         fd=os.open(destination,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
         try:

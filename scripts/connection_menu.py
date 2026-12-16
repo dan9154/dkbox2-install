@@ -33,17 +33,13 @@ def cards(ui,node=None):
         if picked=='create':ui.connections_menu(node);continue
         if picked=='diagnostics':ui.xray_settings_menu(node);continue
         subset=direct if picked=='direct' else cascades
+        if picked=='cascade':
+            from cascade_menu import select_profile
+            identifier=select_profile(ui,subset)
+            if identifier is not None:card(ui,identifier,node)
+            continue
         while True:
             current=subset
-            if picked=='cascade':
-                directions=list(dict.fromkeys(r['menu']['direction'] for r in subset))
-                direction=choose(ui,'🔀 Направление каскада',[(d,d) for d in directions])
-                if direction is None:break
-                current=[r for r in subset if r['menu']['direction']==direction]
-                types=list(dict.fromkeys(r['menu']['transport'] for r in current))
-                transport=choose(ui,direction,[(t,t) for t in types],intro='Выберите транспорт',page_size=8)
-                if transport is None:continue
-                current=[r for r in current if r['menu']['transport']==transport]
             options=[(r['id'],('🟢 ' if r['configured'] else '⚠ ')+
                 (r['menu']['transport'] if picked=='direct' else r['menu']['family'])+
                 (' · 🧪 тест' if r['menu'].get('experimental') else '')+' · назначений '+str(len(r['assigned_users']))) for r in current]
@@ -71,8 +67,9 @@ def card(ui,identifier,node=None):
             summary.append('Смена нод и транспортов: через создание нового каскада.')
         summary.append('Персональных назначений: '+str(len(users)))
         if info.get('experimental'):summary.append('🧪 Испытательный профиль')
-        picked=choose(ui,'🔌 '+row['title'],[('check','🩺 Проверить подключение'),
-            ('users','👥 Пользователи подключения'),('warp','☁ WARP для этого подключения'),
+        heading='🧪 ТЕСТ '+str(info['test_number'])+' · '+info['direction'] if info.get('test_number') else row['title']
+        picked=choose(ui,'🔌 '+heading,[('check','🩺 Проверить подключение'),
+            ('users','👥 Пользователи подключения'),('warp','🧭 Схема трафика и WARP' if row['kind']=='cascade' else '☁ WARP для этого подключения'),
             *([('add-users','➕ Добавить пользователей'),('youtube','▶ Маршрут YouTube этого каскада')] if row['kind']=='cascade' else []),
             ('details','🔧 Технические сведения')],intro='\n'.join(summary))
         if picked is None:return

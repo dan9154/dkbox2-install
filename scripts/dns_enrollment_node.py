@@ -32,14 +32,22 @@ def public(v,s):return {'id':v,'state':s['state'],'fingerprint':s['fingerprint']
 def identity():
     n=json.loads((ROOT/'opt/dkbox2/config/node.json').read_text())
     if not (ROOT/MAP).is_file() or not (ROOT/'etc/dkbox2-dns/config.json').is_file():raise ValueError('Сначала установите собственный DNS на ноде')
-    return policy.member({'id':n['node'],'host':n.get('dns_host',n['address']),'ipv4':n['ipv4']})
+    registered=json.loads((ROOT/INVENTORY).read_text()).get(n['node']) if (ROOT/INVENTORY).exists() else None
+    if registered and registered.get('ipv4')!=n['ipv4']:raise ValueError('Адрес зарегистрированного DNS изменился; нужна отдельная миграция')
+    return policy.member({'id':n['node'],'host':registered['host'] if registered else n.get('dns_host',n['address']),'ipv4':n['ipv4']})
+
+def authorization():
+    keys,_=parse((ROOT/MAP).read_text())
+    return [{'identity':name,'fingerprint':tx.digest(value.encode())} for name,value in keys.items()]
 
 
 def build(request):
     if set(request)!={'operation','id','new','members','system_key','credentials','receipts'}:raise ValueError('Invalid prepare fields')
-    local=identity();new=policy.member(request['new']);members=request['members']
+    local=identity();additions=request['new'] if isinstance(request['new'],list) else [request['new']]
+    if not additions or len(additions)>16 or len({policy.member(n)['id'] for n in additions})!=len(additions):raise ValueError('Invalid additions')
+    members=request['members'];is_new=local in additions
     if not isinstance(members,list) or not 1<=len(members)<=16 or len({policy.member(n)['id'] for n in members})!=len(members):raise ValueError('Invalid DNS members')
-    if local not in members or new not in members:raise ValueError('Node identity mismatch')
+    if local not in members or any(n not in members for n in additions):raise ValueError('Node identity mismatch')
     system_key=policy.key(request['system_key']);changes={};before={}
     def load(name,default=None):
         value=raw(ROOT/name);before[name]=digest(value)
@@ -55,13 +63,13 @@ def build(request):
     put(INVENTORY,inv)
     core=load(CORE)
     if not isinstance(core,dict):raise ValueError('Нужно установленное ядро Xray')
-    extra=[n for n in members if n['id']!=local['id']] if local['id']==new['id'] else [new]
+    extra=[n for n in members if n['id']!=local['id']] if is_new else additions
     put(CORE,policy.append_servers(core,extra,system_key))
     text=(ROOT/MAP).read_text();keys,match=parse(text)
     added={'fleet_'+request['id'][:20]:system_key}
     credentials=request['credentials']
     if not isinstance(credentials,list) or len(credentials)>1024:raise ValueError('Too many credentials')
-    if local['id']==new['id']:
+    if is_new:
         for item in credentials:
             if set(item)!={'user','identity','key','receipt'} or not re.fullmatch('[a-z][a-z0-9_-]{0,63}',item['identity']):raise ValueError('Invalid credential')
             value=policy.key(item['key']);name=item['identity']
@@ -88,8 +96,15 @@ def build(request):
         keys[name]=value
     body='    default "";\n'+''.join('    /resolve/'+v+' '+k+';\n' for k,v in keys.items())
     put(MAP,(text[:match.start(2)]+body+text[match.end(2):]).encode())
-    client='var/lib/dkbox2/users/client-dns.json';doc=load(client)
-    if doc is not None:put(client,policy.overrides(doc,new))
+    from coordinator_dns import copies
+    for client in copies('var/lib/dkbox2/users/client-dns.json',ROOT):
+        doc=load(client)
+        if doc is not None:
+            key_path='var/lib/dkbox2/users/coordinator-dns/keys.json' if '/coordinator-dns/' in client else 'var/lib/dkbox2/users/dns-keys.json'
+            local_keys=load(key_path,{})
+            eligible={c['user'] for c in credentials if local_keys.get(c['user'])==c['key']}
+            for new in additions:doc=policy.overrides(doc,new,eligible)
+            put(client,doc)
     # Native subscriptions opt into inventory only after keys are provisioned.
     order=[n for n in old_order if n in inv]+[n for n in inv if n not in old_order]
     put('etc/dkbox2/dns-fleet.json',{'version':1,'enabled':True,'order':order,'keys':[tx.digest(policy.key(c['key']).encode()) for c in credentials]})
@@ -100,10 +115,11 @@ def build(request):
         op=token(expected['operation']);path='var/lib/dkbox2/subscriber-dns/'+op+'/state.json';state=load(path)
         original={k:v for k,v in expected.items() if k!='operation'}
         if state!=original:raise ValueError('Subscriber state changed')
-        if new['id'] not in state['nodes']:state['nodes'].append(new['id'])
-        if new['id'] not in state['confirmed']:state['confirmed'].append(new['id'])
+        for new in additions:
+            if new['id'] not in state['nodes']:state['nodes'].append(new['id'])
+            if new['id'] not in state['confirmed']:state['confirmed'].append(new['id'])
         put(path,state)
-    return changes,before,([system_key]+[c['key'] for c in credentials] if local['id']==new['id'] else [system_key])
+    return changes,before,([system_key]+[c['key'] for c in credentials] if is_new else [system_key])
 
 
 def prepare(request):
@@ -161,13 +177,14 @@ def verify(op):
 
 def verify_remote(op):
     import socket,ssl,http.client
-    state=read(op);node=state['new']
+    state=read(op);additions=state['new'] if isinstance(state['new'],list) else [state['new']]
     query=bytes.fromhex('abcd01000001000000000000076578616d706c6503636f6d0000010001')
-    with socket.create_connection((node['ipv4'],443),timeout=15) as raw_socket:
-        with ssl.create_default_context().wrap_socket(raw_socket,server_hostname=node['host']) as stream:
-            request=('POST /resolve/'+state['system_key']+' HTTP/1.1\r\nHost: '+node['host']+'\r\nContent-Type: application/dns-message\r\nContent-Length: '+str(len(query))+'\r\nConnection: close\r\n\r\n').encode()+query
-            stream.sendall(request);response=http.client.HTTPResponse(stream);response.begin();body=response.read(65536)
-            if response.status!=200 or len(body)<12 or body[:2]!=query[:2] or not body[2]&128 or body[3]&15:raise ValueError('New remote DoH did not resolve query')
+    for node in additions:
+        with socket.create_connection((node['ipv4'],443),timeout=15) as raw_socket:
+            with ssl.create_default_context().wrap_socket(raw_socket,server_hostname=node['host']) as stream:
+                request=('POST /resolve/'+state['system_key']+' HTTP/1.1\r\nHost: '+node['host']+'\r\nContent-Type: application/dns-message\r\nContent-Length: '+str(len(query))+'\r\nConnection: close\r\n\r\n').encode()+query
+                stream.sendall(request);response=http.client.HTTPResponse(stream);response.begin();body=response.read(65536)
+                if response.status!=200 or len(body)<12 or body[:2]!=query[:2] or not body[2]&128 or body[3]&15:raise ValueError('New remote DoH did not resolve query')
     return public(op,state)
 
 
@@ -184,6 +201,7 @@ def rollback(op):
 def handle(request):
     action=request.get('operation')
     if action=='identity' and set(request)=={'operation'}:return identity()
+    if action=='authorization' and set(request)=={'operation'}:return authorization()
     if action=='prepare':return prepare(request)
     op=token(request.get('id'))
     if set(request)!={'operation','id'}|({'fingerprint'} if action=='apply' else set()):raise ValueError('Unknown fields')

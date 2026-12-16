@@ -27,7 +27,7 @@ class StageStore:
         atomic(self.folder(state['operation']) / 'state.json', json.dumps(state).encode())
 
     def public(self, state, verified=False):
-        return {**{k:state[k] for k in ('operation','node','state','before','after')}, 'verified':verified}
+        return {'ok':True,**{k:state[k] for k in ('operation','node','state','before','after')}, 'verified':verified}
 
     def prepare(self, operation, expected, build):
         folder=self.folder(operation)

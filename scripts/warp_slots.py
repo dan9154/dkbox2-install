@@ -213,6 +213,11 @@ WantedBy=timers.target
     run(['systemctl','is-active','--quiet','dkbox2-warp-slots-health.timer'])
 
 
+def rejected(status):
+    return bool(status.get('transport_healthy') and
+                ((status.get('youtube') or {}).get('api') or {}).get('http_code') in (403,429))
+
+
 def install(family):
     name=unit(family);folder=ROOT/family;unit_path=Path('/etc/systemd/system')/name
     if (folder/'config.json').exists() or unit_path.exists():raise ValueError('Выход уже существует; переустановка запрещена')
@@ -223,7 +228,9 @@ def install(family):
         with socket.socket(socket.AF_INET,kind) as s:s.bind(('127.0.0.1',PORTS[family]))
     watcher()
     profile=register(family);folder.mkdir(mode=0o700,parents=True,exist_ok=True)
-    candidate=config(profile,family,options[0]);atomic(folder/'config.json',json.dumps(candidate).encode())
+    import warp_dns_chain as chain
+    chain.ensure()
+    candidate=chain.candidate(config(profile,family,options[0]));atomic(folder/'config.json',json.dumps(candidate).encode())
     run([XRAY,'run','-test','-c',str(folder/'config.json')])
     atomic(unit_path,service(family).encode());unit_path.chmod(0o644)
     run(['systemctl','daemon-reload']);run(['systemctl','enable','--now',name])
@@ -234,7 +241,7 @@ def install(family):
             if probe(family):
                 write_health(folder,True,force_api=True)
                 result=status(family)
-                if result['healthy']:return result
+                if result['healthy'] or rejected(result):return result
             time.sleep(1)
     if family=='ipv6-only':
         try:return enable_masque(family)
@@ -251,7 +258,7 @@ def verify_new_auto(folder):
         warp_auto.tick(folder)
         write_health(folder,probe('auto'),force_api=True)
         result=status('auto')
-        if result['healthy']:return result
+        if result['healthy'] or rejected(result):return result
         if attempt<2:time.sleep(1)
     raise ValueError('AUTO не прошёл прикладную проверку после трёх попыток')
 
@@ -269,7 +276,8 @@ def install_auto():
     if not any(warp_health.fresh_api(s) and s.get('ok') for s in warp_auto.source_samples().values()):
         raise ValueError('Нет проверенного WARP-выхода для AUTO')
     watcher();folder.mkdir(mode=0o700,parents=True,exist_ok=True)
-    atomic(folder/'config.json',json.dumps(warp_auto.build()).encode())
+    cfg=warp_auto.build() if Path('/var/lib/dkbox-warp-tests/warp-egress.json').exists() else warp_auto.node_config()
+    atomic(folder/'config.json',json.dumps(cfg).encode())
     run([XRAY,'run','-test','-c',str(folder/'config.json')])
     atomic(unit_path,service('auto').encode());unit_path.chmod(0o644)
     run(['systemctl','daemon-reload']);run(['systemctl','enable','--now',name])
@@ -291,6 +299,9 @@ def enable_masque(family):
     folder=ROOT/family;previous=(folder/'config.json').read_bytes()
     registration=warp_masque.register(REGISTRATIONS/family/'masque')
     candidate=warp_masque.config(registration,PORTS[family])
+    import warp_dns_chain as chain
+    if chain.provider(json.loads(previous))=='fleet':
+        candidate=chain.candidate(candidate)
     atomic(folder/'masque-candidate.json',json.dumps(candidate).encode())
     run([XRAY,'run','-test','-c',str(folder/'masque-candidate.json')])
     if not (folder/'before-masque.json').exists():atomic(folder/'before-masque.json',previous)
@@ -303,7 +314,7 @@ def enable_masque(family):
             write_health(folder,probe(family))
             sample=status(family)
             consecutive=consecutive+1 if sample['healthy'] else 0
-            if consecutive>=3:return sample
+            if consecutive>=3 or rejected(sample):return sample
             if attempt<7:time.sleep(2)
         raise ValueError('MASQUE не прошёл прикладную проверку после ожидания запуска')
     except Exception:
@@ -337,7 +348,9 @@ def observe(family):
         if family!='ipv6-only' or not ipv6_available():return status(family)
         settings=outbound['settings']
         port=warp_masque.PORTS[(warp_masque.PORTS.index(settings['port'])+1)%len(warp_masque.PORTS)]
-        candidate=warp_masque.config(REGISTRATIONS/family/'masque',PORTS[family],port)
+        import warp_dns_chain as chain
+        updated=warp_masque.config(REGISTRATIONS/family/'masque',PORTS[family],port)
+        candidate=chain.candidate(updated) if chain.provider(candidate)=='fleet' else updated
     else:
         peer=outbound['settings']['peers'][0]
         endpoint=warp_settings.next_endpoint({'outer_mode':family},peer['endpoint'],failures,ipv6_available())
@@ -370,13 +383,19 @@ def resume(family):
     current=json.loads((folder/'config.json').read_text())
     out=current['outbounds'][0]
     if family=='auto' and warp_auto.managed(current):
-        warp_auto.validate(current);expected=warp_auto.build()
+        warp_auto.validate(current);expected=warp_auto.node_config() if warp_auto.shared() else warp_auto.build()
     elif out.get('protocol')=='masque':
         expected=warp_masque.config(REGISTRATIONS/family/'masque',PORTS[family],out['settings']['port'])
     else:
         expected=config(REGISTRATIONS/family/'wgcf-profile.conf',family,out['settings']['peers'][0]['endpoint'])
+    if family!='auto':
+        import warp_dns_chain as chain
+        if chain.provider(current)=='fleet':
+            expected=chain.candidate(expected)
     if current!=expected:
         raise ValueError('Конфигурация выхода изменена вне управления')
+    if family!='auto' and chain.provider(current)=='fleet':
+        chain.ensure()
     watcher()
     run(['systemctl','enable','--now',name])
     result=observe(family)
@@ -392,7 +411,17 @@ def locked():
 
 
 def observe_all(families):
+    import warp_dns_chain as chain
     results=[]
+    chain.recover()
+    try:chain.sync()
+    except (OSError,ValueError,RuntimeError,subprocess.SubprocessError):
+        results.append({'family':'dns','healthy':False,'recovery_error':True})
+    try:
+        from warp_link_bridge import sync
+        sync()
+    except (OSError,ValueError,TypeError,KeyError):
+        results.append({'family':'interhop','healthy':False,'recovery_error':True})
     for family in families:
         unit(family)
         try:results.append(observe(family))

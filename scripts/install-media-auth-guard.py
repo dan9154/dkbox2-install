@@ -55,12 +55,17 @@ WantedBy=multi-user.target
 '''
 
 
-def candidate(text):
+def candidate(text, lampac_closed=True):
     """Only exact known media upstreams; no subscription/DNS/Xray locations."""
-    proxy=re.compile(r'([ \t]*)proxy_pass http://127\.0\.0\.1:(9118|9087|9088);')
     if 'auth_request /_dkbox_media_check;' in text:
         if LOCATION.strip() not in text:raise ValueError('Неизвестная версия защиты медиасервисов')
     elif '/_dkbox_media_check' in text:raise ValueError('Служебный путь уже занят')
+    if not lampac_closed:
+        # A public masking site has no password to brute-force. In particular,
+        # stale account_email cookies must never turn public visits into bans.
+        text=re.sub(r'[ \t]*set \$dkbox_media_service lampac;\n[ \t]*auth_request /_dkbox_media_check;\n','',text)
+    ports='9118|9087|9088' if lampac_closed else '9087|9088'
+    proxy=re.compile(r'([ \t]*)proxy_pass http://127\.0\.0\.1:('+ports+r');')
     # Find whole server blocks with a brace-aware lexer, excluding quoted text.
     stripped=re.sub(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|#[^\n]*',lambda m:' '*len(m[0]),text)
     edits=[]
@@ -70,7 +75,10 @@ def candidate(text):
             depth+=(stripped[end]=='{')-(stripped[end]=='}');end+=1
         if depth:raise ValueError('Незавершённый server Nginx')
         block=text[start:end]
-        if not proxy.search(block):continue
+        if not proxy.search(block):
+            if LOCATION in block and 'auth_request /_dkbox_media_check;' not in block:
+                edits.append((start,end,block.replace(LOCATION,'')))
+            continue
         if 'real_ip_header proxy_protocol;' not in block or 'set_real_ip_from 127.0.0.1;' not in block:
             raise ValueError('Сначала подтвердите исходный IP в Nginx; защита не применена')
         def guarded(match):
@@ -91,10 +99,73 @@ def candidate(text):
 def run(*args):return subprocess.run(args,check=True,capture_output=True,timeout=60)
 
 
+def health(port=9019):
+    with urllib.request.urlopen(f'http://127.0.0.1:{port}/health',timeout=2) as r:
+        if r.status!=204:raise OSError('Guard health failed')
+        return r.headers.get('X-DKBOX-Media-Policy','legacy')
+
+
+def wait_health(port,revision):
+    for i in range(50):
+        try:
+            if health(port)==revision:return
+        except OSError:pass
+        time.sleep(.2)
+    raise OSError('Новая защита не подтвердила готовность')
+
+
+def rolling_upgrade(backup,conf_dir=Path('/etc/nginx/conf.d'),unit_dir=Path('/etc/systemd/system')):
+    """Keep an authenticated listener serving Nginx throughout the upgrade.
+
+    Both processes use the same DynamicUser name, WAL state and HMAC key.
+    If the primary cannot start, retain the healthy secondary and its routes.
+    Never fail-open or restart a protected application / VPN process.
+    """
+    from media_auth_guard import REVISION
+    from native_transaction import atomic
+    if health()==REVISION:return False
+    temporary='dkbox2-media-guard-upgrade.service'
+    unit=unit_dir/temporary
+    if unit.exists():raise ValueError('Сначала завершите предыдущее обновление защиты')
+    paths={p:p.read_bytes() for p in conf_dir.glob('*.conf') if b'http://127.0.0.1:9019/check' in p.read_bytes()}
+    for i,(p,data) in enumerate(paths.items()):(backup/f'rolling-{i}.conf').write_bytes(data)
+    (backup/'rolling-paths.json').write_text(json.dumps([str(p) for p in paths]))
+    alternate=SERVICE.replace('DynamicUser=yes','DynamicUser=yes\nUser=dkbox2-media-guard\nEnvironment=DKBOX_MEDIA_PORT=9029')
+    atomic(unit,alternate.encode());unit.chmod(0o644)
+    switched=False
+    try:
+        run('systemctl','daemon-reload');run('systemctl','start',temporary)
+        wait_health(9029,REVISION)
+        for p,data in paths.items():atomic(p,data.replace(b'127.0.0.1:9019/check',b'127.0.0.1:9029/check'),p.stat())
+        run('nginx','-t');run('systemctl','reload','nginx');switched=True
+        # Old Nginx workers can still have auth subrequests to the primary.
+        time.sleep(5)
+        run('systemctl','restart',UNIT);wait_health(9019,REVISION)
+        for p,data in paths.items():atomic(p,data,p.stat())
+        run('nginx','-t');run('systemctl','reload','nginx');switched=False
+        time.sleep(5)
+    except BaseException:
+        if switched:
+            # Keep 9029 alive and enable recovery after a host restart.
+            for p,data in paths.items():atomic(p,data.replace(b'127.0.0.1:9019/check',b'127.0.0.1:9029/check'),p.stat())
+            run('nginx','-t');run('systemctl','reload','nginx')
+            run('systemctl','enable',temporary)
+            raise RuntimeError('Защита обслуживает запросы на резервном процессе; требуется завершение обновления')
+        for p,data in paths.items():atomic(p,data,p.stat())
+        run('nginx','-t');run('systemctl','reload','nginx')
+        run('systemctl','stop',temporary);unit.unlink();run('systemctl','daemon-reload')
+        raise
+    run('systemctl','stop',temporary);unit.unlink();run('systemctl','daemon-reload')
+    return True
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--apply',action='store_true');a=p.parse_args()
+    lampac=Path('/opt/lampac/init.conf')
+    lampac_closed=json.loads(lampac.read_text()).get('accsdb',{}).get('enable',False) if lampac.exists() else False
+    if type(lampac_closed) is not bool:raise ValueError('Неизвестный режим авторизации Lampac')
     paths=list(Path('/etc/nginx/conf.d').glob('*.conf'))
-    changes={path:candidate(path.read_text()) for path in paths}
+    changes={path:candidate(path.read_text(),lampac_closed) for path in paths}
     changes={path:text for path,text in changes.items() if text!=path.read_text()}
     if not a.apply:
         print(json.dumps({'vhosts_to_protect':len(changes),'restart_xray':False,'credentials_changed':False}));return
@@ -112,6 +183,7 @@ def main():
     try:
         atomic(unit,SERVICE.encode());unit.chmod(0o644)
         run('systemctl','daemon-reload');run('systemctl','enable','--now',UNIT)
+        if active:rolling_upgrade(backup)
         for i in range(30):
             try:
                 with urllib.request.urlopen('http://127.0.0.1:9019/health',timeout=2) as r:

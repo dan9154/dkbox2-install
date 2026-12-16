@@ -3,6 +3,17 @@ import copy
 import warp_profiles as profiles
 import warp_reserve as reserve
 
+def transition(config,operation,client,previous,choice,family):
+ """Change the terminal policy and its reserve in one validated candidate."""
+ import warp_stage_policy
+ clean=config
+ if reserve.enabled(config,'stage-'+operation):
+  old=selected(config,operation)
+  if not old:raise ValueError('Межсерверный резерв требует отдельного изменения')
+  clean=build(config,operation,client,False,old)
+ candidate=warp_stage_policy.update_choice(clean,operation,previous,choice)
+ return build(candidate,operation,client,True,family)
+
 def selected(config, operation):
  m=reserve.marker('stage-'+operation)
  rows=[o for o in config.get('outbounds',[]) if o.get('tag')==m+'-fallback']
@@ -21,9 +32,11 @@ def build(config,operation,client,on,family='ipv4-only'):
  for r in rules:
   if r.get('ruleTag')==stage+'-warp':r['ruleTag']=profiles.tag(profile)
  emails=profiles.identities(result,cat,profile)
- if profiles.owned(result,profile,emails)!='youtube':raise ValueError('На этой ступени нужен режим YouTube через WARP')
+ traffic=profiles.owned(result,profile,emails)
+ if traffic not in ('youtube','all'):raise ValueError('На этой ступени включите YouTube или весь трафик через WARP')
  primary=profiles.outbound(profiles.family(result,profile));primary['tag']=m+'-primary'
- row={'type':'field','ruleTag':m,'user':emails,'network':'tcp,udp','domain':profiles.YOUTUBE.copy(),'balancerTag':m}
+ row={'type':'field','ruleTag':m,'user':emails,'network':'tcp,udp','balancerTag':m}
+ if traffic=='youtube':row['domain']=profiles.YOUTUBE.copy()
  bal={'tag':m,'selector':[m+'-primary'],'fallbackTag':m+'-fallback','strategy':{'type':'leastPing'}}
  old=selected(result,operation)
  if reserve.enabled(result,profile):

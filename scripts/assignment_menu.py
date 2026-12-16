@@ -13,10 +13,14 @@ def metadata(profile):
     entry=managed.get('entry') or (route[0] if len(route)>=3 else profile['address'].split('.')[0])
     relay=managed.get('relay',{})
     exit_node=relay.get('exit') or (route[1] if len(route)>=3 else '')
-    node=lambda n:FLAGS.get(n,'🌐')+' '+n.upper()
+    from node_identity import label as node_label
+    node=lambda n:node_label(n,profile.get('node_countries'))
     direction=node(entry)+(' → '+node(exit_node) if exit_node else ' → '+str(managed.get('label','прямое')))
+    chain=managed.get('chain',{})
+    if chain.get('nodes'):direction=' → '.join(node(n) for n in chain['nodes'])
     family=relay.get('family') or managed.get('family') or (route[-1] if len(route)>=3 else '')
     family=FAMILIES.get(str(family).lower(),str(family) or 'Один вариант')
+    if chain.get('hops'):family=' → '.join(FAMILIES.get(h.get('family'),h.get('family','?')) for h in chain['hops'])
     transport=TRANSPORTS.get(profile.get('transport','raw'),profile.get('transport','raw'))
     if profile.get('encryption','none')!='none' and 'ML-KEM' not in transport:transport=transport.replace(' TLS','')+' ML-KEM'
     incoming=profile.get('entry_transport_label',transport).replace('XHTTP TLS ML-KEM','XHTTP ML-KEM')
@@ -24,7 +28,12 @@ def metadata(profile):
     if outgoing:outgoing=outgoing.replace('XHTTP TLS ML-KEM','XHTTP ML-KEM')
     # Collapse identical legs only; retain both transports in mixed cascades.
     label=incoming+(' → '+outgoing if outgoing and outgoing!=incoming else '')
-    return {'direction':direction,'transport':label,'family':family,
+    test=profile.get('warp_test',{})
+    if not isinstance(test,dict):test={}
+    from warp_test_templates import MODES
+    number=test.get('number')
+    if type(number)!=int or not 1<=number<=6:number=MODES.index(test['mode'])+1 if test.get('mode') in MODES else None
+    return {'direction':direction,'transport':label,'family':family,'test_number':number,
             'experimental':bool(profile.get('experimental')),'variant':str(managed.get('id',''))}
 
 

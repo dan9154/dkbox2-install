@@ -29,5 +29,22 @@ def bind(config,catalog,profile,offer):
  clean=profiles.candidate(config,catalog,profile,'off')
  synthetic={'inbounds':[{'tag':offer['inbound'],'protocol':'vless','settings':{'clients':[copy.deepcopy(offer['previous_client'])]}}],'outbounds':[{'tag':'direct','protocol':'freedom'}],'routing':{'rules':[]}}
  entry,_,receipt=cascade.prepare(clean,synthetic,catalog,profile,{'traffic':'off','family':'node'},{'traffic':'off','family':'node'},identity=offer['client']['id'])
+ # A selected YouTube override must follow the cloned account route. Keeping
+ # its old outbound would bypass the new isolated exit policy.
+ route=cascade._route(entry,emails)
+ key=route.get('ruleTag','')
+ if not key.startswith('dkbox-managed-'):key=route.get('outboundTag') or route.get('balancerTag')
+ for row in entry['routing']['rules']:
+  if row.get('ruleTag','').startswith('dkbox-youtube-') and set(row.get('user',[]))==set(emails):
+   row['ruleTag']='dkbox-youtube-'+key
+   if row.get('outboundTag')!='direct':
+    row.pop('outboundTag',None);row.pop('balancerTag',None)
+    row.update({k:route[k] for k in ('outboundTag','balancerTag') if k in route})
  entry=profiles.candidate(entry,catalog,profile,mode,family)
+ from warp_chain_model import entry_youtube,entry_youtube_status
+ status=entry_youtube_status(entry,catalog,profile)
+ # Preserve an explicitly chosen RU exit. The card exposes it and requires
+ # an explicit route change before downstream WARP can be edited.
+ if not (status.get('explicit') and status['policy']=='entry-direct'):
+  entry=entry_youtube(entry,catalog,profile,managed_only=False)
  return entry,{'profile':profile,'uuid':info['uuid'],'private_tag':receipt['private_tag'],'relay_uuid':offer['client']['id']}

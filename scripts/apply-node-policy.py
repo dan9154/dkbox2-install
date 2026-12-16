@@ -13,6 +13,15 @@ from deployment_routing import routing_policy
 def run(*args, **kw):
     return subprocess.run(args,check=True,capture_output=True,text=True,**kw).stdout
 
+def nginx_capacity(text):
+    """Raise only the stock Ubuntu limits when serving many relay checks."""
+    import re
+    pattern = r'(?m)^([ \t]*)worker_connections[ \t]+768;'
+    if len(re.findall(pattern, text)) != 1 or re.search(r'(?m)^\s*worker_rlimit_nofile\b', text):
+        return text
+    return 'worker_rlimit_nofile 16384;\n' + re.sub(pattern, r'\g<1>worker_connections 8192;', text)
+
+
 def main():
     node=load_node(required=True)
     os.umask(0o077)
@@ -50,7 +59,16 @@ def main():
     run('/usr/local/lib/dkbox-xray/xray','run','-test','-c',str(candidate),env=env)
     drop=Path('/etc/systemd/system/dkbox-xray.service.d/geodata.conf')
     drop.parent.mkdir(parents=True,exist_ok=True)
-    drop.write_text('[Service]\nEnvironment=XRAY_LOCATION_ASSET=/var/lib/dkbox2/geo/current\n')
+    extra = ''
+    if node.get('server_routing') == 'ondemand':
+        import server_routing
+        compiled = backup/'effective.json'
+        server_routing.render(candidate, compiled)
+        run('/usr/local/lib/dkbox-xray/xray','run','-test','-c',str(compiled),env=env)
+        extra = server_routing.SERVICE
+    import dual_links
+    extra += dual_links.service('%t/dkbox-xray-routing/server.json' if extra else '%d/server.json')
+    drop.write_text('[Service]\nEnvironment=XRAY_LOCATION_ASSET=/var/lib/dkbox2/geo/current\n'+extra)
     # Fail closed: stop the service if external acceptance is interrupted.
     rollback=backup/'rollback.sh'
     rollback.write_text('#!/bin/sh\nsystemctl disable --now dkbox-xray\n')
@@ -102,10 +120,22 @@ WantedBy=multi-user.target
     location / {
 ''')
         nginx.write_text(text)
-    try:run('nginx','-t')
-    except Exception:shutil.copy2(backup/'nginx.conf',nginx);raise
-    run('systemctl','daemon-reload');run('systemctl','enable','--now','dkbox2-subscription')
-    run('systemctl','reload','nginx')
+    main_conf=Path('/etc/nginx/nginx.conf')
+    original=main_conf.read_text()
+    tuned=nginx_capacity(original)
+    if tuned!=original:
+        shutil.copy2(main_conf,backup/'nginx-main.conf')
+    try:
+        if tuned!=original:
+            main_conf.write_text(tuned)
+        run('nginx','-t')
+        run('systemctl','daemon-reload');run('systemctl','enable','--now','dkbox2-subscription')
+        run('systemctl','reload','nginx')
+    except Exception:
+        shutil.copy2(backup/'nginx.conf',nginx)
+        if tuned!=original:
+            shutil.copy2(backup/'nginx-main.conf',main_conf)
+        raise
     run('systemctl','enable','dkbox-xray')
     print(json.dumps({'applied':True,'backup':str(backup),'rollback':'dkbox2-policy-rollback.timer','subscription':'private path stored; not printed'}))
 

@@ -36,30 +36,62 @@ def call(node,request):
 
 
 def source():
-    from doh_devices import parse
-    keys=json.loads((USERS/'dns-keys.json').read_text())
-    active,_=parse(Path('/etc/nginx/conf.d/00-dkbox2-dns.conf').read_text())
+    from dns_policy import nodes
+    from coordinator_dns import path as coordinator_path
+    keys=json.loads(coordinator_path(USERS/'dns-keys.json').read_text())
     registry=json.loads((USERS/'registry.json').read_text())
+    enrolled=list(nodes()) or [local()['node']]
+    if not set(enrolled)<=set(peers()):raise ValueError('DNS-инвентарь содержит незарегистрированную ноду')
+    observations={n:call(n,{'operation':'authorization'}) for n in enrolled}
+    active=authorized_map(keys,registry,observations)
     receipts=[]
     for p in Path('/var/lib/dkbox2/subscriber-dns').glob('*/state.json'):
         state=json.loads(p.read_text())
         if state['state'] not in ('committed','rolled_back','revoked'):raise ValueError('Сначала завершите операцию личного DNS')
         if state['state']=='committed':receipts.append({'operation':p.parent.name,**state})
     credentials=policy.credentials(keys,active,registry,receipts)
-    stamp=tx.digest(json.dumps([keys,active,registry,receipts],sort_keys=True).encode())
+    stamp=tx.digest(json.dumps([keys,active,registry,receipts,observations],sort_keys=True).encode())
     return credentials,stamp
 
 
+def authorized_map(keys,registry,observations):
+    """Use agreement of enrolled resolvers, never revive a partially revoked key."""
+    import re
+    enabled={'owner'}|{u['id'] for u in registry.get('users',[]) if u.get('enabled')}
+    result={}
+    if not observations:raise ValueError('Нет подтверждённых источников DNS-ключей')
+    for rows in observations.values():
+        if not isinstance(rows,list) or len(rows)>8192:raise ValueError('Invalid DNS authorization response')
+        if any(not isinstance(r,dict) or set(r)!={'identity','fingerprint'} or not re.fullmatch('[a-z][a-z0-9_-]{0,63}',r['identity']) or not re.fullmatch('[a-f0-9]{64}',r['fingerprint']) for r in rows):raise ValueError('Invalid DNS authorization response')
+    for user,value in keys.items():
+        if user not in enabled:continue
+        fingerprint=tx.digest(policy.key(value).encode())
+        names=[[r['identity'] for r in rows if r['fingerprint']==fingerprint] for rows in observations.values()]
+        if not any(names):continue
+        if any(len(n)!=1 for n in names):raise ValueError('DNS-ключ принят не всеми текущими резолверами; сначала согласуйте доступы')
+        identity='owner' if user=='owner' else names[0][0]
+        if user!='owner' and any(n!=[identity] for n in names):raise ValueError('Разные владельцы DNS-ключа на нодах')
+        if identity in result and result[identity]!=value:raise ValueError('DNS identity collision')
+        result[identity]=value
+    return result
+
+
 def prepare(node):
+    from dns_policy import nodes
     if local()['role']!='primary':raise ValueError('Use primary node')
     if any(json.loads(p.read_text())['state'] not in ('complete','rolled_back','preparation_failed') for p in BASE.glob('*/state.json')):raise ValueError('Завершите предыдущую синхронизацию DNS')
-    names=peers()
-    if node not in names or node==local()['node']:raise ValueError('Choose registered secondary')
+    registered=peers();selected=list(dict.fromkeys(node if isinstance(node,list) else [node]))
+    if not selected or not set(selected)<=set(registered):raise ValueError('Choose registered DNS nodes')
+    existing=nodes()
+    if not set(existing)<=set(registered):raise ValueError('DNS-инвентарь содержит незарегистрированную ноду')
+    # A transferred coordinator may not yet serve the fleet keys itself.
+    if local()['node'] not in existing and local()['node'] not in selected:selected.insert(0,local()['node'])
+    names=[n for n in registered if n in existing or n in selected]
     members=[call(n,{'operation':'identity'}) for n in names]
     if [m['id'] for m in members]!=names:raise ValueError('Identity mismatch')
-    new=next(n for n in members if n['id']==node)
+    new=[n for n in members if n['id'] in selected]
     credentials,stamp=source();op=uuid.uuid4().hex;folder(op).mkdir(parents=True,mode=0o700)
-    state={'state':'preparing','node':node,'members':members,'plans':{},'source':stamp,'created':time.time()};save(op,state)
+    state={'state':'preparing','node':', '.join(selected),'additions':selected,'members':members,'plans':{},'source':stamp,'created':time.time()};save(op,state)
     system_key=secrets.token_hex(32)
     try:
         for n in names:
@@ -74,9 +106,10 @@ def rollback(op):
     if state['state']=='committing':raise ValueError('Durable commit must finish')
     unresolved=[]
     # Publish rollback before withdrawing destination keys.
-    order=[local()['node']]+[n for n in state['plans'] if n not in (local()['node'],state['node'])]+[state['node']]
+    additions=state.get('additions',[state['node']])
+    order=[n for n in state['plans'] if n not in additions]+additions
     for n in dict.fromkeys(order):
-        if n==state['node'] and unresolved:
+        if n in additions and unresolved:
             unresolved.append(n);continue
         try:call(n,{'operation':'rollback','id':op})
         except Exception:unresolved.append(n)
@@ -89,7 +122,25 @@ def finish(op):
     if state['state']=='complete':return state
     if state['state']!='committing':raise ValueError('No commit decision')
     for n in state['plans']:call(n,{'operation':'accept','id':op})
-    state['state']='complete';save(op,state);return state
+    state.update(state='complete',subscription_state='pending');save(op,state);return state
+
+
+def refresh_subscriptions(op):
+    """Run outside the users lock: exporter takes that lock itself."""
+    import cluster_menu
+    state=read(op)
+    if state['state']!='complete':raise ValueError('DNS not committed')
+    if state.get('subscription_state')=='complete':return state
+    if not cluster_menu.CONFIG.exists():
+        state['subscription_state']='complete';save(op,state);return state
+    try:
+        c=cluster_menu.settings();cluster_menu.publish(c)
+        results=cluster_menu.sync(c)
+        state['subscription_replicas']={n:ok for n,ok in results}
+        state['subscription_state']='complete' if all(ok for _,ok in results) else 'pending'
+    except Exception:
+        state['subscription_state']='pending'
+    save(op,state);return state
 
 
 def apply(op):
@@ -98,7 +149,8 @@ def apply(op):
     tx.run(['systemctl','is-active','--quiet','dkbox2-dns-enrollment-recovery.timer'])
     state['state']='applying';save(op,state)
     try:
-        order=[state['node']]+[n for n in state['plans'] if n not in (state['node'],local()['node'])]+[local()['node']]
+        additions=state.get('additions',[state['node']])
+        order=list(dict.fromkeys(additions+[n for n in state['plans'] if n not in additions and n!=local()['node']]+[local()['node']]))
         for n in order:
             call(n,{'operation':'apply','id':op,'fingerprint':state['plans'][n]['fingerprint']})
         for n in order:
@@ -118,26 +170,35 @@ def recover():
 
 
 def menu(ui,node=None):
+    op=_menu(ui,node)
+    if not op:return
+    state=refresh_subscriptions(op)
+    if state['subscription_state']=='complete':ui.print('DNS добавлен, подписки обновлены на всех адаптерах. На устройствах обновите подписку; ручной DoH/DoT не меняется.')
+    else:ui.print('DNS применён. Не все адаптеры подтвердили подписки; повтор передачи выполнит восстановление. Статус можно проверить в этом меню.')
+
+
+def _menu(ui,node=None):
     import fcntl
     BASE.mkdir(parents=True,exist_ok=True,mode=0o700)
     with (USERS/'.lock').open('a') as lock,(BASE/'.lock').open('a') as own:
         fcntl.flock(lock,fcntl.LOCK_EX);fcntl.flock(own,fcntl.LOCK_EX)
-        pending=[p for p in BASE.glob('*/state.json') if json.loads(p.read_text())['state'] not in ('complete','rolled_back','preparation_failed')]
+        pending=[p for p in BASE.glob('*/state.json') if json.loads(p.read_text())['state'] not in ('complete','rolled_back','preparation_failed') or json.loads(p.read_text()).get('subscription_state')=='pending']
         if pending:
             op=ui.select_items('Незавершённое подключение DNS',[{'id':p.parent.name,'label':json.loads(p.read_text())['node']} for p in pending])
             if not op:return
             state=read(op)
-            if state['state']=='committing':finish(op);return
+            if state['state']=='complete':return op
+            if state['state']=='committing':finish(op);return op
             if state['state']!='prepared':rollback(op);return
         else:
-            node=node or ui.select_items('Новая DNS-нода',[{'id':n,'label':n.upper()} for n in peers() if n!=local()['node']])
+            node=node or ui.select_items('Подключить DNS ноды',[{'id':n,'label':n.upper()} for n in peers()])
             if not node:return
             ui.print('Проверяю DNS нод и готовлю резервные копии. Настройки пока не меняются.')
             op,state=prepare(node)
         ui.print('Добавить DNS '+state['node'].upper()+' в резервы серверов и подписки. Действующие ключи, Direct-правила и публичные резервы сохраняются.')
         ui.print('Будут перезагружены настройки Nginx и подписок. Перезапуск Xray: '+', '.join(n.upper() for n,p in state['plans'].items() if p['xray_restart']))
         if not ui.confirm_operation('Применить DNS-резервы; возможны короткие переподключения VPN'):return
-        apply(op);ui.print('DNS добавлен. На устройствах обновите подписку; ручной DoH/DoT не меняется.')
+        apply(op);return op
 
 
 if __name__=='__main__':
@@ -148,3 +209,6 @@ if __name__=='__main__':
         fcntl.flock(lock,fcntl.LOCK_EX);fcntl.flock(own,fcntl.LOCK_EX)
         if sys.argv[1:]==['recover']:recover()
         else:raise SystemExit('Unsupported action')
+    for p in BASE.glob('*/state.json'):
+        state=json.loads(p.read_text())
+        if state['state']=='complete' and state.get('subscription_state')=='pending':refresh_subscriptions(p.parent.name)

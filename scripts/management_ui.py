@@ -1054,7 +1054,9 @@ def relay_menu():
                 target=select_items('Транспорт до '+peer.upper(),[{'id':s['id'],'label':s['label']} for s in remote['relay']['sources']])
                 if target is None:break
                 families=[{'id':'v4','label':'IPv4'}]
-                if remote['relay']['ipv6']:families.append({'id':'v6','label':'IPv6'})
+                if remote['relay']['ipv6']:
+                    if len(remote['relay']['ipv6'])==1:families[0]['label']='IPv4 · резерв IPv6'
+                    families.append({'id':'v6','label':'IPv6 · резерв IPv4'})
                 family=select_items('Адрес '+peer.upper(),families)
                 if family is None:break
                 ipv6=None
@@ -1743,7 +1745,7 @@ def main(dns_menu,xray_menu):
     p=Path('/etc/dkbox2/management.json');role=json.loads(p.read_text()) if p.exists() else {}
     while True:
         role=json.loads(p.read_text()) if p.exists() else {}
-        title('🧰 DKBOX 2.0 · '+{'ru':'🇷🇺','fi':'🇫🇮','de':'🇩🇪','nl':'🇳🇱'}.get(role.get('node'),'🌐')+' '+role.get('node','?').upper()+' · '+('главная' if role.get('role')=='primary' else 'нода'),root=True,section='main')
+        title('🧰 DKBOX 2.0 · '+console.node_label(role.get('node'))+' · '+('главная' if role.get('role')=='primary' else 'нода'),root=True,section='main')
         # Keep the original DKBOX subjects/order; handlers target native Xray.
         actions=[('🔌 Подключения VLESS',vpn_menu)]
         if role.get('role')=='primary':actions += [('🌍 Ноды',central_menu),('🔀 Каскады',cascades_menu),('👥 Пользователи и подписки',users_menu)]

@@ -182,6 +182,11 @@ def build(request, root=Path('/')):
         put(hosts_name,hosts)
     if readset[hosts_name] is not None: put(hosts_name, hosts)
     if readset[dns_name] is not None: put(dns_name, dns)
+    from coordinator_dns import copies
+    for extra in copies(dns_name,root)[1:]:
+        central=load(extra)
+        _,central,_=policy.remove_dns_node(load(hosts_name,{}),central,node)
+        put(extra,central)
     name = 'etc/dkbox2/link-inventory.json'
     inventory = load(name)
     if inventory is not None:

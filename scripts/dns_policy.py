@@ -52,6 +52,9 @@ def nodes():
 
 def key_for(user):
     p=Path(os.environ.get('DKBOX_DNS_KEYS','/var/lib/dkbox2/users/dns-keys.json'))
+    if 'DKBOX_DNS_KEYS' not in os.environ:
+        from coordinator_dns import path
+        p=path(p)
     if not p.exists():return None
     key=json.loads(p.read_text()).get(user)
     if key is not None and not re.fullmatch('[0-9a-f]{64}',key):raise ValueError('Invalid DNS key')

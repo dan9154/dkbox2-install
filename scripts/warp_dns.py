@@ -6,7 +6,8 @@ import secrets
 import socket
 import struct
 
-CHOICES={'cloudflare':'Cloudflare 1.1.1.1','oxidns':'Наш OxiDNS на этой ноде'}
+from warp_dns_chain import PROVIDERS
+CHOICES={**PROVIDERS,'cloudflare':'Cloudflare 1.1.1.1','oxidns':'Наш OxiDNS на этой ноде'}
 LOCAL='tcp+local://127.0.0.1:5354'
 
 
@@ -17,6 +18,7 @@ def validate(value):
 
 def candidate(config, provider):
     validate(provider)
+    if provider in PROVIDERS:raise ValueError('Нужен обработчик отдельных выходов')
     result=copy.deepcopy(config)
     result.setdefault('dns',{}).update(servers=[LOCAL] if provider=='oxidns' else ['1.1.1.1'],queryStrategy='UseIPv4')
     out=next(o for o in result['outbounds'] if o.get('tag')=='warp' and o.get('protocol')=='wireguard')
@@ -67,6 +69,9 @@ def probe_local():
 
 
 def plan(provider):
+    if provider in PROVIDERS:
+        import warp_dns_chain
+        return warp_dns_chain.prepare(provider)[0]
     import warp_apply as apply
     validate(provider)
     settings=apply.warp_settings.load(apply.ROOT/'warp-settings.json')
@@ -85,6 +90,9 @@ def plan(provider):
 
 
 def apply(provider, expected, revision):
+    if provider in PROVIDERS:
+        import warp_dns_chain
+        return warp_dns_chain.apply(provider,expected,revision)
     import warp_apply as runtime
     p=plan(provider)
     if not p['allowed']:raise ValueError('; '.join(p['reasons']))

@@ -74,11 +74,34 @@ def local_transaction(state):
     return matches[0] if matches else None
 
 
+def warp_inventory(catalog,node):
+    import warp_slots
+    available=[]
+    for family in ('ipv4-only','ipv6-only','auto'):
+        try:
+            slot=warp_slots.status(family)
+            if not slot.get('healthy'):continue
+            if family=='auto' and not __import__('warp_slot_model').redundant(slot):continue
+            available.append(family)
+        except (OSError,ValueError,KeyError,TypeError,IndexError):
+            continue
+    tests=[]
+    for profile in catalog.values():
+        test=profile.get('warp_test') or {}
+        if not test:continue
+        exit=test.get('exit')
+        if not exit and profile.get('cascade')=='ru-de-ip4' and node['node']=='ru':exit='de'
+        if exit:tests.append([exit,test.get('mode')])
+    legacy=[key for key,p in catalog.items() if p.get('cascade') and not p.get('managed_route') and not p.get('warp_test')]
+    return {'slots':available,'tests':tests,'legacy':legacy,'country':node.get('country_code')}
+
+
 def inventory():
     node = load_node(required=True)
     config = json.loads((native.CONFIG / 'server.json').read_bytes())
     catalog = policy.load_catalog(native.CONFIG)
     return {'ok': True, 'node': node['node'],
+            'routing_region':node.get('routing_region','ru' if node['node']=='ru' else 'foreign'),
             'users': [{'id':u['id'],'label':u['name'],'enabled':u['enabled']} for u in (json.loads((USERS/'registry.json').read_text()).get('users',[]) if (USERS/'registry.json').exists() else [])],
             'sources': [{**source, 'label': policy.source_label(catalog[source['id']], node)}
                         for source in policy.sources(config, catalog, node)],
@@ -116,6 +139,20 @@ def create(request):
         warp_chain_model.require_link(hops[0])
     else:
         candidate, profile = chain_model.compose(config, catalog, node, name, source, hops)
+    if 'warp_template' in request:
+        from warp_test_templates import match
+        if selected_users or len(hops)!=1:raise ValueError('Шаблон только для владельца')
+        h=hops[0];offer=h['offer']
+        spec={k:request[k] for k in ('entry','name','source','warp','warp_template')}
+        spec['hops']=[{'node':offer['exit'],'family':h['family'],'source':request['warp_template']['source'],
+                       'ipv6':offer.get('ipv6') if h['family']=='v6' else None,**({'via_warp':h['via_warp']} if 'via_warp' in h else {})}]
+        profile.update(warp_test=match(spec),experimental=True)
+        if h.get('via_warp')=='auto':
+            import warp_slot_model
+            relay=next(o for o in candidate['outbounds'] if o['tag']==profile['managed_route']['chain']['owned_outbounds'][0])
+            dest=relay['settings']['vnext'][0]
+            warp_slot_model.check_redundant_link(dest['address'],dest['port'])
+            for family in ('ipv4-only','ipv6-only'):warp_slot_model.probe_relay(relay,family)
     profile['managed_route']['chain']['operation'] = token
     folder(token).mkdir(mode=0o700)
     state = {'operation': token, 'intent': 'create', 'name': name, 'entry': node['node'],
@@ -221,9 +258,25 @@ def warp_action(request):
     if profile not in catalog:raise ValueError('Каскад удалён')
     if catalog[profile].get('managed_route',{}).get('chain',{}).get('operation')!=request['operation']:
         raise ValueError('Запись относится к другому созданию каскада; обновите список')
+    if request['action'].startswith('youtube-'):
+        return warp_chain_model.youtube_request(request,(native.CONFIG/'server.json').read_bytes(),catalog,profile)
     if request['action']=='warp-status':
         emails=warp_profiles.identities(config,catalog,profile)
-        return {'ok':True,'reserve':__import__('warp_reserve').enabled(config,profile),'choice':{'traffic':warp_profiles.owned(config,profile,emails) or 'off','family':warp_profiles.family(config,profile)}}
+        chain=catalog[profile]['managed_route']['chain']
+        import warp_reserve
+        link=chain['hops'][0].get('via_warp','off') if chain.get('mode')=='server-forward' else None
+        choice={'traffic':warp_profiles.owned(config,profile,emails) or 'off','family':warp_profiles.family(config,profile)}
+        from assignment_menu import metadata
+        source=catalog[profile]
+        fields=metadata(source)
+        channel=warp_reserve.channel_status(config,profile,choice,link)
+        if link=='auto':
+            import warp_slot_model
+            channel['tls_retry']=any(o.get('tag') in chain['owned_outbounds'] and o.get('streamSettings',{}).get('sockopt',{}).get('dialerProxy')==warp_slot_model.BRIDGE_TAG for o in config['outbounds'])
+        public={'transport':fields['transport'],'number':fields.get('test_number'),'port':source.get('port')}
+        return {'ok':True,'display':public,'link':link,'youtube_path':warp_chain_model.entry_youtube_status(config,catalog,profile),
+                'reserve':warp_reserve.enabled(config,profile),'choice':choice,
+                'channel':channel}
     selected=warp_chain_model.choice(request['choice'])
     warp_chain_model.require_healthy(selected)
     path=Path(__file__).with_name('manage-warp-profiles.py')
@@ -243,6 +296,59 @@ def warp_action(request):
     return {'ok':True,'applied':True,'transaction':result}
 
 
+def link_action(request):
+    import warp_slot_model as slots
+    op=relay_model.operation(request['operation'])
+    state=read(op)
+    if state['intent']!='create' or state['state']!='committed':raise ValueError('Нужен принятый каскад')
+    name=state['name'];paths=native.paths(name)
+    snapshot=native.snapshot(name)
+    profile=json.loads(paths['profile'].read_bytes())
+    if profile['managed_route']['chain']['operation']!=op:raise ValueError('Профиль заменён')
+    if request['action']=='link-timing':
+        import ipaddress,socket,chain_model
+        meta=profile['managed_route']['chain']
+        if meta.get('mode')!='server-forward':return {'ok':True}
+        owned=[o for o in json.loads(paths['server'].read_bytes())['outbounds'] if o['tag'] in meta['owned_outbounds']]
+        if not owned or chain_model._digest(owned)!=meta['outbounds_hash']:raise ValueError('Выход каскада изменён')
+        hop=meta['hops'][0]
+        relay=next(o for o in owned if o['tag']==hop['tag'])
+        dest=relay['settings']['vnext'][0]
+        addr=str(ipaddress.ip_address(dest['address']))
+        via=hop.get('via_warp','off')
+        start=time.monotonic()
+        try:
+            if via=='off':
+                with socket.create_connection((addr,dest['port']),timeout=4):pass
+            else:
+                bridge=relay.get('streamSettings',{}).get('sockopt',{}).get('dialerProxy')==slots.BRIDGE_TAG
+                slots.check_link(via,addr,dest['port'],bridge=bridge)
+            elapsed=round((time.monotonic()-start)*1000)
+        except (ValueError,OSError):elapsed=None
+        return {'ok':True,'tcp_ms':elapsed,'via':via}
+    target=request['family']
+    result,updated,dest=slots.switch_link(json.loads(paths['server'].read_bytes()),profile,target)
+    expected=tx.digest(json.dumps([op,target,snapshot],sort_keys=True).encode())
+    if request['action']=='link-set' and request['expected']!=expected:raise ValueError('Повторите предпросмотр')
+    relay=next(o for o in result['outbounds'] if o['tag']==updated['managed_route']['chain']['owned_outbounds'][0])
+    if target=='auto':
+        slots.check_redundant_link(*dest)
+        if relay['streamSettings']['sockopt']['dialerProxy']==slots.BRIDGE_TAG:
+            slots.probe_relay(relay,'auto')
+        else:
+            for family in ('ipv4-only','ipv6-only'):slots.probe_relay(relay,family)
+    else:slots.probe_relay(relay,target)
+    if request['action']=='link-plan':return {'ok':True,'expected':expected}
+    lease=native.apply(name,result,updated,snapshot,update_link=True)
+    try:
+        slots.probe_relay(relay,target)
+        if native.accept(lease['id'],True)['state']!='committed':raise ValueError('Изменение не подтверждено')
+    except BaseException:
+        native.rollback(lease['id'])
+        raise
+    return {'ok':True,'applied':True,'transaction':lease['id']}
+
+
 def reserve_action(request):
     import warp_reserve
     # Reuse the existing ownership check before compiling any candidate.
@@ -260,15 +366,25 @@ def handle(request):
     if not isinstance(request, dict):
         raise ValueError('Object required')
     action = request.get('action')
-    expected = {'inventory': {'action'},
+    expected = {'inventory': {'action'},'direct-profiles':{'action'},
                 'create': {'action', 'operation', 'entry', 'name', 'source', 'hops'},
                 'remove': {'action', 'operation', 'entry', 'name'},
                 'status': {'action', 'operation'},
                 'accept': {'action', 'operation'},
                 'recover': {'action', 'operation'},
-                'assign-users': {'action','operation'}}
+                'assign-users': {'action','operation'},
+                'probe': {'action','operation','expected_ipv4'}}
+    expected['link-timing']={'action','operation'}
+    expected['link-plan']={'action','operation','family'}
+    expected['link-set']={'action','operation','family','expected'}
+    expected['warp-inventory']={'action'}
+    expected['warp-probe']={'action','operation','expected_ipv4','exit_warp'}
+    expected['profile']={'action','operation'}
     expected.update({'warp-label':{'action','operation','downstream'},'existing-warp-label':{'action','operation','downstream'}})
     expected.update({'warp-status':{'action','operation'},'warp-plan':{'action','operation','choice'},'warp-set':{'action','operation','choice','expected'}})
+    for prefix in ('','existing-'):
+        expected[prefix+'youtube-plan']={'action','operation'}
+        expected[prefix+'youtube-set']={'action','operation','expected'}
     expected.update({'existing-plan':{'action','profile'},'existing-prepare':{'action','operation','profile','offer','expected'}})
     for kind in ('status','activate','accept','recover','warp-status'):
         expected['existing-'+kind]={'action','operation'}
@@ -284,6 +400,7 @@ def handle(request):
     if action=='existing-prepare' and 'choice' in request:expected[action]=expected[action]|{'choice'}
     if action=='create' and 'users' in request:expected['create']=expected['create']|{'users'}
     if action=='create' and 'warp' in request:expected['create']=expected['create']|{'warp'}
+    if action=='create' and 'warp_template' in request:expected[action].add('warp_template')
     if action not in expected or set(request) != expected[action]:
         raise ValueError('Unsupported chain entry request')
     with locked():
@@ -298,11 +415,18 @@ def handle(request):
                 import warp_chain_model
                 status=warp_existing_entry.handle({'action':'existing-warp-status','operation':request['operation']});warp_chain_model.require_healthy(status['choice']);return {'ok':True}
             if action in ('existing-reserve-plan','existing-reserve-set'):return warp_existing_entry.reserve_request(request,action.endswith('set'))
+            if action in ('existing-youtube-plan','existing-youtube-set'):return warp_existing_entry.youtube_request(request)
             return (warp_existing_entry.apply_choice if action=='existing-warp-set' else warp_existing_entry.handle)(request)
+        if action in ('link-plan','link-set','link-timing'):return link_action(request)
+        if action=='warp-inventory':
+            return {'ok':True,**warp_inventory(policy.load_catalog(native.CONFIG),load_node(required=True))}
         if action == 'inventory':
             return inventory()
+        if action == 'direct-profiles':
+            from direct_enrollment import export_local
+            return export_local()
         if action in ('reserve-plan','reserve-set'):return reserve_action(request)
-        if action in ('warp-status','warp-plan','warp-set'):return warp_action(request)
+        if action in ('warp-status','warp-plan','warp-set','youtube-plan','youtube-set'):return warp_action(request)
         token = relay_model.operation(request['operation'])
         if action == 'create':
             return create(request)
@@ -312,6 +436,28 @@ def handle(request):
             if not folder(token).exists():
                 return {'ok': True, 'operation': token, 'state': 'absent'}
             return public(read(token))
+        if action == 'profile':
+            state=read(token)
+            if state['intent']!='create' or state['state']!='committed':raise ValueError('Каскад не подтверждён')
+            profile=json.loads((native.CONFIG/(policy.profile_id(state['name'])+'.json')).read_text())
+            if profile.get('managed_route',{}).get('chain',{}).get('operation')!=token:raise ValueError('Профиль изменился')
+            from node_config import explicit_profile_address
+            return {'ok':True,'profile':explicit_profile_address(profile,load_node(required=True))}
+        if action in ('probe','warp-probe'):
+            state=read(token)
+            if state['intent']!='create' or state['state'] not in ('awaiting_acceptance','committed'):
+                raise ValueError('Каскад ещё не применён')
+            profile=json.loads((native.CONFIG/(policy.profile_id(state['name'])+'.json')).read_text())
+            if profile.get('managed_route',{}).get('chain',{}).get('operation')!=token:
+                raise ValueError('Профиль изменился')
+            if action=='warp-probe':
+                import ipaddress,warp_chain_probe,connection_codec
+                if type(request['exit_warp']) is not bool or not profile.get('warp_test'):
+                    raise ValueError('Требуется управляемый WARP-тест')
+                expected=str(ipaddress.IPv4Address(request['expected_ipv4']))
+                return {'ok':True,**warp_chain_probe.probe_config(connection_codec.full_config(profile),expected,request['exit_warp'])}
+            from chain_probe import probe
+            return {'ok':True,**probe(profile,request['expected_ipv4'])}
         if action=='assign-users':
             state=read(token)
             if state['intent']!='create' or state['state']!='committed':raise ValueError('Сначала подтвердите проверку каскада')

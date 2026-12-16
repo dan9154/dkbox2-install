@@ -30,6 +30,19 @@ def with_api(check, sample):
     result['ok']=bool(basic and sample and sample.get('ok'))
     return result
 
+def rejection_kind(payload):
+    # Store only a category. Response text may contain client identifiers.
+    try:
+        error=json.loads(payload).get('error',{})
+        status=error.get('status')
+        if status in ('PERMISSION_DENIED','RESOURCE_EXHAUSTED','UNAUTHENTICATED'):return status
+        return 'api_error'
+    except (ValueError,AttributeError):
+        text=payload.lower()
+        if 'automated queries' in text or 'unusual traffic' in text:return 'automated_queries'
+        return 'html' if '<html' in text else 'other'
+
+
 def youtube_api(port, *, ephemeral=False):
     """Detect API rejection that generate_204 misses; no cookies or user data.
 
@@ -46,6 +59,7 @@ def youtube_api(port, *, ephemeral=False):
             '-w','\n%{http_code}','https://www.youtube.com/youtubei/v1/next'],
             input=json.dumps(body),capture_output=True,text=True,timeout=12)
         payload,code=p.stdout.rsplit('\n',1);result['http_code']=int(code)
+        if code in ('403','429'):result['rejection']=rejection_kind(payload)
         if p.returncode==0 and code=='200':
             data=json.loads(payload)
             result['ok']=isinstance(data,dict) and isinstance(data.get('contents'),dict) and 'error' not in data

@@ -28,6 +28,19 @@ def history():
 def status():
  now=datetime.datetime.now(datetime.timezone.utc).isoformat()
  result={'checked_at':now,'installed':False,'draft_revision':revision(),'draft':warp_settings.load(DRAFT)}
+ import warp_auto
+ if warp_auto.shared():
+  import warp_slots,warp_dns_chain
+  mode=warp_auto.node_mode()
+  auto=warp_slots.status('auto')
+  selected=auto.get('selection',{}).get('node_selected')
+  states=warp_dns_chain.states()
+  item=warp_slots.status(selected) if selected in warp_auto.SOURCES else {}
+  result.update(installed=True,shared=True,unit='dkbox2-warp-slot-auto',outer_mode=mode,
+      service='active' if auto.get('active') else 'inactive',outer_family={'ipv4-only':4,'ipv6-only':6}.get(selected),
+      slot_dns=states,dns_provider=states.get(selected),endpoint=item.get('endpoint','—'),
+      mtu=item.get('mtu'),stale=auto.get('stale') or item.get('stale',True),recovery={'youtube':item.get('youtube')})
+  return result
  cfg=ROOT/'warp-egress.json'
  if not cfg.exists():cfg=ROOT/'config.json'
  if not cfg.exists():return result
@@ -47,13 +60,15 @@ def status():
  result['policy']=warp_settings.load(ROOT/'warp-settings.json') if (ROOT/'warp-settings.json').exists() else None
  result['outer_family']=warp_settings.endpoint_family(result['endpoint'])
  result['outer_mode']=result['policy']['outer_mode'] if result['policy'] else None
+ import warp_dns_chain
+ result['slot_dns']=warp_dns_chain.states()
  if not DRAFT.exists() and result['policy']:result['draft']=result['policy'].copy()
  return result
 
 def health():
  s=status()
  if not s['installed'] or s['service']!='active':return {'ok':False,'reason':'WARP не запущен','checked_at':s['checked_at']}
- port='19492' if s['unit']=='dkbox-warp-egress' else '19491'
+ port='19492' if s.get('shared') or s['unit']=='dkbox-warp-egress' else '19491'
  p=run(['curl','--noproxy','','-4','-fsS','--connect-timeout','2','--max-time','4','--proxy','socks5h://127.0.0.1:'+port,'https://1.1.1.1/cdn-cgi/trace'])
  fields=dict(line.split('=',1) for line in p.stdout.splitlines() if '=' in line)
  import ipaddress
@@ -93,14 +108,17 @@ def save_draft(settings,expected):
  return {'saved':True,'applied':False,'revision':revision()}
 
 def main():
- p=argparse.ArgumentParser();p.add_argument('action',choices=['status','health','history','draft','plan','apply','mode-plan','mode-set','dns-plan','dns-set']);p.add_argument('--provider',choices=['cloudflare','oxidns']);p.add_argument('--settings');p.add_argument('--expected');p.add_argument('--revision');p.add_argument('--mode',choices=['ipv4-only','ipv6-only','auto']);a=p.parse_args()
+ p=argparse.ArgumentParser();p.add_argument('action',choices=['status','health','history','draft','plan','apply','mode-plan','mode-set','dns-plan','dns-set']);p.add_argument('--provider',choices=['cloudflare','oxidns','fleet','slots-cloudflare']);p.add_argument('--settings');p.add_argument('--expected');p.add_argument('--revision');p.add_argument('--mode',choices=['ipv4-only','ipv6-only','auto']);a=p.parse_args()
  if a.action in ('dns-plan','dns-set'):
   import warp_dns
   result=warp_dns.plan(a.provider) if a.action=='dns-plan' else warp_dns.apply(a.provider,a.expected,a.revision)
  elif a.action in ('mode-plan','mode-set'):
   import warp_apply
   if not a.mode:raise ValueError('Выберите режим WARP')
-  result=warp_apply.mode_plan(a.mode) if a.action=='mode-plan' else warp_apply.set_mode(a.mode,a.expected,a.revision)
+  import warp_auto
+  if warp_auto.shared():
+   result=warp_auto.node_plan(a.mode) if a.action=='mode-plan' else warp_auto.set_node_mode(a.mode,a.expected,a.revision)
+  else:result=warp_apply.mode_plan(a.mode) if a.action=='mode-plan' else warp_apply.set_mode(a.mode,a.expected,a.revision)
  elif a.action in ('plan','apply'):
   import warp_apply
   result=warp_apply.plan() if a.action=='plan' else warp_apply.apply(a.expected,a.revision)

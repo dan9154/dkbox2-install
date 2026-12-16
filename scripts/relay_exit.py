@@ -179,7 +179,12 @@ def warp_action(request):
     token=model.operation(request['operation']);state=reconcile_forward(token,read(token))
     if state['state']!='committed' or not state.get('forward'):raise ValueError('Нужна принятая серверная ступень этого каскада')
     verify(state)
-    if request['action']=='warp-status':return {'ok':True,'choice':state['forward']['choice'],'reserve':__import__('warp_reserve').enabled(json.loads(CONFIG.read_bytes()),'stage-'+token)}
+    if request['action']=='warp-status':
+        import warp_reserve
+        config=json.loads(CONFIG.read_bytes());profile='stage-'+token
+        choice=state['forward']['choice']
+        return {'ok':True,'choice':choice,'reserve':warp_reserve.enabled(config,profile),
+                'channel':warp_reserve.channel_status(config,profile,choice,state['forward'].get('via_warp'))}
     if __import__('warp_reserve').enabled(json.loads(CONFIG.read_bytes()),'stage-'+token):raise ValueError('Сначала отключите резерв ступени')
     selected=forward.choice(request['choice']);original=CONFIG.read_bytes();config=json.loads(original)
     expected=tx.digest(original)
@@ -240,6 +245,37 @@ def local_reserve_action(request):
     if request['expected']!=expected:raise ValueError('Повторите предпросмотр резерва')
     return {'ok':True,'transaction':apply(candidate,raw)}
 
+def reserved_warp_action(request):
+    import tempfile, socket
+    import warp_local_reserve, warp_chain_model as forward
+    token=model.operation(request['operation']);state=reconcile_forward(token,read(token))
+    if state['state']!='committed' or not state.get('forward'):raise ValueError('Нужна принятая серверная ступень')
+    verify(state);raw=CONFIG.read_bytes();config=json.loads(raw);expected=tx.digest(raw)
+    selected=forward.choice(request['choice']);family=request['family']
+    if selected['traffic'] not in ('youtube','all') or family not in ('ipv4-only','ipv6-only','auto'):raise ValueError('Выберите WARP и отдельный резерв')
+    if request['action']=='warp-reserved-set' and request['expected']!=expected:raise ValueError('Повторите предпросмотр')
+    tx.run(['systemctl','is-active','--quiet','dkbox2-warp-reserve-health.timer'])
+    if 'api' not in config:
+        with socket.socket() as sock:sock.bind(('127.0.0.1',10095))
+    backup={'traffic':selected['traffic'],'family':family}
+    forward.require_healthy(selected);forward.require_healthy(backup)
+    candidate=warp_local_reserve.transition(config,token,state['offer']['client'],state['forward']['choice'],selected,family)
+    with tempfile.TemporaryDirectory(prefix='dkbox-reserved-plan-') as name:
+        path=Path(name)/'candidate.json';tx.atomic(path,json.dumps(candidate).encode());tx.validate('xray',path)
+    if request['action']=='warp-reserved-plan':return {'ok':True,'expected':expected,'changed':candidate!=config,'choice':selected,'family':family}
+    if candidate==config:return {'ok':True,'applied':True,'changed':False}
+    state['forward_pending']={'before':state['forward'],'after':{**state['forward'],'choice':selected,'owned':forward.owned(candidate,token)}};save(token,state)
+    try:
+        result=apply(candidate,raw)
+        forward.require_healthy(selected);forward.require_healthy(backup)
+    except BaseException:
+        now=CONFIG.read_bytes()
+        if json.loads(now)==candidate:apply(config,now)
+        reconcile_forward(token,read(token))
+        raise
+    reconcile_forward(token,read(token))
+    return {'ok':True,'applied':True,'transaction':result}
+
 def handle(request):
     if not isinstance(request,dict):raise ValueError('Object required')
     action=request.get('action')
@@ -250,6 +286,8 @@ def handle(request):
     expected['reserve-set']={'action','operation','enabled','expected'}
     expected['local-reserve-plan']={'action','operation','enabled','family'}
     expected['local-reserve-set']={'action','operation','enabled','family','expected'}
+    expected['warp-reserved-plan']={'action','operation','choice','family'}
+    expected['warp-reserved-set']={'action','operation','choice','family','expected'}
     expected['clone']={'action','operation','entry','uuid'}
     expected['clone-plan']={'action','uuid'}
     if action=='configure' and 'via_warp' in request:expected[action]=expected[action]|{'via_warp'}
@@ -266,6 +304,7 @@ def handle(request):
             status=warp_action({'action':'warp-status','operation':token});warp_chain_model.require_healthy(status['choice']);return {'ok':True}
         if action in ('reserve-plan','reserve-set'):return reserve_action(request)
         if action in ('local-reserve-plan','local-reserve-set'):return local_reserve_action(request)
+        if action in ('warp-reserved-plan','warp-reserved-set'):return reserved_warp_action(request)
         if action in ('warp-status','warp-plan','warp-set'):return warp_action(request)
         if action=='withdraw':return withdraw(token)
         state=read(token)
@@ -302,4 +341,10 @@ if __name__=='__main__':
         print(json.dumps(result))
     except Exception:
         # Never echo profiles/UUIDs in the public management journal.
+        # Keep a bounded root-only diagnostic instead of losing the cause.
+        import traceback
+        try:
+            BASE.mkdir(parents=True,exist_ok=True,mode=0o700)
+            tx.atomic(BASE/'last-error.private.log',traceback.format_exc()[-16384:].encode())
+        except OSError:pass
         print(json.dumps({'ok':False,'error':'Relay operation refused; inspect private receipt and configuration recovery'}));raise SystemExit(1)

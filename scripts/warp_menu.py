@@ -57,10 +57,12 @@ def dns(ui,node):
  s=ui.read_payload('warp-status',node=node)
  if not s or not s['installed']:return
  ui.title('🔎 DNS выхода WARP')
- ui.print('Сейчас: '+CHOICES.get(s.get('dns_provider'),'отдельная конфигурация'))
- ui.print('Наш OxiDNS отвечает локально на этой ноде. Общий туннель WARP использует его для имён сайтов; DNS устройств и независимых выходов остаётся прежним.')
- provider=ui.select_items('Кто разрешает имена сайтов?', [{'id':k,'label':v} for k,v in CHOICES.items()])
- if provider is None or provider==s.get('dns_provider'):return
+ if not s.get('shared'):ui.print('Общий выход: '+CHOICES.get(s.get('dns_provider'),'отдельная конфигурация'))
+ for f,mode in s.get('slot_dns',{}).items():
+  ui.print(('IPv4' if f=='ipv4-only' else 'IPv6')+' · '+CHOICES.get(mode,'свои настройки'))
+ ui.print('AUTO использует DNS выбранного выхода. DNS телефона и системы не меняется.')
+ provider=ui.select_items('Кто разрешает имена сайтов?', [{'id':k,'label':('IPv4 и IPv6 · ' if k in ('fleet','slots-cloudflare') else 'Общий · ')+v} for k,v in CHOICES.items() if not s.get('shared') or k in ('fleet','slots-cloudflare')])
+ if provider is None or (provider not in ('fleet','slots-cloudflare') and provider==s.get('dns_provider')):return
  p=ui.read_payload('warp-dns-plan',{'provider':provider},node=node)
  if not p:return
  if not p['allowed']:
@@ -71,13 +73,22 @@ def dns(ui,node):
  if ui.prompt()!='1':return
  response=ui.rpc('warp-dns-set',{'provider':provider,'expected':p['expected'],'revision':p['policy_revision']},node=node,mutation=True,display=False)
  if response:
-  ui.print('✅ DNS сохранён, WARP и контрольные запросы YouTube проверены.' if response.get('ok') else '⚠ Изменение не подтверждено. Результат отката — в истории WARP.')
+  ui.print('✅ DNS сохранён, проверка WARP пройдена.' if response.get('ok') else '⚠ Изменение не подтверждено. Результат отката — в истории WARP.')
  ui.prompt('Enter — назад: ')
 
 def advanced(ui,node):
  while True:
   s=ui.read_payload('warp-status',node=node)
   if s is None:return
+  if s.get('shared'):
+   ui.title('⚙️ Настройки по умолчанию')
+   ui.print('Для назначений с режимом ноды. Индивидуальные назначения сохраняются.')
+   ui.menu('1. Режим соединения\n2. DNS выходов и резервы\n0. Назад')
+   option=ui.prompt()
+   if option=='0':return
+   if option=='1':connection_mode(ui,node)
+   if option=='2':dns(ui,node)
+   continue
   ui.title('⚙️ Соединение ноды с Cloudflare')
   ui.print('Эти параметры не выбирают, какие сайты идут через WARP.')
   if s['installed']:
@@ -120,7 +131,7 @@ def view(ui,node=None):
    ui.print('Служба: '+('🟢 запущена' if s['service']=='active' else '🔴 остановлена'))
    ui.print('Режим: '+MODES.get(s.get('outer_mode'),'не задан'))
    if s.get('outer_family'):ui.print('Сейчас соединение с Cloudflare: IPv'+str(s['outer_family']))
-   ui.print('DNS выхода WARP: '+{'cloudflare':'Cloudflare 1.1.1.1','oxidns':'наш OxiDNS на этой ноде','custom':'отдельная конфигурация','system':'системный резолвер'}.get(s.get('dns_provider'),'не определён'))
+   ui.print('DNS выхода WARP: '+{'fleet':'OxiDNS → другие ноды → Cloudflare → Google','slots-cloudflare':'Cloudflare','cloudflare':'Cloudflare 1.1.1.1','oxidns':'наш OxiDNS на этой ноде','custom':'отдельная конфигурация','system':'системный резолвер'}.get(s.get('dns_provider'),'не определён'))
    ui.print('Это DNS выхода WARP; DNS VPN-клиентов настраивается отдельно.')
    if s.get('payload_families'):ui.print('Адреса сайтов внутри WARP: '+', '.join('IPv'+str(f) for f in s['payload_families']))
    y=(s.get('recovery') or {}).get('youtube')
@@ -129,7 +140,7 @@ def view(ui,node=None):
    if s.get('stale'):ui.print('⚠ Данные наблюдения устарели. Выполните проверку.')
   else:ui.print('На этой ноде выход WARP ещё не установлен.')
   ui.print('Для включения: выберите подключение, затем трафик.')
-  ui.menu('1. 🔀 Выбрать подключение и настроить WARP\n2. 🩺 Проверить WARP и узнать выходной IP\n3. 📌 Где назначен WARP / отключить\n4. 🌐 Режим: IPv4 / IPv6 / AUTO\n5. 📋 История соединения с Cloudflare\n6. ⚙️ Дополнительные настройки\n7. 🌐 Отдельные выходы IPv4 / IPv6 / AUTO\n8. 🔎 DNS WARP: наш OxiDNS / Cloudflare\n9. 📦 Установить WARP на эту ноду\n0. Назад · M. Главное меню')
+  ui.menu('1. 🔀 Выбрать подключение и настроить WARP\n2. 🩺 Проверить WARP и узнать выходной IP\n3. 📌 Где назначен WARP / отключить\n4. 🌐 Режим: IPv4 / IPv6 / AUTO\n5. 📋 История соединения с Cloudflare\n6. ⚙️ Дополнительные настройки\n7. 🌐 Отдельные выходы IPv4 / IPv6 / AUTO\n8. 🔎 DNS WARP и резервы\n9. 📦 Установить WARP на эту ноду\n0. Назад · M. Главное меню')
   choice=ui.prompt()
   if choice=='0':return
   if choice=='1':profiles(ui,node)
@@ -266,7 +277,14 @@ def slots(ui,node=None):
    if row.get('transport')=='selector':
     ui.print('AUTO выбирает отдельный WARP IPv4/IPv6 по проверке YouTube. IPv4 в приоритете; возврат после трёх новых успешных проб.')
     ui.print('Если оба выхода неисправны, прямой обход не включается. Межсерверный резерв задаётся отдельно у подключения или каскада.')
-   else:ui.print('Прежний AUTO выбирает транспорт до Cloudflare. Резерв YouTube задаётся отдельно у подключения или каскада.')
+   elif family=='auto':ui.print('Прежний AUTO выбирает транспорт до Cloudflare. Резерв YouTube задаётся отдельно у подключения или каскада.')
+   y=row.get('youtube') or {}
+   for name,check in zip(('YouTube','Обложки YouTube'),y.get('checks',[])):
+    ui.print(name+' · '+str(check.get('http_code') or 'нет ответа'))
+   api=y.get('api') or {}
+   ui.print('API YouTube · '+str(api.get('http_code') or 'нет ответа'))
+   cause={'PERMISSION_DENIED':'API отказал в доступе','RESOURCE_EXHAUSTED':'Исчерпан лимит запросов','UNAUTHENTICATED':'API требует авторизацию','html':'Вместо ответа API получена веб-страница'}
+   if api.get('rejection') in cause:ui.print(cause[api['rejection']])
    ui.print('Отказ API не исправляется перезапуском исправного туннеля. Фоновые проверки продолжаются.')
    ui.prompt('Enter — назад: ');continue
   action='warp-slots-resume' if row['installed'] else 'warp-slots-install'
@@ -281,6 +299,7 @@ def install(ui,node=None):
  if p['installed']:
   ui.print('Общий WARP уже установлен: ключи и настройки сохраняются. Будут добавлены только отсутствующие выходы; существующие проверяются без переустановки.')
  ui.print('Установка: общий WARP, отдельный IPv4, IPv6 при наличии маршрута и AUTO с проверкой YouTube. Для новых выходов создаются регистрации Cloudflare; включается фоновая проверка и восстановление. VPN, маршруты системы и назначения пользователей не меняются.')
+ ui.print('При наличии обоих выходов установится межнодовый резерв. Новые TLS-каскады в AUTO пробуют IPv4, затем IPv6. Действующие маршруты сохраняются.')
  ui.print('Установка требует доступности Cloudflare. Регистрация означает принятие условий WARP.')
  ui.menu('1. Установить недостающие выходы и проверить WARP\n0. Назад без изменений')
  if ui.prompt()!='1':return

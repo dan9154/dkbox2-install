@@ -38,9 +38,13 @@ def status(operation):
         result=call(value,node,'warp-status')
         hops=value['spec'].get('hops',[])
         rows.append({'node':node,'available':True,'choice':result['choice'],'reserve':result.get('reserve',False),
+            'display':result.get('display',{}),'target_family':hops[i].get('family') if i<len(hops) else None,
+            'youtube_path':result.get('youtube_path'),'channel':result.get('channel',{}),
             'next_node':value['nodes'][i+1] if i+1<len(value['nodes']) else None,
-            'via_warp':hops[i].get('via_warp','off') if i<len(hops) else 'off'})
-    return {'operation':operation,'name':value['name'],'stages':rows,
+            'via_warp':(result.get('link') or hops[i].get('via_warp','off')) if i<len(hops) else 'off'})
+    from connection_policy import profile_id
+    return {'operation':operation,'name':value['name'],'stages':rows,'intent':value['intent'],
+        'profile':value.get('profile') or profile_id(value['name']),
         'scope':'Меняется выбранная ступень этого каскада. Трафик, вышедший в WARP здесь, не идёт на следующую ноду.'}
 
 
@@ -52,8 +56,27 @@ def sync_label(operation):
 
 def plan(operation,node,choice):
     value=state(operation)
-    if any(call(value,n,'warp-status').get('reserve') for n in value['nodes']):raise ValueError('Сначала отключите резервы YouTube в этой карточке')
+    require_entry_path(value,node)
+    if any(call(value,n,'warp-status').get('reserve') for n in value['nodes']):raise ValueError('Сначала отключите резервы WARP в этой карточке')
     return call(state(operation),node,'warp-plan',{'choice':policy.choice(choice)})
+
+
+def require_entry_path(value,node):
+    if node not in value['nodes']:raise ValueError('Этой ноды нет в выбранном каскаде')
+    if node==value['nodes'][0]:return
+    route=call(value,value['nodes'][0],'warp-status').get('youtube_path')
+    if not route or route.get('repair_required'):
+        raise ValueError('Сначала проверьте маршрут YouTube на входе: в карточке каскада выберите «Передавать YouTube далее по каскаду». Настройки выхода не изменены.')
+
+
+def youtube(operation,expected=None):
+    value=state(operation);node=value['nodes'][0]
+    with chains.relays.locked():
+        if chains.pending() or chains.relays.pending():raise ValueError('Завершите предыдущую операцию')
+        preview=call(value,node,'youtube-plan')
+        if expected is None:return preview
+        if expected!=preview['expected']:raise ValueError('Повторите предпросмотр маршрута')
+        return call(value,node,'youtube-set',{'expected':expected})
 
 
 def apply(operation,node,choice,expected):
@@ -76,6 +99,7 @@ def reserve(operation,enabled,expected=None,node=None):
     with chains.relays.locked():
         if chains.pending() or chains.relays.pending():raise ValueError('Сначала завершите предыдущую операцию')
         if enabled:
+            require_entry_path(value,next_node)
             first=call(value,node,'warp-status')['choice']
             last=call(value,next_node,'warp-status')['choice']
             if first['traffic']!='youtube' or last['traffic'] not in ('youtube','all'):raise ValueError('Настройте YouTube через WARP на входе и WARP YouTube/весь трафик на выходе')
@@ -86,9 +110,69 @@ def reserve(operation,enabled,expected=None,node=None):
         if p['expected']!=expected:raise ValueError('Повторите предпросмотр резерва')
         return call(value,node,'reserve-set',{**request,'expected':expected})
 
+def link(operation,family,expected=None):
+    if family not in ('ipv4-only','auto'):raise ValueError('Выберите режим межнодового WARP')
+    import cluster_users
+    from connection_policy import profile_id
+    with chains.relays.locked():
+        if chains.pending() or chains.relays.pending():raise ValueError('Завершите предыдущую операцию')
+        value=state(operation);node=value['nodes'][0]
+        if value['intent']!='create' or len(value['nodes'])!=2:raise ValueError('Нужен управляемый каскад')
+        path=cluster_users.CATALOG/(profile_id(value['name'])+'.json')
+        raw=path.read_bytes() if cluster_users.enabled() else None
+        if raw is not None:
+            current=call(value,node,'profile')['profile']
+            if current!=json.loads(raw):raise ValueError('Сначала синхронизируйте каталог каскадов')
+        params={'family':family}
+        if expected is None:return call(value,node,'link-plan',params)
+        if not isinstance(expected,str) or not re.fullmatch('[a-f0-9]{64}',expected):raise ValueError('Повторите предпросмотр')
+        receipt=call(value,node,'link-set',{**params,'expected':expected})
+        if raw is not None:
+            updated=call(value,node,'profile')['profile']
+            if path.read_bytes()!=raw or updated['managed_route']['chain']['operation']!=operation:
+                raise ValueError('Канал применён, каталог изменился. Проверьте синхронизацию')
+            chains.tx.atomic(path,json.dumps(updated,ensure_ascii=False).encode())
+        return receipt
+
+
+def inspect_route(operation,probe=False):
+    import connection_codec
+    value=state(operation)
+    if value['intent']!='create':raise ValueError('Нужен профиль управляемого каскада')
+    profile=call(value,value['nodes'][0],'profile')['profile']
+    if profile['managed_route']['chain']['operation']!=operation:raise ValueError('Профиль заменён')
+    cfg=connection_codec.full_config(profile)
+    if probe:
+        from warp_chain_probe import probe_config
+        result=probe_config(cfg,None,None,diagnostic=True)
+        if profile['managed_route']['chain'].get('mode')=='server-forward':
+            try:result['hop']=call(value,value['nodes'][0],'link-timing')
+            except (OSError,ValueError,RuntimeError,TimeoutError):pass
+        return result
+    # Only public policy selectors. Never expose usernames or UUIDs.
+    allowed={'proxy':'VPN','block':'Блокировка','direct':'Напрямую','dns-out':'DNS'}
+    rules=[]
+    for rule in cfg.get('routing',{}).get('rules',[]):
+        action=allowed.get(rule.get('outboundTag'))
+        if not action:continue
+        for key in ('domain','ip','port','inboundTag'):
+            values=rule.get(key,[])
+            if not isinstance(values,list):values=[values]
+            for item in values:
+                rules.append({'action':action,'kind':key,'value':str(item)[:140]})
+    return {'rules':rules}
+
+
 def main():
     import argparse
-    p=argparse.ArgumentParser();p.add_argument('action',choices=['status','plan','apply','reserve-plan','reserve-apply','local-reserve-plan','local-reserve-apply']);p.add_argument('--operation',required=True);p.add_argument('--node');p.add_argument('--family',choices=['ipv4-only','ipv6-only','auto'],default='ipv4-only');p.add_argument('--choice');p.add_argument('--enabled',choices=['yes','no']);p.add_argument('--expected');a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('action',choices=['probe','rules','link-plan','link-apply','status','plan','apply','reserve-plan','reserve-apply','local-reserve-plan','local-reserve-apply','youtube-plan','youtube-apply']);p.add_argument('--operation',required=True);p.add_argument('--node');p.add_argument('--family',choices=['ipv4-only','ipv6-only','auto'],default='ipv4-only');p.add_argument('--choice');p.add_argument('--enabled',choices=['yes','no']);p.add_argument('--expected');a=p.parse_args()
+    if a.action in ('probe','rules'):
+        print(json.dumps(inspect_route(a.operation,a.action=='probe'),ensure_ascii=False));return
+    if a.action.startswith('link-'):
+        if a.action=='link-apply' and not a.expected:p.error('Повторите предпросмотр')
+        print(json.dumps(link(a.operation,a.family,a.expected),ensure_ascii=False));return
+    if a.action.startswith('youtube-'):
+        print(json.dumps(youtube(a.operation,a.expected if a.action=='youtube-apply' else None),ensure_ascii=False));return
     result=local_reserve(a.operation,a.enabled=='yes',a.family,a.expected if a.action.endswith('apply') else None) if a.action.startswith('local-reserve-') else reserve(a.operation,a.enabled=='yes',a.expected if a.action=='reserve-apply' else None,a.node) if a.action.startswith('reserve-') else status(a.operation) if a.action=='status' else plan(a.operation,a.node,json.loads(a.choice)) if a.action=='plan' else apply(a.operation,a.node,json.loads(a.choice),a.expected)
     print(json.dumps(result,ensure_ascii=False))
 
@@ -99,9 +183,24 @@ def local_reserve(operation,enabled,family,expected=None):
     with chains.relays.locked():
         if chains.pending() or chains.relays.pending():raise ValueError('Завершите предыдущую операцию')
         node=value['nodes'][-1];params={'enabled':enabled,'family':family}
+        if enabled:require_entry_path(value,node)
         plan=call(value,node,'local-reserve-plan',params)
         if expected is None:return plan
         if expected!=plan['expected']:raise ValueError('Повторите предпросмотр')
         return call(value,node,'local-reserve-set',{**params,'expected':expected})
+
+def exit_with_reserve(operation,choice,family,expected=None):
+    value=state(operation)
+    if 'warp' not in value['spec']:raise ValueError('Нужны серверные ступени')
+    params={'choice':policy.choice(choice),'family':family}
+    with chains.relays.locked():
+        if chains.pending() or chains.relays.pending():raise ValueError('Завершите предыдущую операцию')
+        node=value['nodes'][-1];require_entry_path(value,node)
+        preview=call(value,node,'warp-reserved-plan',params)
+        if expected is None:return preview
+        if expected!=preview['expected']:raise ValueError('Повторите предпросмотр')
+        result=call(value,node,'warp-reserved-set',{**params,'expected':expected})
+        result['label']=sync_label(operation)
+        return result
 
 if __name__=='__main__':main()

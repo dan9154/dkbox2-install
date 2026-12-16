@@ -15,9 +15,10 @@ import uuid
 from management_snapshot import inspect,stage
 
 CENTRAL=('var/lib/dkbox2/users/','var/lib/dkbox2/onboarding/','var/lib/dkbox2/user-access/',
-         'var/lib/dkbox2/chain-management/','var/lib/dkbox2/relay-management/',
+         'var/lib/dkbox2/chain-management/','var/lib/dkbox2/relay-management/','var/lib/dkbox2/cascade-enrollment/',
          'var/lib/dkbox2/subscriber-dns/','var/lib/dkbox2/dns-enrollment/','var/lib/dkbox2/management/')
-SHARED=('etc/dkbox-xray/subscription.json','etc/dkbox2/client-dns-base.json','etc/dkbox2/dns-hosts.json','etc/dkbox2/dns-fleet.json','opt/dkbox2/config/private-routing-policy.json','opt/dkbox2/config/android-bypass-packages.json')
+SHARED=('etc/dkbox-xray/subscription.json','etc/dkbox2/client-dns-base.json','etc/dkbox2/dns-hosts.json','etc/dkbox2/dns-fleet.json','etc/dkbox2/cascade-enrollment.json','opt/dkbox2/config/private-routing-policy.json','opt/dkbox2/config/android-bypass-packages.json')
+LOCAL_AUDIT={'var/lib/dkbox2/management/peer-registration.jsonl'}
 
 
 def sha(data):return hashlib.sha256(data).hexdigest()
@@ -69,6 +70,15 @@ def prepare(root,ident,archive,node):
         return saved
     selected={k:v for k,v in payload.items() if k.startswith(CENTRAL) or k in SHARED}
     sources={k:k for k in selected}
+    # A newly installed target already has an owner DNS key and policy. They
+    # belong to its credential-backed local publisher, not the transferred
+    # coordinator. Never overwrite them or silently merge two owner tokens.
+    from coordinator_dns import FILES as dns_files
+    for source,basename in dns_files.items():
+        target='var/lib/dkbox2/users/coordinator-dns/'+basename
+        if source in selected:
+            if target not in selected:selected[target]=selected[source];sources[target]=source
+            del selected[source]
     # Central subscription templates must not overwrite the new coordinator's
     # own local Xray templates or owner endpoint. Subsequent transfers use the
     # already separated central catalog, not that node's local pilot profile.
@@ -105,7 +115,7 @@ def prepare(root,ident,archive,node):
                 if p.is_symlink():raise ValueError('Symlink registry')
                 if p.is_file() and p.name!='.lock' and not p.name.endswith(('-wal','-shm','-journal')):
                     name=p.relative_to(root).as_posix()
-                    if name not in selected:raise ValueError('Unmerged local management data: '+name)
+                    if name not in selected and name not in dns_files and name not in LOCAL_AUDIT:raise ValueError('Unmerged local management data: '+name)
     staging=folder/'staged'
     if staging.exists():
         if any(not safe(staging,k).is_file() or safe(staging,k).read_bytes()!=v for k,v in payload.items()):raise ValueError('Existing staging differs from archive')
@@ -148,6 +158,11 @@ def apply(root,ident,certificate,node,import_archive):
     if not (backup/'management.json').exists():atomic(backup/'management.json',role_path.read_bytes())
     role.update(primary=certificate['next']['primary'],role='primary' if node==certificate['next']['primary'] else 'secondary')
     atomic(role_path,json.dumps(role,sort_keys=True).encode())
+    # DynamicUser cannot read a root-only imported policy directly. Credentials
+    # keep the policy private while allowing a subsequent publisher restart.
+    if safe(root,'opt/dkbox2/config/private-routing-policy.json').exists():
+        atomic(safe(root,'etc/systemd/system/dkbox2-subscription.service.d/routing-policy.conf'),
+               b'[Service]\nLoadCredential=routing-policy.json:/opt/dkbox2/config/private-routing-policy.json\n')
     atomic(folder/'native-ready.json',json.dumps({'state':certificate['next'],'node':node},sort_keys=True).encode())
 
 

@@ -132,7 +132,7 @@ def snapshot(path, now=None):
     if not path.exists():
         return {'targets': [], 'events': [], 'message': 'Измерений пока нет'}
     with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5)) as db:
-        rows = [dict(target=t, measured_at=ts, state='stale' if now-ts > 90 else s,
+        rows = [dict(target=t, measured_at=ts, state='stale' if not 0 <= now-ts <= 90 else s,
                      last_state=s, since=since, failures=n, age_seconds=round(now-ts))
                 for t,ts,s,since,n in db.execute('SELECT * FROM latest ORDER BY target')]
         for r in rows:
@@ -141,7 +141,15 @@ def snapshot(path, now=None):
             r['samples_24h'],r['failed_24h'] = db.execute("SELECT count(*),coalesce(sum(state!='ok'),0) FROM samples WHERE target=? AND ts>=?", (r['target'],now-86400)).fetchone()
         events = [dict(target=t,ts=ts,previous=old,state=new) for t,ts,old,new in
                   db.execute('SELECT * FROM events ORDER BY ts DESC LIMIT 20')]
-        return {'targets': rows, 'events': events}
+    if path.resolve() == DB.resolve() and CONFIG.exists():
+        active={t['id'] for t in targets(json.loads(CONFIG.read_text()))}
+        rows=[r for r in rows if r['target'] in active]
+        events=[e for e in events if e['target'] in active]
+        for missing in sorted(active-{r['target'] for r in rows}):
+            rows.append(dict(target=missing,state='unknown',last_state='unknown',age_seconds=None,
+                             failures=0,measured_at=None,tcp_ms=None,tls_ms=None,http=None,
+                             samples_24h=0,failed_24h=0,since=None))
+    return {'targets': rows, 'events': events}
 
 
 LABELS = {'ok':'🟢 Доступен', 'stale':'⚪ Данные устарели', 'tcp_error':'🔴 Нет TCP-соединения',
@@ -151,6 +159,7 @@ LABELS = {'ok':'🟢 Доступен', 'stale':'⚪ Данные устарел
 
 
 def stamp(ts):
+    if ts is None:return 'Ожидание замера'
     return datetime.datetime.fromtimestamp(ts).astimezone().isoformat(timespec='seconds')
 
 

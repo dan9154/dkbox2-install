@@ -22,18 +22,23 @@ def prepare(profile, mode, expected=None, family='node', provision=False):
     if expected is not None and revision(raw, catalog) != expected:
         raise ValueError('Конфигурация или каталог изменились: повторите предпросмотр')
     updated = policy.candidate(config, catalog, profile, mode, family)
+    if catalog[profile].get('managed_route',{}).get('chain',{}).get('mode')=='server-forward':
+        from warp_chain_model import entry_youtube
+        updated=entry_youtube(updated,catalog,profile)
     if mode != 'off' and family!='node':
         import warp_slots
         if family=='ipv6-only' and not warp_slots.ipv6_available():raise ValueError('На ноде нет маршрута IPv6')
         state=warp_slots.status(family)
         if not state['installed'] and provision:
             with warp_slots.locked():state=warp_slots.install(family)
+        if provision and state['installed'] and warp_slots.rejected(state):
+            raise ValueError('YouTube отклонил запрос. Туннель сохранён, назначение не изменено.')
         if state['installed'] and (not state.get('active') or not warp_slots.probe(family)):raise ValueError('Отдельный выход WARP не прошёл проверку; рабочий профиль сохранён')
         if provision and not state['installed']:raise ValueError('Отдельный выход WARP не подготовлен')
     if mode != 'off' and family=='node':
         import warp_management
         state = warp_management.status()
-        if not state['installed'] or state['service'] != 'active' or state['unit'] != 'dkbox-warp-egress':
+        if not state['installed'] or state['service'] != 'active' or state['unit'] != ('dkbox2-warp-slot-auto' if state.get('shared') else 'dkbox-warp-egress'):
             raise ValueError('На ноде нет работающего отдельного выхода WARP')
         if not warp_management.health().get('warp_ok'):
             raise ValueError('Выход WARP не прошёл проверку')

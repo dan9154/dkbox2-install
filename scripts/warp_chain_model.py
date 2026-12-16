@@ -59,9 +59,89 @@ def compose(config,catalog,node,name,source,hops,policies):
     for row,h in zip(meta['hops'],hops):row['via_warp']=h.get('via_warp','off')
     selected=policies[node['node']]
     result=warp_profiles.candidate(result,{**catalog,connection_policy.profile_id(name):profile},connection_policy.profile_id(name),selected['traffic'],selected['family'])
+    result=entry_youtube(result,{**catalog,connection_policy.profile_id(name):profile},connection_policy.profile_id(name))
     profile['warp_downstream']=any(v['traffic']!='off' for n,v in policies.items() if n!=node['node']) or any(h.get('via_warp','off')!='off' for h in hops)
     profile['warp_enabled']=profile['warp_downstream'] or selected['traffic']!='off'
     return result,profile
+
+
+def entry_youtube(config,catalog,profile,*,managed_only=True,allow_explicit=False):
+    """Keep a server-forward chain's YouTube on its explicit stage path.
+
+    The Russian default is still retained for direct/ordinary profiles.
+    Insert only an identity-scoped YouTube exception, after existing guards
+    and local WARP policy; never move the catch-all above protections.
+    """
+    import cascade_youtube as youtube
+    source=catalog[profile];meta=source.get('managed_route',{})
+    if managed_only and meta.get('chain',{}).get('mode')!='server-forward':
+        raise ValueError('Нужен каскад с отдельными серверными ступенями')
+    fallback=[r for r in config['routing']['rules'] if set(r)<={'type','ruleTag','domain','outboundTag'} and r.get('domain') and set(r['domain'])<=youtube.DOMAINS and r.get('outboundTag')=='direct']
+    if not fallback:return copy.deepcopy(config)
+    index,selectors,overrides,_=youtube._parts(config)
+    emails=warp_profiles.identities(config,catalog,profile)
+    keys=[key for key,(_,r) in selectors.items() if set(r.get('user',[]))==set(emails)]
+    if len(keys)!=1:raise ValueError('Нужен отдельный маршрут всех учётных записей каскада')
+    key=keys[0]
+    if overrides.get(key)=='ru' and not allow_explicit:raise ValueError('Для каскада явно выбран YouTube через RU; сначала измените этот выбор')
+    if overrides.get(key)=='relay' or key not in overrides and youtube._mode(index,selectors)=='relay':return copy.deepcopy(config)
+    # Validate that the inherited prefix contains no hidden late restriction.
+    # Use a copy only; the probe policy is never retained or applied.
+    import warp_reserve
+    clean=warp_reserve.build(config,catalog,profile,False) if warp_reserve.enabled(config,profile) else config
+    warp_profiles.candidate(clean,catalog,profile,'youtube','node')
+    overrides=dict(overrides);overrides[key]='relay'
+    return youtube._restore_overrides(youtube._strip_overrides(config),overrides)
+
+
+def entry_youtube_status(config,catalog,profile):
+    """Audit the inherited YouTube fallback, not a live network measurement.
+
+    This bounded audit preserves domain/IP guards; it cannot resolve arbitrary
+    geosite contents or prove that a current tunnel is reachable.
+    """
+    import cascade_youtube as youtube
+    import time
+    result={'source':'Xray routing.rules','checked_at':time.time()}
+    try:
+        emails=warp_profiles.identities(config,catalog,profile)
+        fallbacks=[r for r in config['routing']['rules'] if set(r)<={'type','ruleTag','domain','outboundTag'} and r.get('domain') and set(r['domain'])<=youtube.DOMAINS and r.get('outboundTag')=='direct']
+        if not fallbacks:return {**result,'policy':'forward','explicit':False,'repair_required':False}
+        index,selectors,overrides,_=youtube._parts(config)
+        keys=[key for key,(_,r) in selectors.items() if set(r.get('user',[]))==set(emails)]
+        if len(keys)!=1:raise ValueError('Неоднозначный маршрут учётных записей')
+        key=keys[0];mode=overrides.get(key,youtube._mode(index,selectors))
+        # A repair preview also verifies guard ordering and ownership.
+        entry_youtube(config,catalog,profile,managed_only=False,allow_explicit=True)
+        # A local WARP rule (including its explicit reserve outbound) terminates
+        # routing before the Russian fallback. It must not be reported as a
+        # broken TEST 1/3 just because its dormant inherited default is RU.
+        rules=config['routing']['rules'];local=warp_profiles.owned(config,profile,emails)
+        local_positions=[i for i,r in enumerate(rules) if r.get('ruleTag') in (warp_profiles.tag(profile),warp_profiles.tag(profile)+'-reserve')]
+        effective=min(index,selectors[key][0],*[i for i,r in enumerate(rules) if r.get('ruleTag')==youtube.PREFIX+key])
+        if local in ('youtube','all') and local_positions and min(local_positions)<effective:
+            return {**result,'policy':'local-warp','inherited_policy':'forward' if mode=='relay' else 'entry-direct','explicit':key in overrides,'repair_required':False}
+        return {**result,'policy':'forward' if mode=='relay' else 'entry-direct','explicit':key in overrides,
+                'repair_required':mode!='relay','reason':'YouTube перехватывается правилом входной ноды' if mode!='relay' else None}
+    except ValueError as error:
+        return {**result,'policy':'unknown','repair_required':True,'reason':str(error)}
+
+
+def youtube_request(request,raw,catalog,profile):
+    """Bounded entry-only repair, hash/catalog-bound preview and native rollback."""
+    import native_transaction as tx
+    before=json.loads(raw)
+    candidate=entry_youtube(before,catalog,profile,managed_only=False,allow_explicit=True)
+    expected=tx.digest(raw+b'\0'+json.dumps(catalog,sort_keys=True,separators=(',',':')).encode())
+    if request['action'].endswith('plan'):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory(prefix='dkbox-youtube-plan-') as name:
+            path=Path(name)/'candidate.json';tx.atomic(path,json.dumps(candidate).encode());tx.validate('xray',path)
+        return {'ok':True,'expected':expected,'changed':candidate!=before,'before':entry_youtube_status(before,catalog,profile),'after':'forward'}
+    if request.get('expected')!=expected:raise ValueError('Повторите предпросмотр маршрута YouTube')
+    if candidate==before:return {'ok':True,'changed':False}
+    return {'ok':True,'changed':True,'transaction':tx.apply('xray',candidate,tx.digest(raw))}
 
 
 def require_link(hop):

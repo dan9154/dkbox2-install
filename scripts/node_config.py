@@ -26,6 +26,8 @@ def validate_node(node):
     ipaddress.IPv4Address(node['ipv4'])
     if node.get('routing_region','ru' if node['node']=='ru' else 'foreign') not in ('ru','foreign'):
         raise ValueError('routing_region must be ru or foreign')
+    if node.get('server_routing','standard') not in ('standard','ondemand'):
+        raise ValueError('Invalid server routing mode')
     if 'country_code' in node:
         from node_identity import valid
         if node['country_code']!='ZZ' and not valid(node['country_code']):raise ValueError('Invalid country_code')
@@ -74,3 +76,12 @@ def validate_node(node):
     if not isinstance(node['owner'],str) or any(ord(c)<32 for c in node['owner']):
         raise ValueError('Invalid owner')
     return node
+
+
+def explicit_profile_address(profile, node):
+    """Materialize the source node's implicit dial address before migration."""
+    if profile.get('dial_ipv4') or not profile.get('address'):return profile
+    if profile['address'] != node.get('address'):
+        raise ValueError('Remote profile requires explicit dial_ipv4')
+    import ipaddress
+    return {**profile, 'dial_ipv4': str(ipaddress.IPv4Address(node['ipv4']))}

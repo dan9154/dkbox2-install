@@ -65,10 +65,11 @@ def handle(request):
    meta=json.loads(metadata(token).read_bytes());cat=catalog();profile=meta['profile'];config=json.loads(CONFIG.read_bytes())
    if cat.get(profile,{}).get('uuid')!=meta['uuid']:raise ValueError('Профиль удалён или создан заново')
    if policy.describe(config,cat,profile)['relay_uuid']!=meta['relay_uuid']:raise ValueError('Маршрут каскада изменён вне управления')
-   if action=='warp-status':return {'ok':True,'reserve':warp_reserve.enabled(config,profile),'choice':{'traffic':warp_profiles.owned(config,profile,warp_profiles.identities(config,cat,profile)) or 'off','family':warp_profiles.family(config,profile)}}
+   if action=='warp-status':return {'ok':True,'youtube_path':warp_chain_model.entry_youtube_status(config,cat,profile),'reserve':warp_reserve.enabled(config,profile),'choice':{'traffic':warp_profiles.owned(config,profile,warp_profiles.identities(config,cat,profile)) or 'off','family':warp_profiles.family(config,profile)}}
    selected=warp_chain_model.choice(request['choice']);warp_chain_model.require_healthy(selected)
    module_path=Path(__file__).with_name('manage-warp-profiles.py');spec=importlib.util.spec_from_file_location('existing_profile_manager',module_path);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
    raw,before,candidate,cat=module.prepare(profile,selected['traffic'],request.get('expected'),selected['family'])
+   candidate=warp_chain_model.entry_youtube(candidate,cat,profile,managed_only=False)
    if action=='warp-plan':return {'ok':True,'expected':module.revision(raw,cat),'changed':before!=candidate,'choice':selected}
    # tx.apply takes the same core lock itself; release before applying, guarded
    # by the content hash below. This branch is handled outside this lock.
@@ -84,6 +85,7 @@ def apply_choice(request):
  if revision(raw,cat)!=request['expected']:raise ValueError('Конфигурация изменилась')
  selected=warp_chain_model.choice(request['choice']);before=json.loads(raw)
  candidate=warp_profiles.candidate(before,cat,meta['profile'],selected['traffic'],selected['family'])
+ candidate=warp_chain_model.entry_youtube(candidate,cat,meta['profile'],managed_only=False)
  if candidate==before:return {'ok':True,'applied':True,'changed':False}
  result=tx.apply('xray',candidate,tx.digest(raw))
  try:warp_chain_model.require_healthy(selected)
@@ -112,3 +114,11 @@ def reserve_request(request,apply=False):
  if request['expected']!=expected:raise ValueError('Повторите предпросмотр резерва')
  if candidate==config:return {'ok':True,'changed':False}
  return {'ok':True,'transaction':tx.apply('xray',candidate,tx.digest(raw))}
+
+
+def youtube_request(request):
+ # Reuse the accepted receipt, UUID and relay ownership checks. tx.apply owns
+ # the core lock; the revision includes both config and profile catalogue.
+ handle({'action':'existing-warp-status','operation':request['operation']})
+ meta=json.loads(metadata(request['operation']).read_bytes())
+ return warp_chain_model.youtube_request(request,CONFIG.read_bytes(),catalog(),meta['profile'])

@@ -20,6 +20,8 @@ from subscriber_dns_node import identifier, token
 BASE = Path('/var/lib/dkbox2/subscriber-dns')
 USERS = Path('/var/lib/dkbox2/users')
 KEYS = USERS / 'dns-keys.json'
+from coordinator_dns import path as coordinator_path
+KEYS = coordinator_path(KEYS)
 ROLE = Path('/etc/dkbox2/management.json')
 NODE = Path('/opt/dkbox2/config/node.json')
 SSH = Path('/etc/dkbox2/peers/ssh_config')
