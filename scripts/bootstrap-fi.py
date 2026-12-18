@@ -56,6 +56,7 @@ def main():
     run('apt-get','update')
     emit('packages',completed=1,total=9)
     run('apt-get','install','-y','nginx','certbot','curl','unzip','python3','python3-cryptography','ca-certificates','nftables','fail2ban','logrotate','openssh-client')
+    if n.get('subscription_address'):run('apt-get','install','-y','python3-certbot-dns-cloudflare')
     if n.get('telegram_site'):run('apt-get','install','-y','libnginx-mod-stream')
     default=Path('/etc/nginx/sites-enabled/default')
     if default.is_symlink():default.unlink()

@@ -14,6 +14,7 @@ import socket
 import ssl
 import subprocess
 import uuid
+import time
 
 from cluster_native import atomic, safe
 from node_config import validate_node, load_node
@@ -83,7 +84,7 @@ def probe(node,port,key,expected):
             if response.status!=200 or int(response.getheader('Content-Length','0'))<=0:
                 raise ValueError('Геофайлы подписки недоступны')
         conn.request('GET','/');response=conn.getresponse();response.read(1048576)
-        if response.status!=(200 if node.get('subscription_website') else 404):
+        if response.status!=(302 if node.get('subscription_lampac_redirect') else 200 if node.get('subscription_website') else 404):
             raise ValueError('Неверное назначение корня сайта')
         conn.close()
         # A public health endpoint must not disclose state without its credential.
@@ -94,7 +95,8 @@ def probe(node,port,key,expected):
 
 
 def install(node,credential_file,expected,root=Path('/'),command=run,verify=probe,certcheck=check_certificate):
-    validate_node(node);credential_file=credentials(credential_file)
+    validate_node(node)
+    if credential_file is not None:credential_file=credentials(credential_file)
     root=Path(root)
     with locked(root):
         cover=safe(root,'etc/nginx/conf.d/dkbox-local-cover.conf').read_text()
@@ -121,15 +123,23 @@ def install(node,credential_file,expected,root=Path('/'),command=run,verify=prob
         if before is not None:atomic(transaction/'vhost.before',before)
         def state(value):atomic(transaction/'state.json',json.dumps({'state':value,'host':node['subscription_address']}).encode())
         state('certificate')
-        command(['certbot','certonly','--dns-cloudflare','--dns-cloudflare-credentials',str(credential_file),
-                 '--dns-cloudflare-propagation-seconds','60','--cert-name',node['subscription_address'],
-                 '-d',node['subscription_address'],'--non-interactive','--agree-tos','--register-unsafely-without-email'])
+        if credential_file is not None:
+            command(['certbot','certonly','--dns-cloudflare','--dns-cloudflare-credentials',str(credential_file),
+                     '--dns-cloudflare-propagation-seconds','60','--cert-name',node['subscription_address'],
+                     '-d',node['subscription_address'],'--non-interactive','--agree-tos','--register-unsafely-without-email'])
         certcheck(node['subscription_address'],command)
         state('publishing')
         try:
             atomic(front,candidate);front.chmod(0o644)
             command(['nginx','-t']);command(['systemctl','reload','nginx'])
-            verify(node,port,key,expected)
+            # A graceful reload can leave old TLS workers accepting briefly.
+            for attempt in range(12):
+                try:
+                    verify(node,port,key,expected)
+                    break
+                except (ssl.SSLCertVerificationError,ConnectionError):
+                    if attempt==11:raise
+                    time.sleep(0.25)
             if not hook.exists():atomic(hook,HOOK_BODY);hook.chmod(0o755)
             command(['systemctl','enable','--now','certbot.timer'])
             state('local_https_verified')

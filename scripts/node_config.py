@@ -26,6 +26,8 @@ def validate_node(node):
     ipaddress.IPv4Address(node['ipv4'])
     if node.get('routing_region','ru' if node['node']=='ru' else 'foreign') not in ('ru','foreign'):
         raise ValueError('routing_region must be ru or foreign')
+    if node.get('warp_pairs','pick') not in ('pick','base','all'):
+        raise ValueError('Invalid WARP transport policy')
     if node.get('server_routing','standard') not in ('standard','ondemand'):
         raise ValueError('Invalid server routing mode')
     if 'country_code' in node:

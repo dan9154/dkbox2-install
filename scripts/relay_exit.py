@@ -39,7 +39,7 @@ def ipv6_addresses():
 
 def inventory():
     node=load_node(required=True);config=json.loads(CONFIG.read_text());catalog=connections.load_catalog(CONFIG.parent)
-    return {'ok':True,'node':node['node'],'ipv4':node['ipv4'],'ipv6':ipv6_addresses(),
+    return {'ok':True,'node':node['node'],'ipv4':node['ipv4'],'ipv6':ipv6_addresses(),'region_default':__import__('warp_region').default(),
             'sources':[{**s,'label':connections.source_label(catalog[s['id']],node)} for s in connections.sources(config,catalog,node)]}
 
 
@@ -118,6 +118,21 @@ def clone(request):
     return result
 
 
+def prune_created_slot(config, forward):
+    # Only remove a new shared listener if that exactly recreates the pre-stage
+    # configuration. Any concurrent edit keeps the shared listener intact.
+    if not forward.get('baseline'):
+        return config
+    import warp_profiles
+    slot=warp_profiles.outbound(forward['choice']['family'])
+    if config['outbounds'].count(slot)!=1:
+        return config
+    candidate=dict(config,outbounds=[o for o in config['outbounds'] if o!=slot])
+    if tx.digest(json.dumps(candidate,sort_keys=True).encode())==forward['baseline']:
+        return candidate
+    return config
+
+
 def withdraw(token):
     if not path(token).exists():
         # A cancellation tombstone prevents delayed prepare from resurrecting
@@ -128,10 +143,19 @@ def withdraw(token):
     original=CONFIG.read_bytes();config=json.loads(original)
     if state.get('forward'):
         from warp_chain_model import owned,detach
+        if state.get('youtube_region')=='RU':
+            import warp_local_reserve
+            family=warp_local_reserve.selected(config,token)
+            if family:
+                config=warp_local_reserve.build(config,token,state['offer']['client'],False,family,guarded=True)
         actual=owned(config,token)
         if actual!=state['forward']['owned']:
             if actual!={'rules':[],'outbounds':[]} or state['forward']['state']!='applying':raise ValueError('Политика ступени изменена вне управления')
-        else:config=detach(config,token,state['forward']['owned'])
+        else:
+            import warp_region
+            config=warp_region.change(config,'stage-'+token,'auto',stage=True)
+            config=detach(config,token,state['forward']['owned'])
+            config=prune_created_slot(config,state['forward'])
     updated=model.withdraw(config,state['offer'])
     state['state']='withdrawing';save(token,state)
     apply(updated,original)
@@ -149,12 +173,37 @@ def configure(request):
     if state.get('forward'):
         if state['forward']['request_hash']!=fingerprint:raise ValueError('Параметры ступени изменились')
         verify(state);state['forward']['state']='ready';save(token,state);return public(token,state)
-    forward.require_healthy(selected)
+    # Scheme 7 must use a verified extra before the first end-to-end probe,
+    # including when the ordinary exit is currently rejected by YouTube.
+    regional=(request.get('youtube_region')=='RU' and request['next'] is None
+              and selected['traffic']=='youtube' and selected['family'] in ('ipv4-only','ipv6-only'))
+    early=False
+    if regional:
+        import warp_reserve_health,warp_slots
+        other='ipv6-only' if selected['family']=='ipv4-only' else 'ipv4-only'
+        early=(warp_reserve_health.regional_inventory().get('regional_extra_ready')
+               and warp_slots.status(other).get('installed'))
+    if not early:
+        forward.require_healthy(selected)
     original=CONFIG.read_bytes()
     via=request.get('via_warp','off')
     candidate,receipt=warp_stage_policy.prepare(json.loads(original),{},'',token,selected,request['next'],request['family'],state['offer'],via_warp=via)
+    if early:
+        import warp_local_reserve
+        tx.run(['systemctl','is-active','--quiet','dkbox2-warp-reserve-health.timer'])
+        candidate=warp_local_reserve.build(candidate,token,state['offer']['client'],True,other,guarded=True)
+        group=next(r for r in warp_reserve_health.groups(candidate)
+                   if r['tag']==warp_local_reserve.reserve.marker('stage-'+token))
+        if not group.get('initial'):
+            forward.require_healthy(selected)
+    if 'region' in request:
+        import warp_region
+        candidate=warp_region.prepare(candidate,'stage-'+token,request['region'],stage=True)
     if request['next'] is not None:forward.require_link({'offer':request['next'],'family':request['family'],'via_warp':via})
     state['forward']={'state':'applying','request_hash':fingerprint,'choice':selected,'via_warp':via,'owned':forward.owned(candidate,token)}
+    if request.get('youtube_region')=='RU':
+        state['youtube_region']='RU'
+        state['forward']['baseline']=tx.digest(json.dumps(json.loads(original),sort_keys=True).encode())
     save(token,state)
     apply(candidate,original)
     verify(state);state['forward']['state']='ready';save(token,state)
@@ -183,7 +232,9 @@ def warp_action(request):
         import warp_reserve
         config=json.loads(CONFIG.read_bytes());profile='stage-'+token
         choice=state['forward']['choice']
-        return {'ok':True,'choice':choice,'reserve':warp_reserve.enabled(config,profile),
+        import warp_region
+        import warp_region_pool
+        return {'ok':True,'region_observed':warp_region_pool.status(config,profile),'region':warp_region.current(config,profile),'region_default':state.get('youtube_region'),'choice':choice,'reserve':warp_reserve.enabled(config,profile),
                 'channel':warp_reserve.channel_status(config,profile,choice,state['forward'].get('via_warp'))}
     if __import__('warp_reserve').enabled(json.loads(CONFIG.read_bytes()),'stage-'+token):raise ValueError('Сначала отключите резерв ступени')
     selected=forward.choice(request['choice']);original=CONFIG.read_bytes();config=json.loads(original)
@@ -228,14 +279,19 @@ def local_reserve_action(request):
     token=model.operation(request['operation']);state=reconcile_forward(token,read(token))
     if state['state']!='committed' or not state.get('forward'):raise ValueError('Нужна принятая ступень')
     verify(state);raw=CONFIG.read_bytes();config=json.loads(raw)
+    guarded=(state.get('youtube_region')=='RU' and state['forward']['choice']['traffic']=='youtube'
+             and {request['family'],state['forward']['choice']['family']}=={'ipv4-only','ipv6-only'})
     if request['enabled']:
         if 'api' not in config:
             import socket
             with socket.socket() as sock:sock.bind(('127.0.0.1',10095))
         tx.run(['systemctl','is-active','--quiet','dkbox2-warp-reserve-health.timer'])
         warp_chain_model.require_healthy(state['forward']['choice'])
-        warp_chain_model.require_healthy({'traffic':'youtube','family':request['family']})
-    candidate=warp_local_reserve.build(config,token,state['offer']['client'],request['enabled'],request['family'])
+        if guarded:
+            import warp_slots
+            if not warp_slots.status(request['family']).get('installed'):raise ValueError('Второй выход WARP не установлен')
+        else:warp_chain_model.require_healthy({'traffic':'youtube','family':request['family']})
+    candidate=warp_local_reserve.build(config,token,state['offer']['client'],request['enabled'],request['family'],guarded=guarded)
     expected=tx.digest(raw)
     if request['action']=='local-reserve-plan':
         import tempfile
@@ -281,6 +337,13 @@ def handle(request):
     action=request.get('action')
     expected={'inventory':{'action'},'prepare':{'action','operation','entry','source','ipv6'},'configure':{'action','operation','choice','next','family'},'offer':{'action','operation'},'accept':{'action','operation'},'status':{'action','operation'},'withdraw':{'action','operation'}}
     expected.update({'warp-status':{'action','operation'},'warp-plan':{'action','operation','choice'},'warp-set':{'action','operation','choice','expected'}})
+    expected['region-plan']={'action','operation','region'}
+    expected['region-set']={'action','operation','region','expected'}
+    if action=='configure' and 'region' in request:
+        import warp_region
+        warp_region.validate(request['region'])
+        if request['next'] is not None or 'youtube_region' in request:raise ValueError('Нужна конечная ступень')
+        expected[action].add('region')
     expected['warp-check']={'action','operation'}
     expected['reserve-plan']={'action','operation','enabled'}
     expected['reserve-set']={'action','operation','enabled','expected'}
@@ -290,6 +353,10 @@ def handle(request):
     expected['warp-reserved-set']={'action','operation','choice','family','expected'}
     expected['clone']={'action','operation','entry','uuid'}
     expected['clone-plan']={'action','uuid'}
+    if action=='configure' and 'youtube_region' in request:
+        if request['youtube_region']!='RU' or request['next'] is not None or request['choice'].get('traffic')!='youtube':
+            raise ValueError('Регион доступен только на выходе YouTube')
+        expected[action]=expected[action]|{'youtube_region'}
     if action=='configure' and 'via_warp' in request:expected[action]=expected[action]|{'via_warp'}
     if action not in expected or set(request)!=expected[action]:raise ValueError('Unsupported relay request')
     with locked():
@@ -299,9 +366,38 @@ def handle(request):
         if action=='prepare':return prepare(request)
         if action=='clone':return clone(request)
         if action=='configure':return configure(request)
+        if action in ('region-plan','region-set'):
+            import warp_region,tempfile
+            state=reconcile_forward(token,read(token))
+            if state['state']!='committed' or not state.get('forward'):raise ValueError('Нужна принятая ступень')
+            verify(state)
+            raw=CONFIG.read_bytes();config=json.loads(raw)
+            value=warp_region.validate(request['region'])
+            expected=tx.digest(raw+token.encode()+value.encode())
+            if action=='region-set' and request['expected']!=expected:raise ValueError('Повторите предпросмотр региона')
+            candidate=warp_region.prepare(config,'stage-'+token,value,stage=True)
+            if action=='region-plan':
+                with tempfile.TemporaryDirectory() as name:
+                    path=Path(name)/'candidate.json';path.write_text(json.dumps(candidate));tx.validate('xray',path)
+                return dict(ok=True,changed=config!=candidate,expected=expected)
+            if config==candidate:return dict(ok=True,changed=False)
+            return dict(ok=True,transaction=apply(candidate,raw))
         if action=='warp-check':
             import warp_chain_model
-            status=warp_action({'action':'warp-status','operation':token});warp_chain_model.require_healthy(status['choice']);return {'ok':True}
+            status=warp_action({'action':'warp-status','operation':token})
+            if status.get('region_default')=='RU' and status.get('reserve'):
+                import warp_region_pool as pool,warp_reserve as reserve,warp_reserve_health as health
+                cfg=json.loads(CONFIG.read_bytes())
+                group=reserve.marker('stage-'+token)
+                tag=reserve.selected_tag(health.api(cfg),group)
+                if tag:
+                    for port,out in pool.attached(cfg,group).items():
+                        if out['tag']==tag:
+                            if port not in pool.discover() or not pool.probe(port).get('ok'):
+                                raise ValueError('Выбранный выход YouTube не прошёл проверку')
+                            return {'ok':True}
+            warp_chain_model.require_healthy(status['choice'])
+            return {'ok':True}
         if action in ('reserve-plan','reserve-set'):return reserve_action(request)
         if action in ('local-reserve-plan','local-reserve-set'):return local_reserve_action(request)
         if action in ('warp-reserved-plan','warp-reserved-set'):return reserved_warp_action(request)

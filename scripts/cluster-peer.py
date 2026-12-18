@@ -14,9 +14,50 @@ from cluster_menu import settings, local
 def main(purpose,sender):
     if os.geteuid()!=0 or purpose not in ('replica','console','handover') or not re.fullmatch('[a-z][a-z0-9-]{0,20}',sender):raise ValueError('Denied')
     original=os.environ.get('SSH_ORIGINAL_COMMAND')
-    if original not in (purpose,purpose+'-check'):raise ValueError('Denied')
-    c=settings();s=local(c,'status')
+    dns_vote=purpose=='handover' and original=='handover-dns-vote'
+    orbit_info=purpose=='handover' and original in ('handover-orbit-info','handover-orbit-roster')
+    recovery=purpose=='handover' and original=='handover-orbit-recovery'
+    parent=purpose=='handover' and original=='handover-orbit-parent'
+    election=purpose=='handover' and original=='handover-coordinator'
+    candidate=purpose=='handover' and original=='handover-candidate-key'
+    if not candidate and not election and not parent and not recovery and not orbit_info and not dns_vote and original not in (purpose,purpose+'-check'):raise ValueError('Denied')
+    c=settings()
+    if election:
+        if sys.stdin.isatty() or sys.stdout.isatty():raise ValueError('Terminal denied')
+        from cluster_election import rpc
+        raw=sys.stdin.buffer.read(8193)
+        if len(raw)>8192:raise ValueError('Oversize')
+        print(json.dumps(dict(node=c['node'],result=rpc(c,sender,json.loads(raw)))))
+        return 0
+    s=local(c,'status')
     if sender not in s['state']['members']:raise ValueError('Unknown peer')
+    if candidate:
+        from cluster_election import enabled
+        from management_jobs import nodes
+        from candidate_peer import offer
+        if not enabled(c) or s['frozen'] or sys.stdin.isatty() or sys.stdout.isatty():raise ValueError('Denied')
+        print(json.dumps({'existing':True} if sender in nodes() else offer(c,sender)))
+        return 0
+    if parent:
+        from orbit_parent import serve
+        serve(c,sender)
+        return 0
+    if recovery:
+        if s['frozen']:raise ValueError('Denied')
+        from orbit_recovery import serve
+        serve(c,sender)
+        return 0
+    if orbit_info:
+        if s['frozen'] or sys.stdout.isatty():raise ValueError('Denied')
+        from orbit_authority import offer,roster
+        if original=='handover-orbit-roster':
+            if s['state']['primary']!=c['node']:raise ValueError('Not primary')
+            print(json.dumps(roster(s['state'])));return 0
+        print(json.dumps(offer(c['node'])));return 0
+    if dns_vote:
+        from subscription_quorum import serve
+        serve(sender,c,s['state'],sys.stdin)
+        return 0
     if original==purpose+'-check':
         # Authenticate the future role's bounded key without granting that role
         # early, entering a shell, changing a replica or requiring a terminal.
@@ -27,6 +68,11 @@ def main(purpose,sender):
         serve(sender);return 0
     if purpose=='replica':
         if sender!=s['state']['primary']:raise ValueError('Not coordinator')
+        from cluster_election import enabled,tx
+        if enabled(c):
+            with tx(c) as (_,state,log,frozen,_bundle):
+                if frozen or state!=s['state'] or log['vote'] or not log['holds']:
+                    raise ValueError('Replica publisher fenced')
         return subprocess.run([c['binary'],'-db',c['database'],'-sender',sender,'receive']).returncode
     if s['frozen'] or c['node']!=s['state']['primary'] or not sys.stdin.isatty() or not sys.stdout.isatty():raise ValueError('Console unavailable')
     # Existing native management handlers operate on the coordinator, not on the

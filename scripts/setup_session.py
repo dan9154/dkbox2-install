@@ -38,6 +38,9 @@ STAGE_NAMES={
  'configure-fresh-torrserver.py':'Отдельный TorrServer',
  'configure-fresh-website.py':'Отдельный обычный сайт',
  'install-cluster.py':'Подготовленный кластер управления',
+ 'subscription_dns_bootstrap.py':'Проверка реплик и резервирование DNS подписок',
+ 'cluster_election.py':'Подготовка автоматической смены координатора',
+ 'orbit_authority.py':'Независимый DNS подписок',
  'subscription_https.py':'Общий HTTPS подписок',
 }
 STATES={'pending':'Ожидает','running':'Выполняется','complete':'Выполнено','failed':'Ошибка',

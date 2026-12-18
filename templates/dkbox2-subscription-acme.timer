@@ -1,0 +1,8 @@
+[Unit]
+Description=Check for pending DKBOX subscription certificates
+[Timer]
+OnBootSec=60s
+OnUnitInactiveSec=60s
+RandomizedDelaySec=3s
+[Install]
+WantedBy=timers.target

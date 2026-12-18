@@ -76,7 +76,7 @@ def review(ui,values,node,args,apply):
     text='\n'.join(k+': '+v for k,v in model.summary(node,args))
     text+='\n\n'+model.dns_summary(values)
     text+='\n\nЭтапы:\n'+'\n'.join(str(i+1)+'. '+s['label'] for i,s in enumerate(stages))
-    text+='\n\nСуществующие ноды и подписки не меняются. '+('Будет применён подготовленный локальный план кластера. Общее DNS-переключение — отдельный этап.' if '--cluster-plan' in args else 'Новая нода ещё не присоединена к управлению.')
+    text+='\n\nСуществующие ноды и подписки не меняются. '+('Включены проверка реплик, переключение DNS и возврат.' if '--subscription-failover-plan' in args else 'Будет применён подготовленный локальный план кластера. Общее DNS-переключение — отдельный этап.' if '--cluster-plan' in args else 'Новая нода ещё не присоединена к управлению.')
     ui.message('План установки',text)
     while True:
         actions=[('back','← Изменить настройки'),('dns','Проверить DNS-записи'),('plan','Посмотреть план ещё раз')]

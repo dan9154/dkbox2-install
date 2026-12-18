@@ -74,26 +74,36 @@ def local_transaction(state):
     return matches[0] if matches else None
 
 
+def usable_auto(slot):
+    state=slot.get('selection') or {}
+    family=state.get('selected')
+    return bool(slot.get('healthy') and not slot.get('stale') and slot.get('transport')=='selector'
+                and state.get('applied') and family in ('ipv4-only','ipv6-only')
+                and state.get('sources_ok',{}).get(family) is True)
+
+
 def warp_inventory(catalog,node):
     import warp_slots
-    available=[]
+    available=[];installed=[]
     for family in ('ipv4-only','ipv6-only','auto'):
         try:
             slot=warp_slots.status(family)
+            if slot.get('installed'):installed.append(family)
             if not slot.get('healthy'):continue
-            if family=='auto' and not __import__('warp_slot_model').redundant(slot):continue
+            if family=='auto' and not usable_auto(slot):continue
             available.append(family)
         except (OSError,ValueError,KeyError,TypeError,IndexError):
             continue
     tests=[]
     for profile in catalog.values():
         test=profile.get('warp_test') or {}
-        if not test:continue
+        if not test or profile.get('managed_route',{}).get('chain'):continue
         exit=test.get('exit')
         if not exit and profile.get('cascade')=='ru-de-ip4' and node['node']=='ru':exit='de'
         if exit:tests.append([exit,test.get('mode')])
     legacy=[key for key,p in catalog.items() if p.get('cascade') and not p.get('managed_route') and not p.get('warp_test')]
-    return {'slots':available,'tests':tests,'legacy':legacy,'country':node.get('country_code')}
+    import warp_reserve_health
+    return {'matrix_version':3,'installed':installed,**warp_reserve_health.regional_inventory(),'warp_pairs':node.get('warp_pairs','pick'),'slots':available,'tests':tests,'legacy':legacy,'country':node.get('country_code')}
 
 
 def inventory():
@@ -146,13 +156,27 @@ def create(request):
         spec={k:request[k] for k in ('entry','name','source','warp','warp_template')}
         spec['hops']=[{'node':offer['exit'],'family':h['family'],'source':request['warp_template']['source'],
                        'ipv6':offer.get('ipv6') if h['family']=='v6' else None,**({'via_warp':h['via_warp']} if 'via_warp' in h else {})}]
-        profile.update(warp_test=match(spec),experimental=True)
+        metadata=match(spec)
+        def signature(data):
+            return 'mlkem' if data.get('encryption','none')!='none' else data.get('transport','raw')
+        if request['warp_template'].get('pair',['xhttp','xhttp'])!=[signature(catalog[source]),signature(offer['profile'])]:
+            raise ValueError('Транспорты WARP изменились, повторите предпросмотр')
+        profile.update(warp_test=metadata,experimental=True)
         if h.get('via_warp')=='auto':
             import warp_slot_model
             relay=next(o for o in candidate['outbounds'] if o['tag']==profile['managed_route']['chain']['owned_outbounds'][0])
             dest=relay['settings']['vnext'][0]
-            warp_slot_model.check_redundant_link(dest['address'],dest['port'])
-            for family in ('ipv4-only','ipv6-only'):warp_slot_model.probe_relay(relay,family)
+            import warp_slots
+            slot=warp_slots.status('auto')
+            if not usable_auto(slot):raise ValueError('Нет проверенного выхода AUTO')
+            for family,ok in slot['selection']['sources_ok'].items():
+                if ok and family in ('ipv4-only','ipv6-only'):
+                    warp_slot_model.check_link(family,dest['address'],dest['port'])
+                    warp_slot_model.probe_relay(relay,family)
+        elif h.get('via_warp')=='ipv6-only':
+            import warp_slot_model
+            relay=next(o for o in candidate['outbounds'] if o['tag']==profile['managed_route']['chain']['owned_outbounds'][0])
+            warp_slot_model.probe_relay(relay,'ipv6-only')
     profile['managed_route']['chain']['operation'] = token
     folder(token).mkdir(mode=0o700)
     state = {'operation': token, 'intent': 'create', 'name': name, 'entry': node['node'],

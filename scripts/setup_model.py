@@ -80,11 +80,9 @@ def steps(values):
         field('ipv4', 'Публичный IPv4 VPS', v.get('_ipv4', ''), help='Адрес этой новой VPS, не домашнего роутера.'),
         field('country_code','Страна и флаг','AUTO',help='AUTO — определить по публичному IP (country.is). Можно исправить кодом RU, PL, DE и т. д.; ZZ — неизвестно. Это не меняет правила маршрутизации.'),
         field('region', 'Маршрутизация', 'foreign', [('foreign','Зарубежная нода'),('ru','Российская нода')]),
-        field('role', 'Роль после установки', 'secondary', [('secondary','Дополнительная нода'),('primary','Первая главная нода')],
-            'Для замены главной сначала установите дополнительную. Перенос роли — после проверки, без второго независимого центра.'),
+        field('role', 'Инфраструктура DKBOX', 'secondary', [('primary','Создать новую инфраструктуру'),('secondary','Присоединиться к существующей')],
+            'Первая нода запускается самостоятельно. Для подключения к существующей схеме нужен проверенный план или отдельная привязка после установки.'),
         field('owner', 'Имя владельца', help='Русское имя преобразуется в латинский логин автоматически.')]
-    if v.get('role', 'secondary') == 'secondary':
-        identity.append(field('primary_name', 'Служебное имя текущей главной', help='Посмотрите его в меню текущей ноды. Присоединение выполняется отдельно после установки.'))
     services = [field('lampac','Доступ к Lampac','closed',[('closed','Закрытый, по личным кодам'),('open','Открытый сайт без медиамодулей')],
         'Lampac используется базовой установкой. Старые серверы и их коды не изменяются.')]
     if closed:
@@ -93,8 +91,12 @@ def steps(values):
              ('sync','Синхронизация'),('timecode','Позиция просмотра'),('tracks','Дорожки'),('transcoding','Перекодирование'),('weblog','Веб-журнал')],
              'Метаданные включены всегда. Выберите нужное; перекодирование требует ресурсов.',multiple=True)]
     services += [field('dns','Собственный DNS: OxiDNS / DoH / DoT','yes',YES),
-        field('warp','Установить WARP','yes',YES,'Устанавливается отдельно. Трафик пользователей автоматически в WARP не направляется.'),
+        field('warp','Установить WARP','yes',YES,'Для новых каскадов доступны схемы 1–7. Пользователи сохраняют свои назначения.'),
         field('standalone_ts','Отдельный TorrServer','no',YES),field('telegram','Telegram-прокси','no',YES)]
+    if v.get('warp','yes')=='yes':
+        services.append(field('warp_pairs','WARP при добавлении ноды','pick',
+            [('pick','Предложить выбор транспортов'),('base','Одинаковые + две смешанные пары'),('all','Все сочетания')],
+            'Схема 7 предпочитает регион RU для YouTube. Создание только после просмотра и подтверждения.'))
     domains = [field('site_zone','Корневой домен сайтов'),field('vpn_zone','Корневой домен подключений',v.get('site_zone','')),
         field('site','Имя Lampac и TLS-маскировки',derived(v,'site')),
         field('address','Имя подключения и подписки',derived(v,'address')),
@@ -114,9 +116,9 @@ def steps(values):
         field('system_dns','DNS операционной системы','own' if own else 'keep',modes,
             'Сейчас: '+v.get('_system_dns','не прочитан')+'. Свой DNS: ОС → OxiDNS на этой VPS.'),
         field('xray_dns','DNS серверного Xray','own' if own else 'public',modes),
-        field('server_routing','Проверка IP назначения на сервере','standard',
-              [('standard','Обычная · IPIfNonMatch'),('ondemand','Расширенная · IPOnDemand (эксперимент)')],
-              'Расширенная проверяет IP через DNS. Возможны задержки и блокировка смешанных адресов.'),
+        field('server_routing','Проверка IP назначения на сервере','ondemand',
+              [('standard','Обычная · IPIfNonMatch'),('ondemand','IPOnDemand · защита при отказе DNS')],
+              'IPOnDemand проверяет адрес через DNS. Без ответа общий выход закрыт. Явные доменные правила сохраняются.'),
         field('client_dns','DNS VPN-клиента владельца','own' if own else 'public',modes,
             'Персональный DNS выдаётся владельцу. Публичный резерв сохраняется.')]
     if v.get('xray_dns','own' if own else 'public')!='keep':
@@ -140,9 +142,30 @@ def steps(values):
         extra=[field('cluster_plan','Приватный файл плана на этой VPS'),
             field('common_https','Подготовить общий HTTPS подписок','no',YES)]
         if v.get('common_https') == 'yes':
-            extra += [field('subscription_address','Общий нейтральный адрес подписок'),
-                field('subscription_credentials','Приватный файл Certbot Cloudflare',help='Файл INI с правами 0600. На VPS нужен модуль Certbot dns-cloudflare; DNS-переключение здесь не выполняется.')]
+            extra.append(field('subscription_address','Общий нейтральный адрес подписок'))
+            extra.append(field('subscription_origin','Домен исходных ссылок на странице',v.get('address') or derived(v,'address')))
+            extra.append(field('orbit_authority','Как настроить общий адрес подписок','manual',[
+                ('manual','Вручную у любого DNS-провайдера, без токена'),
+                ('no','Обычный HTTPS'),('yes','Создать свободную зону в Cloudflare на первой ноде'),('join','Добавить в действующую зону')],
+                'Для независимой зоны нужны 2–7 участников и свободные UDP и TCP 53. Для ручного режима выберите его на всех нодах. Записи A, AAAA и NS покажет пункт 7 управления схемой. Файл INI требуется только для варианта с API Cloudflare. Сертификаты выпускаются после подтверждения состава.'))
+            if v.get('orbit_authority','manual') in ('manual','join','yes'):
+                extra.append(field('coordinator_auto','Автоматическая смена координатора','no',YES,
+                    'Для двух нод передача ручная, обе должны быть на связи. Для 3–7 нод добавляются ограниченные ключи. Для записи нужно большинство, ручной перенос отключается.'))
+            if v.get('orbit_authority','manual') not in ('manual','join'):
+                extra.append(field('subscription_credentials','Приватный файл Certbot Cloudflare',help='Файл INI с правами 0600.'))
+            if v.get('orbit_authority','manual') not in ('manual','yes','join'):
+                extra.append(field('dns_quorum','Голосование нод за переключение DNS','no',YES,
+                    'Требуется план этой ноды с адресами всех реплик. Решение принимает большинство.'))
+                if v.get('dns_quorum')=='yes':
+                    extra.append(field('failover_plan','Приватный план голосования этой ноды'))
+        else:
+            extra.append(field('failover','Следить за репликами и переключать DNS','no',YES,
+                'Только на отдельном наблюдателе. Нужны готовые реплики HTTPS и свободное имя.'))
+            if v.get('failover')=='yes':
+                extra.append(field('failover_plan','Приватный план переключения и возврата DNS'))
         pages.append(('Подготовленное управление',extra))
+    elif v.get('role','secondary')=='secondary':
+        pages[-1][1].append(field('primary_name','Имя действующего координатора',help='Без плана доверие между нодами настраивается отдельно.'))
     return pages
 
 
@@ -191,8 +214,8 @@ def validate_field(f, value):
         from xray_dns_policy import candidate
         try:candidate({},'public',value.split(),2000)
         except ValueError:raise ValueError('Выберите минимум два разных провайдера DoH из предложенного списка') from None
-    if f.key == 'subscription_address':return hostname(value)
-    if f.key in ('cluster_plan','subscription_credentials'):
+    if f.key in ('subscription_address','subscription_origin'):return hostname(value)
+    if f.key in ('cluster_plan','subscription_credentials','failover_plan'):
         p=Path(value).expanduser().resolve()
         if not p.is_file():raise ValueError('Не найден подготовленный приватный файл на этой VPS')
         if p.stat().st_mode & 0o077:raise ValueError('Приватный файл должен иметь права 0600')
@@ -213,9 +236,11 @@ def configuration(values):
     node={'node':ident,'owner':owner,'ipv4':v['ipv4'],'routing_region':v['region'],
         'site':v['site'],'address':v['address'],'own_zones':list(dict.fromkeys([v['site_zone'],v['vpn_zone']])),
         'xray_version':v['version']}
-    if v['server_routing']=='ondemand':node['server_routing']='ondemand'
+    node['server_routing']=v['server_routing']
+    if v['warp']=='yes':node['warp_pairs']=v['warp_pairs']
     code=v.get('_detected_country','') if v['country_code']=='AUTO' else v['country_code']
     node['country_code']=code or 'ZZ'
+    if v.get('cluster')=='prepared' and v['role']=='secondary':v['primary_name']='@plan'
     if v['role']=='secondary' and ident==v['primary_name']: raise ValueError('Имя новой ноды совпало с главной. Измените название новой ноды.')
     if v['dns']=='yes':node['dns_host']=v['dns_host']
     if v['standalone_ts']=='yes':node['torrserver_site']=v['torrserver_site']
@@ -227,6 +252,10 @@ def configuration(values):
             'articles':[{'title':v['web_heading'],'text':v['web_text']}]})
     if v.get('cluster')=='prepared' and v.get('common_https')=='yes':
         node['subscription_address']=v['subscription_address']
+        node['subscription_origin']=v['subscription_origin']
+        if not any(v['subscription_origin'].endswith('.'+z) or v['subscription_origin']==z for z in node['own_zones']):
+            raise ValueError('Домен исходных ссылок вне своих зон')
+        if not node.get('cover_website') and v['lampac'] in ('open','closed'):node['subscription_lampac_redirect']=True
         if node.get('cover_website'):node['subscription_website']=dict(node['cover_website'])
     validate_node(node)
     closed=v['lampac']=='closed'
@@ -240,7 +269,16 @@ def configuration(values):
         '--client-dns-providers',*v['client_providers'].split()]
     if v.get('cluster')=='prepared':
         args+=['--cluster-plan',v['cluster_plan']]
-        if v.get('common_https')=='yes':args+=['--subscription-https-credentials',v['subscription_credentials']]
+        if v.get('common_https')=='yes' and v.get('orbit_authority') not in ('manual','join'):args+=['--subscription-https-credentials',v['subscription_credentials']]
+        delegated=v.get('common_https')=='yes' and v.get('orbit_authority') in ('manual','yes','join')
+        if delegated:args.append({'manual':'--orbit-manual','join':'--orbit-join','yes':'--orbit-authority'}[v['orbit_authority']])
+        voting=not delegated and v.get('common_https')=='yes' and v.get('dns_quorum')=='yes'
+        if delegated and v.get('coordinator_auto')=='yes':args.append('--coordinator-auto')
+        if voting or (v.get('common_https')!='yes' and v.get('failover')=='yes'):
+            from subscription_dns_bootstrap import observer_plan
+            c=observer_plan(Path(v['failover_plan']),node)
+            if voting and not c.get('quorum'):raise ValueError('Требуется план голосования')
+            args+=['--subscription-failover-plan',v['failover_plan']]
     return node,args
 
 
@@ -248,16 +286,31 @@ def summary(node,args):
     role=args[args.index('--role')+1]
     from node_identity import flag
     rows=[('Нода',flag(node.get('country_code',''))+' '+node['node']),('Страна',node.get('country_code','не определена')),('Владелец',node['owner']),('IPv4',node['ipv4']),
-        ('Роль','Первая главная' if role=='primary' else 'Дополнительная; присоединение отдельно'),
+        ('Инфраструктура','Новая' if role=='primary' else 'Существующая · требуется подтверждение подключения'),
         ('Lampac / SNI',node['site']),('Подключение / подписка',node['address']),
         ('Корень адреса подключения','Обычный сайт' if node.get('cover_website') else 'Lampac')]
     for key,label in [('dns_host','DoH / DoT'),('torrserver_site','TorrServer'),('telegram_site','Сайт Telegram'),('telegram_address','Telegram')]:
         if node.get(key):rows.append((label,node[key]))
     for key,label in [('--dns','Свой DNS'),('--warp','WARP'),('--torrserver','Встроенный TS'),('--standalone-torrserver','Отдельный TS'),('--telegram','Telegram-прокси')]:
         rows.append((label,'Установить' if args[args.index(key)+1]=='yes' else 'Не устанавливать'))
-    rows.append(('Проверка IP сервера','IPOnDemand · эксперимент' if node.get('server_routing')=='ondemand' else 'IPIfNonMatch'))
+    if node.get('warp_pairs'):
+        rows.append(('Каскады WARP · 1–7',{'pick':'Выбор в меню','base':'Базовые пары','all':'Все сочетания'}[node['warp_pairs']]+' · после подтверждения'))
+    rows.append(('Проверка IP сервера','IPOnDemand · защита DNS' if node.get('server_routing')=='ondemand' else 'IPIfNonMatch'))
     rows += [('Xray',node['xray_version']),('После установки','Внешние проверки и новый вход SSH: до 60 минут после установки, в пределах общего срока 2 часа; иначе новые сервисы остановятся')]
-    if '--cluster-plan' in args:rows.append(('Кластер','Подготовленный план; DNS-переключение отдельно'))
+    if '--subscription-failover-plan' in args:
+        import json
+        c=json.loads(Path(args[args.index('--subscription-failover-plan')+1]).read_text())
+        if c.get('quorum'):
+            count=len(c['endpoints'])
+            rows.append(('Голоса за смену DNS',f'{count//2+1} из {count}'))
+        rows.append(('Автовозврат DNS',c['hostname']+' · '+' → '.join(e['node'] for e in c['endpoints'])))
+    elif '--cluster-plan' in args and not any(opt.startswith('--orbit-') for opt in args):rows.append(('Кластер','Подготовленный план; DNS-переключение отдельно'))
+    if '--orbit-join' in args:rows.append(('Независимый DNS подписок','Подключение после подтверждения состава кластера'))
+    if '--orbit-authority' in args:rows.append(('Независимый DNS подписок','Создать NS в Cloudflare после готовности всех участников'))
+    if '--orbit-manual' in args:rows.append(('Независимый DNS подписок','Вручную без токена · записи в пункте 7 управления схемой'))
+    if '--orbit-authority' in args or '--orbit-join' in args or '--orbit-manual' in args:
+        rows.append(('При отказе источника','Последняя подтверждённая подписка, восстановление копий большинством'))
+        rows.append(('Архив управления','Зашифрованные части на нодах. Запись пользователей остаётся на координаторе'))
     if node.get('subscription_address'):rows.append(('Общий HTTPS подписок',node['subscription_address']))
     return rows
 

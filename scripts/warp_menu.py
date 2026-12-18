@@ -5,6 +5,30 @@ TRAFFIC={'off':'Отключить WARP — вернуть обычный мар
          'youtube':'Только YouTube через WARP',
          'all':'Весь разрешённый трафик через WARP'}
 
+def region_label(value,default=None):
+ if value=='auto':return 'по схеме · '+default if default else 'авто, без предпочтения'
+ return value[-2:]+' · '+('YouTube' if value.startswith('youtube-') else 'весь WARP')
+
+def region_choice(ui,mode,current='auto',default=None,suggest='auto'):
+ ui.print('Сравниваем IPv4, IPv6 и доступные дополнительные выходы для YouTube. Если нужной страны нет, используется исправный выход. Геолокация других сайтов может отличаться.')
+ ui.print('Сейчас: '+region_label(current,default))
+ options=[{'id':'auto','label':'Вернуть настройки схемы'+(' · '+default if default else '')},
+          {'id':'RU','label':'🇷🇺 Россия'},{'id':'DE','label':'🇩🇪 Германия'},{'id':'other','label':'Другая страна по коду'}]
+ if suggest!='auto':options.insert(0,{'id':'inherit','label':'Настройка ноды · '+region_label(suggest)})
+ code=ui.select_items('Предпочтительный регион YouTube',options)
+ if code=='inherit':return suggest
+ if not code or code=='auto':return code
+ if code=='other':
+  import re
+  code=ui.prompt('Код страны, например FI или PL (0 — назад): ').strip().upper()
+  if not re.fullmatch('[A-Z]{2}',code):
+   if code!='0':ui.print('Нужны две латинские буквы.')
+   return None
+ scope='youtube'
+ if mode=='all':
+  scope=ui.select_items('Какой трафик пойдёт через выбранный выход?',[{'id':'youtube','label':'Только YouTube'},{'id':'all','label':'Весь разрешённый трафик WARP этого профиля'}])
+ return scope+'-'+code if scope else None
+
 def check(ui,node):
  result=ui.read_payload('warp-health',node=node)
  if result:
@@ -140,7 +164,7 @@ def view(ui,node=None):
    if s.get('stale'):ui.print('⚠ Данные наблюдения устарели. Выполните проверку.')
   else:ui.print('На этой ноде выход WARP ещё не установлен.')
   ui.print('Для включения: выберите подключение, затем трафик.')
-  ui.menu('1. 🔀 Выбрать подключение и настроить WARP\n2. 🩺 Проверить WARP и узнать выходной IP\n3. 📌 Где назначен WARP / отключить\n4. 🌐 Режим: IPv4 / IPv6 / AUTO\n5. 📋 История соединения с Cloudflare\n6. ⚙️ Дополнительные настройки\n7. 🌐 Отдельные выходы IPv4 / IPv6 / AUTO\n8. 🔎 DNS WARP и резервы\n9. 📦 Установить WARP на эту ноду\n0. Назад · M. Главное меню')
+  ui.menu('1. 🔀 Выбрать подключение и настроить WARP\n2. 🩺 Проверить WARP и узнать выходной IP\n3. 📌 Где назначен WARP / отключить\n4. 🌐 Режим: IPv4 / IPv6 / AUTO\n5. 📋 История соединения с Cloudflare\n6. ⚙️ Дополнительные настройки\n7. 🌐 Отдельные выходы IPv4 / IPv6 / AUTO\n8. 🔎 DNS WARP и резервы\n9. 📦 Установить WARP на эту ноду\n10. 🌍 Регион YouTube для новых назначений\n11. ▶ Проверки YouTube по выходам WARP\n0. Назад · M. Главное меню')
   choice=ui.prompt()
   if choice=='0':return
   if choice=='1':profiles(ui,node)
@@ -152,6 +176,24 @@ def view(ui,node=None):
   elif choice=='7':slots(ui,node)
   elif choice=='8':dns(ui,node)
   elif choice=='9':install(ui,node)
+  elif choice=='11':
+   data=ui.read_payload('warp-region-report',node=node)
+   if not data:continue
+   ui.title('▶ YouTube · проверки выходов WARP')
+   if data.get('search'):
+    ui.print('Поиск RU · '+data['search'])
+    if data.get('retry_seconds'):ui.print('Следующая попытка не раньше чем через '+str((data['retry_seconds']+59)//60)+' мин')
+   for r in data['checks']:
+    ui.print(r['name']+' · '+r.get('country','—')+' · '+r['status']+(' · '+str(r['age'])+' с назад' if 'age' in r else ''))
+   ui.print('Проверяем доступность ролика и комментариев. Выбранный маршрут смотрите в карточке каскада.')
+   ui.prompt('Enter — назад: ')
+  elif choice=='10':
+   p=ui.read_payload('warp-region-default',node=node)
+   if not p:continue
+   ui.print('Только новые назначения WARP. Существующие профили не меняются. Схема 7 всегда предпочитает RU.')
+   value=region_choice(ui,'youtube',p['region'])
+   if value and value!=p['region']:
+    ui.rpc('warp-region-default-set',{'region':value,'previous':p['region']},node=node,mutation=True)
 
 def profiles(ui,node=None,active_only=False,profile=None):
  MODES=TRAFFIC
@@ -176,6 +218,7 @@ def profiles(ui,node=None,active_only=False,profile=None):
    ui.print('⚠ '+row['reason']);ui.prompt('Enter — назад: ');continue
   ui.title(row['label']);ui.print('Сейчас: '+('WARP выключен' if row['mode']=='off' else MODES[row['mode']]));ui.print('Учётных записей: '+str(row['accounts']))
   families={'node':'как у ноды','ipv4-only':'свой IPv4','ipv6-only':'свой IPv6','auto':'свой AUTO'}
+  if row.get('region','auto')!='auto':ui.print('Регион · '+region_label(row['region']))
   if row['mode']!='off':ui.print('Соединение с Cloudflare: '+families.get(row.get('family','node'),'неизвестно'))
   ui.print('Меняется трафик только этого профиля на выбранной ноде. Можно наследовать режим ноды или выбрать независимый выход.')
   ui.print('WARP на выходной ноде каскада этим действием не включается.')
@@ -186,6 +229,11 @@ def profiles(ui,node=None,active_only=False,profile=None):
    family=ui.select_items('Соединение с Cloudflare для этого профиля',[{'id':'node','label':'Как у ноды — общий туннель'},{'id':'ipv4-only','label':'Свой режим: IPv4'},{'id':'ipv6-only','label':'Свой режим: IPv6'},{'id':'auto','label':'Свой режим: AUTO'}])
    if family is None:return
   params={'profile':selected,'mode':mode,**({'family':family} if family!='node' else {})}
+  if mode!='off' and 'region' in row:
+   region=region_choice(ui,mode,row['region'],suggest=data.get('region_default','auto'))
+   if not region:continue
+   params['region']=region
+   ui.print('Регион: '+region_label(region))
   p=ui.read_payload('warp-profiles-plan',params,node=node)
   if not p:continue
   ui.print(p['scope'])
@@ -298,7 +346,7 @@ def install(ui,node=None):
  ui.title('📦 Установка WARP')
  if p['installed']:
   ui.print('Общий WARP уже установлен: ключи и настройки сохраняются. Будут добавлены только отсутствующие выходы; существующие проверяются без переустановки.')
- ui.print('Установка: общий WARP, отдельный IPv4, IPv6 при наличии маршрута и AUTO с проверкой YouTube. Для новых выходов создаются регистрации Cloudflare; включается фоновая проверка и восстановление. VPN, маршруты системы и назначения пользователей не меняются.')
+ ui.print('Установка: общий WARP, отдельный IPv4, IPv6 при наличии маршрута и AUTO с проверкой YouTube. На зарубежной ноде поиск RU использует отдельный выход. Для новых выходов создаются регистрации Cloudflare; включается фоновая проверка и восстановление. VPN, маршруты системы и назначения пользователей не меняются.')
  ui.print('При наличии обоих выходов установится межнодовый резерв. Новые TLS-каскады в AUTO пробуют IPv4, затем IPv6. Действующие маршруты сохраняются.')
  ui.print('Установка требует доступности Cloudflare. Регистрация означает принятие условий WARP.')
  ui.menu('1. Установить недостающие выходы и проверить WARP\n0. Назад без изменений')

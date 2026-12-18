@@ -135,6 +135,9 @@ def update_choice(config, operation, previous_choice, choice):
     Caller must compare the complete current revision before committing.
     """
     relay_model.operation(operation)
+    import warp_region
+    if warp_region.current(config,'stage-'+operation)!='auto' and previous_choice!=choice:
+        raise ValueError('Сначала верните регион в режим по умолчанию')
     for value in (previous_choice, choice):
         if not isinstance(value, dict) or set(value) != {'traffic', 'family'} or value['traffic'] not in warp_profiles.MODES:
             raise ValueError('Некорректная политика ступени')

@@ -51,6 +51,8 @@ class Participant:
         # no operator key is copied or replaced during transfer.
         return True
     def freeze(self,ident,previous):
+        from cluster_election import enabled
+        if enabled(self.c):raise ValueError('Для плановой смены сначала завершите режим аварийных выборов')
         folder=native.directory(self.root,ident);plan=folder/'previous.json';raw=json.dumps(previous,sort_keys=True).encode()
         if plan.exists() and plan.read_bytes()!=raw:raise ValueError('Transfer ID conflict')
         native.atomic(plan,raw)

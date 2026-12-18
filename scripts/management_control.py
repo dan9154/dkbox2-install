@@ -46,6 +46,25 @@ def command(action, params):
             if not isinstance(params['expected'],str) or not re.fullmatch('[a-f0-9]{64}',params['expected']):raise ValueError('Повторите предпросмотр маршрута')
             args+=['--expected',params['expected']]
         return args,action.endswith('set')
+    if action=='warp-region-report':
+        fields()
+        return ['python3',str(ROOT/'warp_region_pool.py'),'--report'],False
+    if action in ('warp-region-default','warp-region-default-set'):
+        import warp_region
+        change=action.endswith('-set')
+        fields(*(['region','previous'] if change else []))
+        args=['python3',str(ROOT/'warp_region.py')]
+        if change:args.extend(warp_region.validate(params[k]) for k in ('region','previous'))
+        return args,change
+    if action in ('chain-region-plan','chain-region-set'):
+        from relay_model import operation
+        import warp_region
+        fields('operation','region',*(['expected'] if action.endswith('set') else []))
+        args=['python3',str(ROOT/'chain_warp.py'),'region-apply' if action.endswith('set') else 'region-plan','--operation',operation(params['operation']),'--choice',warp_region.validate(params['region'])]
+        if action.endswith('set'):
+            if not isinstance(params['expected'],str) or not re.fullmatch('[a-f0-9]{64}',params['expected']):raise ValueError('Повторите предпросмотр')
+            args+=['--expected',params['expected']]
+        return args,action.endswith('set')
     if action in ('chain-local-reserve-plan','chain-local-reserve-set'):
         fields('operation','enabled','family',*(['expected'] if action.endswith('set') else []))
         from relay_model import operation
@@ -152,12 +171,15 @@ def command(action, params):
         return args,action=='warp-mode-set'
     if action in ('warp-profiles-list','warp-profiles-plan','warp-profiles-apply'):
         op=action.removeprefix('warp-profiles-')
-        fields(*([] if op=='list' else ['profile','mode']+(['family'] if 'family' in params else [])+(['expected'] if op=='apply' else [])))
+        fields(*([] if op=='list' else ['profile','mode']+(['family'] if 'family' in params else [])+(['region'] if 'region' in params else [])+(['expected'] if op=='apply' else [])))
         args=['python3',str(ROOT/'manage-warp-profiles.py'),op]
         if op!='list':
             from warp_profiles import identifier,MODES
             if params['mode'] not in MODES:raise ValueError('Неизвестный режим WARP')
             args+=['--profile',identifier(params['profile']),'--mode',params['mode']]
+            if 'region' in params:
+                import warp_region
+                args+=['--region',warp_region.validate(params['region'])]
             if 'family' in params:
                 from warp_slot_model import validate
                 args+=['--family',validate(params['family'])]
@@ -716,7 +738,7 @@ def fingerprint():
     # collecting events must not invalidate every preview; a policy edit must.
     for path in ('/etc/dkbox-guard/policy.json','/var/lib/dkbox-guard/rule-settings.json','/etc/fail2ban/jail.d/zz-dkbox-guard.local','/etc/fail2ban/jail.d/zz-dkbox-guard-web.local'):
         p=Path(path);digest.update(path.encode());digest.update(p.read_bytes() if p.exists() else b'absent')
-    for path in ('/var/lib/dkbox2/users/dns-keys.json','/etc/dkbox2/management.json','/etc/dkbox2/peers/ssh_config'):
+    for path in ('/var/lib/dkbox2/warp-region-default','/var/lib/dkbox2/users/dns-keys.json','/etc/dkbox2/management.json','/etc/dkbox2/peers/ssh_config'):
         p=Path(path);digest.update(path.encode());digest.update(p.read_bytes() if p.exists() else b'absent')
     from coordinator_dns import DIRECTORY as coordinator_dns_directory
     for name in ('keys.json','policy.json','base.json'):

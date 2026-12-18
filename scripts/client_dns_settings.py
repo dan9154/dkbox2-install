@@ -70,7 +70,7 @@ def render(config, key, policy):
     if policy is None:
         if native_base():
             result=copy.deepcopy(config)
-            from dns_policy import FLEET_FILE,ordered
+            from dns_policy import FLEET_FILE,subscription_order
             fleet=FLEET_FILE
             if fleet.exists() and key:
                 import hashlib
@@ -79,7 +79,7 @@ def render(config, key, policy):
                     from dns_policy import nodes
                     from dns_enrollment_policy import append_servers
                     inventory=nodes()
-                    result=append_servers(result,[{'id':n,**inventory[n]} for n in ordered(inventory)],key)
+                    result=append_servers(result,[{'id':n,**inventory[n]} for n in subscription_order(inventory)],key)
             return result
         from dns_policy import apply
         return apply(config, key)

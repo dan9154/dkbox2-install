@@ -90,7 +90,7 @@ def inventory(node=None):
 
 
 def validate_spec(spec):
-    if not isinstance(spec, dict) or not {'name','entry','source','hops'}<=set(spec) or set(spec)-{'name','entry','source','hops','users','warp','warp_template'}:
+    if not isinstance(spec, dict) or not {'name','entry','source','hops'}<=set(spec) or set(spec)-{'name','entry','source','hops','users','warp','warp_template','region'}:
         raise ValueError('Invalid chain selection')
     from chain_assignments import selection
     selection(spec.get('users',[]))
@@ -124,6 +124,12 @@ def validate_spec(spec):
     if 'warp' in spec:
         from warp_chain_model import choices
         choices(spec['warp'],nodes)
+    if 'region' in spec:
+        import warp_region
+        value=warp_region.validate(spec['region'])
+        mode=spec.get('warp',{}).get(nodes[-1],{}).get('traffic')
+        if spec.get('warp_template',{}).get('number')==8 or mode not in ('youtube','all') or value.startswith('all-') and mode!='all':
+            raise ValueError('Проверьте назначение WARP на выходе')
     if 'warp_template' in spec:
         if len(hops)!=1 or spec.get('users') or 'warp' not in spec:raise ValueError('Шаблон только для владельца')
         from warp_test_templates import match
@@ -192,6 +198,8 @@ def create(spec):
                     following=offers[index+1] if index+1<len(offers) else None
                     relay_call(nodes[index+1],{'action':'configure','operation':leases[index],
                         'choice':spec['warp'][nodes[index+1]],
+                        **({'region':spec['region']} if following is None and 'region' in spec else {}),
+                        **({'youtube_region':'RU'} if spec.get('warp_template',{}).get('number')==8 else {}),
                         'next':following['offer'] if following else None,
                         'family':following['family'] if following else 'v4',
                         **({'via_warp':following['via_warp']} if following and 'via_warp' in following else {})})

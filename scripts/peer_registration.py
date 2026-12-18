@@ -79,10 +79,13 @@ def authorization_line(primary, source_ip, key):
     return 'restrict,pty,from="' + source_ip + '",command="' + COMMAND + '" ' + key + ' dkbox2-primary-' + primary
 
 
-def authorize(primary, source_ip, key, expected_fingerprint):
+def authorize(primary, source_ip, key, expected_fingerprint, *, candidate=False):
     key = public_key(key)
     if fingerprint(key) != expected_fingerprint:raise ValueError('Primary key fingerprint mismatch')
     line = authorization_line(primary, source_ip, key)
+    if candidate:
+        line=line.replace(COMMAND,'/usr/bin/python3 /opt/dkbox2/scripts/candidate_peer.py '+identifier(primary),1)
+        line=line.replace(' dkbox2-primary-',' dkbox2-candidate-')
     with locked():
         if not AUTHORIZED.is_file() or AUTHORIZED.is_symlink() or AUTHORIZED.stat().st_mode & 0o022:raise ValueError('Existing operator authorized_keys required; no SSH bootstrap or symlink replacement')
         original = AUTHORIZED.read_bytes()

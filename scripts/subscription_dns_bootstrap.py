@@ -71,19 +71,39 @@ def prepare(config,client,health=probe):
         return c
 
 
+def load_plan(plan):
+    if plan.is_symlink() or not plan.is_file() or plan.stat().st_mode&0o077:
+        raise ValueError('Нужен приватный план с правами 600')
+    config=json.loads(plan.read_text())
+    if config.get('quorum') and config.get('records'):
+        return validate(config)
+    candidate=copy.deepcopy(config)
+    candidate['records']={k:'0'*32 for k in candidate['endpoints'][0]['addresses']}
+    validate(candidate)
+    if config.get('records')!={}:raise ValueError('Это только первичная подготовка нового адреса')
+    return config
+
+
+def observer_plan(plan,node):
+    c=load_plan(plan)
+    if c['observer']!=node['node'] or not c['automatic'] or not c.get('failback'):
+        raise ValueError('Нужен план этой ноды с переключением и возвратом')
+    if c.get('quorum') and c['hostname']!=node.get('subscription_address'):
+        raise ValueError('Участнику голосования нужен общий HTTPS')
+    if not any(c['hostname'].endswith('.'+z) for z in node['own_zones']):
+        raise ValueError('Общий адрес вне собственных зон')
+    return c
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--plan',type=Path,required=True)
     parser.add_argument('--apply',action='store_true')
     parser.add_argument('--enable-observer',action='store_true')
+    parser.add_argument('--enable-acme-relay',action='store_true')
     args=parser.parse_args()
-    if args.plan.is_symlink() or not args.plan.is_file() or args.plan.stat().st_mode&0o077:
-        raise ValueError('Нужен приватный план с правами 600')
-    config=json.loads(args.plan.read_text())
-    candidate=copy.deepcopy(config)
-    candidate['records']={k:'0'*32 for k in candidate['endpoints'][0]['addresses']}
-    validate(candidate)
-    if config.get('records')!={}:raise ValueError('Это только первичная подготовка нового адреса')
+    if args.enable_acme_relay and not args.enable_observer:parser.error('ACME relay requires observer')
+    config=load_plan(args.plan)
     if not args.apply:
         print(json.dumps({'hostname':config['hostname'],'replicas':[e['node'] for e in config['endpoints']],
                           'creates_only_new_records':True,'https_checks_required':True}));return
@@ -95,14 +115,27 @@ def main():
     if output.exists():raise ValueError('Наблюдатель уже настроен; используйте штатное переключение')
     if args.enable_observer and not config['automatic']:raise ValueError('Автоматическое наблюдение не выбрано в плане')
     units={}
-    for suffix in ('.service','.timer'):
-        name='dkbox2-subscription-failover'+suffix
+    services=['dkbox2-subscription-failover']
+    if args.enable_acme_relay:services.append('dkbox2-subscription-acme')
+    for name in [service+suffix for service in services for suffix in ('.service','.timer')]:
         content=(Path(__file__).resolve().parents[1]/'templates'/name).read_bytes()
         path=safe(Path('/'),'etc/systemd/system/'+name)
         if path.exists() and path.read_bytes()!=content:raise ValueError('Существующая служба отличается')
         units[path]=content
     client=Client(private_text(config['token_file']))
-    configured=prepare(config,client)
+    if config.get('quorum'):
+        from cluster_menu import settings,local
+        from subscription_quorum import roster
+        cfg=settings()
+        if cfg['node']!=config['observer'] or set(local(cfg,'status')['state']['members'])!=set(roster(config)):
+            raise ValueError('Состав группы не совпадает с кластером')
+    if config.get('quorum') and config['records']:
+        from subscription_failover import records
+        records(config,client)
+        if len({probe(config,e) for e in config['endpoints']})!=1:raise ValueError('Несогласованные реплики')
+        configured=config
+    else:
+        configured=prepare(config,client)
     if output.exists():raise ValueError('Конфигурация появилась извне; DNS сохранён для проверки')
     atomic(output,json.dumps(configured).encode())
     tick(configured,client,apply=False)
@@ -110,7 +143,7 @@ def main():
         if not path.exists():atomic(path,content);path.chmod(0o644)
     if args.enable_observer:
         subprocess.run(['systemctl','daemon-reload'],check=True,capture_output=True,timeout=30)
-        subprocess.run(['systemctl','enable','--now','dkbox2-subscription-failover.timer'],check=True,capture_output=True,timeout=30)
+        subprocess.run(['systemctl','enable','--now',*[service+'.timer' for service in services]],check=True,capture_output=True,timeout=30)
     print(json.dumps({'state':'dns_confirmed','observer_enabled':args.enable_observer,'existing_names_modified':False}))
 
 

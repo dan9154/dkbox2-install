@@ -60,7 +60,7 @@ def main():
     drop=Path('/etc/systemd/system/dkbox-xray.service.d/geodata.conf')
     drop.parent.mkdir(parents=True,exist_ok=True)
     extra = ''
-    if node.get('server_routing') == 'ondemand':
+    if node.get('server_routing','ondemand') == 'ondemand':
         import server_routing
         compiled = backup/'effective.json'
         server_routing.render(candidate, compiled)

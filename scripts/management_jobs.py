@@ -149,6 +149,12 @@ def listing():
 
 def work():
     from cluster_fence import access
+    # Polling an empty queue is read-only. Never acquire a distributed
+    # reservation or archive the whole registry for an idle timer tick.
+    if DB.is_file():
+        with database() as db:
+            if not db.execute("select 1 from jobs where state in ('queued','running','unknown') limit 1").fetchone():
+                return {'started':False}
     with access(coordinator=True):return _work()
 
 

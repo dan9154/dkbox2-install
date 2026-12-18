@@ -94,6 +94,11 @@ def dispatch(c,sender,request):
         with access():
             live=menu.local(c,'status')['state']
             if sender!=live['primary'] or type(args[1]) is not int or args[1]!=live['epoch']:raise ValueError('Stale user coordinator')
+            from cluster_election import enabled,tx
+            if enabled(c):
+                with tx(c) as (_,s,record,frozen,_bundle):
+                    if frozen or record['vote'] or live!=s or not record['holds']:
+                        raise ValueError('Не подтверждено право записи')
             return getattr(Entry(),method)(*args)
     if method=='resume_driver':
         if kwargs or len(args)!=2 or not isinstance(args[0],str) or not re.fullmatch('[a-f0-9]{32}',args[0]) or type(args[1]) is not bool:raise ValueError('Invalid resume request')

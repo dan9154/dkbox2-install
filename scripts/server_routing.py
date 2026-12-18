@@ -36,6 +36,22 @@ def compile_routes(source):
         projected.pop('ruleTag', None)
         projected.setdefault('domain', list(YOUTUBE))
         priority.append(projected)
+    # A user catch-all would match unresolved domains even with IPOnDemand.
+    # Require a usable address for generic exits. Explicit domain exceptions
+    # (including the YouTube projections above) retain their own policy.
+    any_ip = ['0.0.0.0/0', '::/0']
+    for row in rules[pos+1:]:
+        if not row.get('domain') and not row.get('ip') and row.get('outboundTag') != 'block':
+            row['ip'] = any_ip.copy()
+    last = rules[-1]
+    if not (last.get('outboundTag') == 'block' and last.get('network') == 'tcp,udp'
+            and set(last) <= {'network', 'type', 'outboundTag', 'ruleTag'}):
+        exits = source.get('outbounds', [])
+        if not exits or exits[0].get('tag') != 'direct' or not any(
+                x.get('tag') == 'block' and x.get('protocol') == 'blackhole' for x in exits):
+            raise ValueError('Не подтверждены прямой выход и блокировка')
+        rules.extend([dict(type='field', network='tcp,udp', ip=any_ip, outboundTag='direct'),
+                      dict(type='field', network='tcp,udp', outboundTag='block')])
     rules[pos:pos] = priority
     routing['domainStrategy'] = 'IPOnDemand'
     return result

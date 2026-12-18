@@ -43,6 +43,15 @@ def render(node,cover):
         for name in names.split():
             if name==host or name.startswith('~') or (name.startswith('*.') and host.endswith(name[1:])):raise ValueError('Имя подписки уже занято в существующем сайте')
     template=(Path(__file__).resolve().parents[1]/'templates/subscription-replica.nginx.conf.in').read_text()
+    origin=node.get('subscription_origin',node['address'])
+    if not any(origin==z or origin.endswith('.'+z) for z in node['own_zones']) or not re.fullmatch(r'[a-z0-9.-]+',origin):
+        raise ValueError('Invalid subscription origin')
+    template=template.replace('@@ORIGIN@@',origin)
+    if node.get('subscription_lampac_redirect'):
+        if node.get('subscription_website') is not None:
+            raise ValueError('Choose one root handler')
+        template=template.replace('location / { return 404; }',
+            'location = / { return 302 https://'+node['site']+'/; }\n    location / { return 404; }')
     if node.get('subscription_website') is not None:
         # Only the ordinary root changes. Personal /sub/, health and geodata
         # locations remain intact; Lampac and transport vhosts are untouched.

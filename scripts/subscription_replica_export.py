@@ -2,11 +2,29 @@
 import base64
 import json
 import os
+import re
 from pathlib import Path
 from user_registry import resolve, validate
 
 
-def build(renderer, catalog, registry, owner, packages):
+def replica_geo_host(node, front=Path('/etc/nginx/conf.d/29-dkbox2-subscription.conf')):
+    """Use only the dedicated local replica site, never a request Host."""
+    if not front.exists():
+        return None
+    site=front.read_text()
+    hosts=set(re.findall(r'(?m)^\s*server_name\s+([^;]+);',site))
+    if len(hosts)!=1:
+        raise ValueError('Ambiguous subscription site')
+    host=hosts.pop()
+    if not re.fullmatch(r'[a-z0-9.-]+',host) or '..' in host or not any(
+            host==z or host.endswith('.'+z) for z in node['own_zones']):
+        raise ValueError('Invalid replica domain')
+    if not all('location = /geo/'+name+'.dat {' in site for name in ('geoip','geosite')):
+        return None
+    return host
+
+
+def build(renderer, catalog, registry, owner, packages, geo_host=None):
     validate(registry)
     records=[(owner['path'], 'owner', renderer.TITLE, list(catalog.values()))]
     for user in registry['users']:
@@ -29,7 +47,7 @@ def build(renderer, catalog, registry, owner, packages):
                 if managed:full=True
                 body=json.dumps([renderer.client_dns_render(renderer.full_config(c),key if managed else None,override if managed else None) for c in clients],ensure_ascii=False) if full else '\n'.join(renderer.vless(c) for c in clients)+'\n'
                 if fmt=='base64':body=base64.b64encode(body.encode()).decode()
-                headers=renderer.headers(packages,full,client=='incy',bool(client),title=title)
+                headers=renderer.headers(packages,full,client=='incy',bool(client),title=title,geo_host=geo_host)
                 headers['Content-Type']='application/json; charset=utf-8' if full else 'text/plain; charset=utf-8'
                 variants[(client+'-' if client else '')+fmt]={'body':body,'headers':headers}
         entries[path]={'variants':variants}
@@ -52,7 +70,7 @@ def main(destination):
             from app_bypass import load
             creds=Path('/etc/dkbox-xray')
             from cluster_users import owner_state
-            bundle=build(renderer,renderer.load_catalog(creds),json.loads((users/'registry.json').read_text()),owner_state(creds),load(renderer.ROOT))
+            bundle=build(renderer,renderer.load_catalog(creds),json.loads((users/'registry.json').read_text()),owner_state(creds),load(renderer.ROOT),replica_geo_host(renderer.NODE))
             fd=os.open(destination,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
             with os.fdopen(fd,'w') as f:json.dump(bundle,f,ensure_ascii=False);f.flush();os.fsync(f.fileno())
 

@@ -38,6 +38,8 @@ def status(operation):
         result=call(value,node,'warp-status')
         hops=value['spec'].get('hops',[])
         rows.append({'node':node,'available':True,'choice':result['choice'],'reserve':result.get('reserve',False),
+            'region_observed':result.get('region_observed',{}),
+            'region':result.get('region','auto'),'region_default':result.get('region_default'),
             'display':result.get('display',{}),'target_family':hops[i].get('family') if i<len(hops) else None,
             'youtube_path':result.get('youtube_path'),'channel':result.get('channel',{}),
             'next_node':value['nodes'][i+1] if i+1<len(value['nodes']) else None,
@@ -165,7 +167,20 @@ def inspect_route(operation,probe=False):
 
 def main():
     import argparse
-    p=argparse.ArgumentParser();p.add_argument('action',choices=['probe','rules','link-plan','link-apply','status','plan','apply','reserve-plan','reserve-apply','local-reserve-plan','local-reserve-apply','youtube-plan','youtube-apply']);p.add_argument('--operation',required=True);p.add_argument('--node');p.add_argument('--family',choices=['ipv4-only','ipv6-only','auto'],default='ipv4-only');p.add_argument('--choice');p.add_argument('--enabled',choices=['yes','no']);p.add_argument('--expected');a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('action',choices=['region-plan','region-apply','probe','rules','link-plan','link-apply','status','plan','apply','reserve-plan','reserve-apply','local-reserve-plan','local-reserve-apply','youtube-plan','youtube-apply']);p.add_argument('--operation',required=True);p.add_argument('--node');p.add_argument('--family',choices=['ipv4-only','ipv6-only','auto'],default='ipv4-only');p.add_argument('--choice');p.add_argument('--enabled',choices=['yes','no']);p.add_argument('--expected');a=p.parse_args()
+    if a.action.startswith('region-'):
+        import warp_region
+        region=warp_region.validate(a.choice)
+        with chains.relays.locked():
+            if chains.pending() or chains.relays.pending():raise ValueError('Завершите предыдущую операцию')
+            value=state(a.operation);node=value['nodes'][-1]
+            if region!='auto':require_entry_path(value,node)
+            params={'region':region}
+            result=call(value,node,'region-plan',params)
+            if a.action=='region-apply':
+                if not a.expected or a.expected!=result['expected']:raise ValueError('Повторите предпросмотр')
+                result=call(value,node,'region-set',dict(params,expected=a.expected))
+            print(json.dumps(result,ensure_ascii=False));return
     if a.action in ('probe','rules'):
         print(json.dumps(inspect_route(a.operation,a.action=='probe'),ensure_ascii=False));return
     if a.action.startswith('link-'):

@@ -55,6 +55,62 @@ def empty_registry(path):
     return set(value)=={'version','users'} and value['version']==1 and value['users']==[]
 
 
+def previous_registry(root,node,old,new):
+    """Only reuse the exact registry exported by this former coordinator."""
+    from user_registry import validate
+    before=validate(json.loads(old))
+    current={u['id']:u for u in new['users']}
+    if not before['users'] or set(current)!={u['id'] for u in before['users']}:return False
+    for u in before['users']:
+        nxt=current[u['id']]
+        if any(u[k]!=nxt[k] for k in ('name','path','enabled')):return False
+        if not u['assignments'].items()<=nxt['assignments'].items():return False
+    role=safe(root,'etc/dkbox2/management.json')
+    if not role.is_file():return False
+    config=json.loads(role.read_text())
+    if config.get('node')!=node or config.get('role')!='secondary':return False
+    for f in safe(root,'var/lib/dkbox2/cluster-handover').glob('*/source.tar'):
+        if not re.fullmatch('[a-f0-9]{32}',f.parent.name):continue
+        folder=safe(root,f.parent.relative_to(root))
+        if not (folder/'native-ready.json').is_file():continue
+        cert=json.loads(safe(folder,'certificate.json').read_text())
+        if cert['previous']['primary']!=node or cert['next']['primary']!=config['primary']:continue
+        if json.loads(safe(folder,'native-ready.json').read_text())!={'state':cert['next'],'node':node}:continue
+        if inspect(safe(folder,'source.tar')).get('var/lib/dkbox2/users/registry.json')==old:return True
+    return False
+
+
+def same_dns(name,old,data):
+    if name not in ('etc/dkbox2/dns-hosts.json','etc/dkbox2/dns-fleet.json'):return False
+    before,after=json.loads(old),json.loads(data)
+    if name.endswith('fleet.json'):
+        for value in (before,after):
+            for key in ('order','keys'):
+                if not isinstance(value.get(key),list) or len(value[key])!=len(set(value[key])):return False
+                value[key]=sorted(value[key])
+    return json.dumps(before,sort_keys=True)==json.dumps(after,sort_keys=True)
+
+
+def jobs_hash(path):
+    import tempfile
+    from management_snapshot import sqlite_copy
+    with tempfile.TemporaryDirectory() as temp:
+        target=Path(temp)/'jobs'
+        sqlite_copy(path,target,'jobs')
+        return sha(target.read_bytes())
+
+
+def check_local_audit(path):
+    # A local terminal log must survive coordinator changes. Reject pending
+    # transactions and unreadable stores rather than shadowing live work.
+    from management_snapshot import TERMINAL
+    with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True)) as db:
+        if db.execute('pragma integrity_check').fetchall()!=[('ok',)]:
+            raise ValueError('Unreadable local operation history')
+        if any(state not in TERMINAL for state, in db.execute('select distinct state from operations')):
+            raise ValueError('Local operations remain pending')
+
+
 def prepare(root,ident,archive,node):
     """Prepare only shared management data; require empty/identical destination.
 
@@ -98,10 +154,29 @@ def prepare(root,ident,archive,node):
     # Assignments keep their original entry addresses. The cluster user
     # coordinator applies subsequent mutations to those entries through RPC.
     rows=[]
+    retained=[]
+    kept=[]
+    fleet='etc/dkbox2/dns-fleet.json'
+    if fleet in selected and safe(root,fleet).exists() and safe(root,fleet).read_bytes()!=selected[fleet]:
+        preference='var/lib/dkbox2/users/coordinator-dns/preference.json'
+        if preference not in selected:
+            selected[preference]=selected[fleet];sources[preference]=fleet
     for name,data in selected.items():
+        if name=='var/lib/dkbox2/management/operations.sqlite' and safe(root,name).exists():
+            check_local_audit(safe(root,name))
+            # The incoming history is retained in the private transfer archive.
+            # Do not replace the target's database or its SQLite WAL.
+            retained.append(dict(path=name,sha256=sha(data)))
+            continue
         p=safe(root,name);old=p.read_bytes() if p.exists() else None
+        if old is not None and name=='var/lib/dkbox2/management/jobs.sqlite' and jobs_hash(p)==sha(data):
+            kept.append({'path':name,'sha256':sha(data),'sqlite':True})
+            continue
         if old is not None and old!=data:
-            allowed=name=='var/lib/dkbox2/users/registry.json' and empty_registry(p)
+            if same_dns(name,old,data):
+                kept.append({'path':name,'sha256':sha(old),'sqlite':False})
+                continue
+            allowed=name=='var/lib/dkbox2/users/registry.json' and (empty_registry(p) or previous_registry(root,node,old,registry))
             if name in ('var/lib/dkbox2/management/jobs.sqlite','var/lib/dkbox2/management/operations.sqlite'):
                 table='jobs' if name.endswith('jobs.sqlite') else 'operations'
                 with closing(sqlite3.connect(p.resolve().as_uri()+'?mode=ro',uri=True)) as db:allowed=db.execute('select count(*) from '+table).fetchone()[0]==0
@@ -123,6 +198,8 @@ def prepare(root,ident,archive,node):
         temporary=folder/('staged-'+uuid.uuid4().hex)
         stage(archive,temporary);os.replace(temporary,staging)
     plan={'version':1,'node':node,'archive_hash':archive_hash,'files':rows}
+    if kept:plan['retained_local']=kept
+    if retained:plan['retained_audits']=retained
     atomic(plan_path,json.dumps(plan,sort_keys=True).encode());return plan
 
 
@@ -138,6 +215,14 @@ def apply(root,ident,certificate,node,import_archive):
     if cert_path.exists() and cert_path.read_bytes()!=raw:raise ValueError('Conflicting decision')
     atomic(cert_path,raw)
     plan=json.loads((folder/'native-plan.json').read_text()) if import_archive else {'files':[]}
+    for local in plan.get('retained_local',[]):
+        source=safe(root,local['path'])
+        if (jobs_hash(source) if local['sqlite'] else sha(source.read_bytes()))!=local['sha256']:
+            raise ValueError('Local data changed after preparation')
+    for audit in plan.get('retained_audits',[]):
+        check_local_audit(safe(root,audit['path']))
+        if sha(safe(folder/'staged',audit['path']).read_bytes())!=audit['sha256']:
+            raise ValueError('Archived operation history changed')
     prepared=[]
     for row in plan['files']:
         p=safe(root,row['path']);existing=p.read_bytes() if p.exists() else None

@@ -13,7 +13,7 @@ def revision(raw, catalog):
     return tx.digest(raw + b'\0' + json.dumps(catalog, sort_keys=True, separators=(',', ':')).encode())
 
 
-def prepare(profile, mode, expected=None, family='node', provision=False):
+def prepare(profile, mode, expected=None, family='node', provision=False, region=None):
     import warp_slot_model
     warp_slot_model.validate(family)
     raw = Path(tx.TARGETS['xray'][0]).read_bytes()
@@ -21,6 +21,11 @@ def prepare(profile, mode, expected=None, family='node', provision=False):
     catalog = load_catalog(Path('/etc/dkbox-xray'))
     if expected is not None and revision(raw, catalog) != expected:
         raise ValueError('Конфигурация или каталог изменились: повторите предпросмотр')
+    import warp_region
+    if region is None:
+        region=warp_region.current(config,profile) if mode!='off' else 'auto'
+    region=warp_region.validate(region)
+    if region!='auto' and mode=='off':raise ValueError('Выберите трафик WARP')
     updated = policy.candidate(config, catalog, profile, mode, family)
     if catalog[profile].get('managed_route',{}).get('chain',{}).get('mode')=='server-forward':
         from warp_chain_model import entry_youtube
@@ -48,6 +53,8 @@ def prepare(profile, mode, expected=None, family='node', provision=False):
         import warp_health
         if not warp_health.youtube(warp_slot_model.PORTS[family],api=True)['ok']:
             raise ValueError('WARP отвечает, но проверка YouTube/CDN не прошла; назначение сохранено без изменений')
+    if region!='auto':
+        updated=warp_region.prepare(updated,profile,region)
     with tempfile.TemporaryDirectory(prefix='dkbox-warp-plan-') as tmp:
         path = Path(tmp)/'candidate.json'
         tx.atomic(path, json.dumps(updated).encode())
@@ -59,17 +66,18 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument('action', choices=['list', 'plan', 'apply'])
     p.add_argument('--family',choices=policy.slots.FAMILIES,default='node'); p.add_argument('--profile'); p.add_argument('--mode', choices=list(policy.MODES)); p.add_argument('--expected')
+    p.add_argument('--region')
     a = p.parse_args()
     if a.action == 'list':
         config = json.loads(Path(tx.TARGETS['xray'][0]).read_bytes())
-        result = {'profiles': policy.inventory(config, load_catalog(Path('/etc/dkbox-xray'))),
+        result = {'region_default':__import__('warp_region').default(),'profiles': policy.inventory(config, load_catalog(Path('/etc/dkbox-xray'))),
                   'scope': 'WARP на выбранной ноде. Выбранный трафик выходит здесь и не идёт дальше по каскаду. WARP на следующей ноде здесь не назначается.'}
     else:
         if not a.profile or not a.mode:
             raise ValueError('Выберите профиль и режим')
         if a.action == 'apply' and not a.expected:
             raise ValueError('Требуется подтверждённый предпросмотр')
-        raw, config, updated, catalog = prepare(a.profile, a.mode, a.expected, a.family, a.action=='apply')
+        raw, config, updated, catalog = prepare(a.profile, a.mode, a.expected, a.family, a.action=='apply', a.region)
         result = {'profile': a.profile, 'mode': a.mode, 'expected': revision(raw, catalog),
                   'family':a.family,'slot_preparation_required': a.family!='node' and a.mode!='off' and not __import__('warp_slots').status(a.family)['installed'],
                   'changed': config != updated, 'core_validated': True,

@@ -1636,6 +1636,58 @@ def assign_user(user):
     rpc('users-assign',{'id':user['id'],'profiles':profiles},mutation=True)
 
 
+def shared_subscription_host():
+    from subscription_replica_export import replica_geo_host
+    try:
+        front=Path('/etc/nginx/conf.d/29-dkbox2-subscription.conf')
+        if not front.exists() or 'rewrite ^/(.*)$ /sub/$1 break;' not in front.read_text():
+            return None
+        return replica_geo_host(json.loads(Path('/opt/dkbox2/config/node.json').read_text()),front)
+    except (OSError,ValueError,KeyError):
+        return None
+
+
+def published_short_url(host,path,database):
+    import hashlib,sqlite3
+    if not re.fullmatch(r'/sub/[a-zA-Z0-9_-]{20,256}',path):
+        raise ValueError('Некорректный путь')
+    digest=hashlib.sha256(path.encode()).hexdigest()
+    db=sqlite3.connect(Path(database).as_uri()+'?mode=ro',uri=True,timeout=2)
+    try:
+        row=db.execute('SELECT 1 FROM subscription_responses WHERE path_hash=?',(digest,)).fetchone()
+    finally:
+        db.close()
+    if not row:
+        raise ValueError('Подписка не опубликована')
+    return 'https://'+host+path[4:]
+
+
+def show_shared_subscription(identifier,host):
+    import sqlite3
+    import cluster_menu
+    from cluster_users import owner_state
+    try:
+        node=json.loads(Path('/opt/dkbox2/config/node.json').read_text())
+        if identifier==node['owner']:
+            path=owner_state(Path('/etc/dkbox-xray'))['path']
+        else:
+            users=json.loads(Path('/var/lib/dkbox2/users/registry.json').read_text())['users']
+            user=next((x for x in users if x['id']==identifier),None)
+            if not user or not user['enabled'] or not user['assignments']:
+                print('VPN не назначен или отключён.')
+                return
+            path=user['path']
+        url=published_short_url(host,path,cluster_menu.settings()['database'])
+    except (OSError,KeyError,ValueError,sqlite3.Error):
+        print('Не удалось подтвердить публикацию. Проверьте синхронизацию подписок.')
+        return
+    print('Личная ссылка подписки. Передавайте только владельцу.')
+    # Keep one uninterrupted line for copying on narrow SSH terminals.
+    sys.stdout.write(url+'\n')
+    console.mark_output()
+    print('В браузере откроется страница импорта. Прежняя ссылка сохранена.')
+
+
 @menu_section
 def user_card_menu(identifier):
     while True:
@@ -1664,6 +1716,7 @@ def user_card_menu(identifier):
         for line in user_services_menu.summary(sys.modules[__name__],identifier):print(line)
         print('')
         if owner:print('🔐 Ключи и назначения владельца защищены.')
+        shared=shared_subscription_host() if owner or (user['enabled'] and user['profiles'] and not frozen) else None
         menu('1. 🔐 Все ссылки, коды и пароли')
         if user['profiles'] or owner:menu('2. 🔗 Назначенные подключения')
         if not owner and not frozen:
@@ -1675,10 +1728,12 @@ def user_card_menu(identifier):
         if user['profiles'] or owner:menu('8. 🌐 DNS этой подписки')
         menu('9. 🎛 Личные услуги: выдать, продлить, показать доступ')
         if not owner: menu('10. ⏸ Все услуги: приостановить или вернуть')
+        if shared:menu('11. 🔗 Подписка '+shared.split('.')[0].capitalize()+' · показать ссылку')
         menu('0. Назад · M. Главное меню')
         c=prompt()
         if c=='0':return
         if c=='1':user_services_menu.access(sys.modules[__name__],user)
+        elif c=='11' and shared:show_shared_subscription(identifier,shared)
         elif c=='2':
             catalog=read_payload('users-catalog')
             if catalog is None:continue

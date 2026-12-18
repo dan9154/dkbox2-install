@@ -25,7 +25,7 @@ def plan(with_slots=True):
  return {'installed':state['installed'],'active':state.get('service')=='active',
          'slots':{f:warp_slots.status(f)['installed'] for f in ('ipv4-only','ipv6-only','auto')},
          'with_slots':with_slots,'vpn_restart':False,'system_routes_changed':False,'registration_terms':'Регистрация нового устройства Cloudflare WARP',
-         'stages':['Проверенные файлы wgcf','Служебная учётная запись','Регистрация выходов WARP','OxiDNS → другие ноды → Cloudflare → Google','Проверка YouTube','IPv4/IPv6/AUTO и режим ноды без третьего туннеля']+(['Межнодовый резерв WARP · IPv4 → IPv6'] if with_slots else [])}
+         'stages':['Проверенные файлы wgcf','Служебная учётная запись','Регистрация выходов WARP','OxiDNS → другие ноды → Cloudflare → Google','Проверка YouTube','IPv4/IPv6/AUTO и режим ноды без третьего туннеля']+(['Межнодовый резерв WARP · IPv4 → IPv6','Зарубежная нода · одно дополнительное устройство WARP для поиска RU'] if with_slots else [])}
 
 def prerequisites():
  architecture={'x86_64':'amd64','aarch64':'arm64'}.get(platform.machine())
@@ -92,7 +92,14 @@ def _install(with_slots=True):
     state['interhop']=install_links()
    else:
     state['interhop']={'state':'no_ipv6_route' if any(r['state']=='no_ipv6_route' for r in state['slots']) else 'requires_repair'}
-  state.update(state='ready' if state['common_healthy'] and all(r['state'] in ('preserved','installed','no_ipv6_route') for r in state['slots']) else 'incomplete',existing_preserved=existing,vpn_changed=False)
+   if 'ipv4-only' in ready:
+    import warp_search
+    if warp_search.enabled_node():
+     try:
+      state['regional_search']=warp_search.install(provision=True)
+     except Exception:
+      state['regional_search']='requires_repair'
+  state.update(state='ready' if state.get('regional_search')!='requires_repair' and state['common_healthy'] and all(r['state'] in ('preserved','installed','no_ipv6_route') for r in state['slots']) else 'incomplete',existing_preserved=existing,vpn_changed=False)
  except BaseException:
   state['state']='failed_keys_preserved';atomic(STATE,json.dumps(state).encode());raise
  atomic(STATE,json.dumps(state).encode());return state

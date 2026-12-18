@@ -31,8 +31,9 @@ def metadata(profile):
     test=profile.get('warp_test',{})
     if not isinstance(test,dict):test={}
     from warp_test_templates import MODES
-    number=test.get('number')
-    if type(number)!=int or not 1<=number<=6:number=MODES.index(test['mode'])+1 if test.get('mode') in MODES else None
+    label=test.get('transport') or label
+    number=7 if test.get('mode')=='youtube-region-ru' else test.get('number')
+    if type(number)!=int or number not in (1,2,3,4,5,6,7,8):number=MODES.index(test['mode'])+1 if test.get('mode') in MODES else None
     return {'direction':direction,'transport':label,'family':family,'test_number':number,
             'experimental':bool(profile.get('experimental')),'variant':str(managed.get('id',''))}
 

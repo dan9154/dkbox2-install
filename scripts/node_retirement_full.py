@@ -68,15 +68,19 @@ def prepare(node,client):
         raise ValueError('Сначала завершите предыдущий полный вывод')
     # This verifies the primary role and caches a checked target identity.
     retirement.plan(node,retiring=True)
+    from orbit_authority import retirement_check
+    handoff=retirement_check(node)
     identity=json.loads((retirement.ARCHIVE/'identities'/(node+'.json')).read_text())['identity']
     operation=uuid.uuid4().hex;folder(operation).mkdir(parents=True,mode=0o700)
-    state={'id':operation,'node':node,'state':'preparing','identity':identity,'created':time.time()};save(state)
+    state={'id':operation,'node':node,'state':'preparing','orbit_handoff':handoff,'identity':identity,'created':time.time()};save(state)
     try:
         receipt=target(node,{'operation':'prepare'})
         if receipt['node']!=node:raise ValueError('Идентичность архива не совпала')
         state['target']=receipt;save(state)
         state['archive']=download(node,receipt,folder(operation));save(state)
         if not receipt['zones']:raise ValueError('Не указан проверяемый список собственных DNS-зон')
+        from orbit_manual import membership_note
+        state['subscription_dns_note']=membership_note(node,leaving=True)
         state['dns']=dns.inventory(client,identity,receipt['zones']);save(state)
         state['batch']=batch.prepare(node,service_retirement=True)['id']
         state['state']='prepared';save(state)
@@ -145,6 +149,9 @@ def finish(operation):
         report=retirement.plan(state['node'],retiring=True)
         if report['blocked']:raise ValueError('Завершение остановлено новыми зависимостями')
         state['detach']=retirement.detach(state['node'],report['fingerprint'],external_review=True,backup_sha256=state['archive']['sha256']);save(state)
+    if state.get('orbit_handoff'):
+        from orbit_provider import activate_handoff
+        activate_handoff(state['orbit_handoff'])
     state['state']='complete';state['completed']=time.time();save(state)
     return state
 
@@ -212,8 +219,11 @@ def menu(ui,node=None):
         else:
             selected=node or ui.select_items('Полностью вывести ноду',[{'id':n,'label':n.upper()} for n in retirement.aliases(retirement.peer.SSH_CONFIG.read_bytes())])
             if not selected:return
+            from orbit_manual import membership_note
+            note=membership_note(selected,leaving=True)
+            if note:ui.print(note)
             if not TOKEN.exists():
-                ui.print('Для автоматического удаления и восстановления DNS нужен Cloudflare Zone Read/DNS Write. Токен хранится только на главной ноде, root:0600.')
+                ui.print('Для очистки и восстановления записей сервисов выводимой ноды нужен Cloudflare Zone Read/DNS Write. Токен хранится только на главной ноде, root:0600.')
                 token=getpass.getpass('Cloudflare API token (пусто — назад): ').strip()
                 if not token:return
                 from cloudflare_dns import Client
@@ -229,7 +239,9 @@ def menu(ui,node=None):
         ui.print('Доступы Lampac/TS/Telegram на этой ноде будут прекращены. Люди, их ссылки и доступы других нод сохраняются. SSH и архивы не удаляются.')
         if not ui.confirm_operation('Полностью вывести '+state['node'].upper()+'; возможны переподключения VPN'):return
         install_recovery();apply(state['id'],configured_client())
-        ui.print('✅ Нода выведена: архив сохранён, услуги остановлены, зависимости и DNS очищены, подписки проверены, регистрация удалена.')
+        ui.print('✅ Нода выведена. Архив сохранён, сервисы остановлены, записи сервисов по плану очищены, подписки проверены.')
+        if state.get('subscription_dns_note'):
+            ui.print(state['subscription_dns_note'].replace('Сейчас записи не удаляйте.', 'Проверьте оставшиеся ноды перед изменением записей.'))
 
 
 if __name__=='__main__':

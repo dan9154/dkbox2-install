@@ -54,13 +54,20 @@ def inventory(client, identity, zones):
             records.extend({'zone':zid,'id':r['id'],'before':payload(r),'state':'prepared'} for r in part)
             if len(part)<100:break
         else:raise ValueError('Слишком много DNS-записей; полный список не подтверждён')
+    # Delegations created by hand have no provider-side ownership comment.
+    nameservers={row['before']['content'].lower().rstrip('.') for row in records
+                 if row['before']['type']=='NS'}
     owned=[]
     for row in records:
         record_path(row);r=row['before']
+        # Shared NS addresses are removed with the matching NS by the
+        # delegation reconciler only after all surviving authorities agree.
+        if (r.get('comment') or '').startswith('DKBOX delegated '):continue
+        if r['name'].lower().rstrip('.') in nameservers:continue
         if r['type'] in ('A','AAAA') and str(ipaddress.ip_address(r['content'])) in addresses:owned.append(row)
     while True:
         names={r['before']['name'].rstrip('.').lower() for r in owned}
-        more=[r for r in records if r not in owned and r['before']['type']=='CNAME' and r['before']['content'].rstrip('.').lower() in names]
+        more=[r for r in records if r not in owned and r['before']['name'].lower().rstrip('.') not in nameservers and r['before']['type']=='CNAME' and r['before']['content'].rstrip('.').lower() in names]
         if not more:break
         owned+=more
     for name in {identity[k].lower() for k in ('site','address','dns_host') if identity.get(k)}:

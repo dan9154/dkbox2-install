@@ -10,8 +10,8 @@ def main():
         return {'published':False,'reason':'not-active-coordinator'}
     from cluster_users import DB,recover
     if DB.exists():recover()
-    publish(c)
-    results=sync(c)
+    results=publish(c)
+    if results is None:results=sync(c)
     return {'published':True,'confirmed':sum(ok for _,ok in results),'unconfirmed':[n for n,ok in results if not ok]}
 
 

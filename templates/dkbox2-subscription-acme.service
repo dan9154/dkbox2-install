@@ -1,0 +1,13 @@
+[Unit]
+Description=DKBOX common hostname DNS-01 renewal
+After=network-online.target
+ConditionPathExists=/etc/dkbox2/subscription-failover.json
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/dkbox2/scripts/subscription_acme_relay.py
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+TimeoutStartSec=120

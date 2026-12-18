@@ -73,25 +73,65 @@ def import_page(title, path, count):
     url=base_url+'?format=text'
     safe=html.escape(url,quote=True)
     safe_page=html.escape(page_url,quote=True)
+    name=html.escape(title.split(' • ',1)[-1])
+    styles='''
+*{box-sizing:border-box}
+:root{color-scheme:dark}
+body{margin:0;background:#000;color:#fff;font:16px/1.48 system-ui,sans-serif;min-height:100svh;display:grid;place-items:center;padding:24px 14px}
+main{width:min(100%,520px);min-width:0}
+header,section{padding:24px}
+header{background:#000;border:1px solid #303030;border-radius:24px 24px 0 0}
+.brand,a,button,.row{display:flex;align-items:center;gap:12px}
+.brand{font-weight:750;letter-spacing:.1em;font-size:14px;color:#fff}
+.brand span{margin-left:auto;font-size:13px;font-weight:500;letter-spacing:0;color:#bbb}
+h1{font-size:clamp(24px,6vw,32px);line-height:1.18;margin:22px 0 12px;overflow-wrap:anywhere}
+.row{flex-wrap:wrap;font-size:14px;color:#ccc;gap:5px 16px}
+section{background:#000;border:1px solid #303030;border-top:0;border-radius:0 0 24px 24px}
+h2{font-size:18px;margin:0 0 4px}
+p,footer{margin:0;color:#bbb;font-size:14px}
+a,button{width:100%;margin-top:12px;padding:13px 15px;border-radius:14px;cursor:pointer;text-decoration:none;font:inherit;font-weight:650;color:#fff;border:1px solid #454545;background:#080808;text-align:left}
+a:first-of-type{--accent:#5edefd;--tint:#09202a;margin-top:18px}
+a:last-of-type{--accent:#c0a0ff;--tint:#1d132f}
+a{background:linear-gradient(105deg,var(--tint),#090909);border-color:color-mix(in srgb,var(--accent) 42%,#111)}
+a b{width:34px;height:34px;text-align:center;line-height:34px;border-radius:11px;background:var(--accent);color:#090909;font-weight:850;font-size:19px}
+a span{margin-left:auto;font-size:22px;color:var(--accent)}
+button{justify-content:center;color:#78efbc;border-color:#23523f;background:#061910}
+a:hover,button:hover{filter:brightness(1.25)}
+summary::marker{color:#78efbc}
+:focus-visible{outline:3px solid #facc78;outline-offset:3px}
+.status{display:block;color:#86efd1;text-align:center}
+.status:not(:empty){margin-top:8px}
+details{border-top:1px solid #303030;margin-top:18px;padding-top:14px}
+summary{cursor:pointer;font-weight:600;font-size:15px}
+details p{margin:12px 0}
+footer{text-align:center;padding:16px 8px 0;font-size:13px}
+.fallback-url{width:100%;min-height:90px;word-break:break-all;margin-top:10px}
+@media(max-width:440px){header,section{padding:18px}body{padding:14px 10px}.brand{gap:7px}.brand span{font-size:12px}}
+'''
     return f'''<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer">
-<title>{html.escape(title)}</title><style>
-*{{box-sizing:border-box}}body{{margin:0;background:#101827;color:#ecf3ff;font:17px/1.5 system-ui,sans-serif;min-height:100vh;display:grid;place-items:center;padding:16px}}
-main{{width:100%;max-width:480px;padding:24px;background:#1c293e;border:1px solid #31425e;border-radius:24px}}
-.brand{{color:#7dd3fc;letter-spacing:.12em;font-size:13px}}h1{{font-size:26px;overflow-wrap:anywhere;margin:8px 0}}p{{color:#c1cde0;margin:12px 0 20px}}
-a.button,button{{display:block;width:100%;min-height:50px;text-align:center;text-decoration:none;border-radius:14px;padding:13px;font:inherit;font-weight:700;cursor:pointer}}
-a.button{{background:#5caaff;color:#09182c;margin:24px 0 12px}}
-button{{border:1px solid #5caaff;background:#263d5b;color:#ecf3ff}}button:disabled{{opacity:.6}}button:focus-visible{{outline:3px solid #7dd3fc;outline-offset:3px}}
-small{{display:block;color:#a9bad2;margin-top:12px}}.status{{min-height:1.5em;color:#a7f3d0}}details{{margin-top:28px;border-top:1px solid #405775;padding-top:18px}}summary{{cursor:pointer;font-weight:600}}.fallback-url{{width:100%;min-height:90px;margin-top:12px;word-break:break-all}}
-</style></head><body><main><div class="brand">DKBOX 2.0</div><h1>{html.escape(title)}</h1>
-<p>Личная подписка · профилей: {count}</p>
-<a class="button" href="incy://import/{safe}">Добавить в Incy</a>
-<button id="copy-page" data-copy-value="{safe_page}" data-copy-status="page-copy-status" type="button">Скопировать ссылку</button><small class="status" id="page-copy-status" role="status" aria-live="polite"></small>
-<details><summary>Другое приложение</summary>
-<p>Добавьте адрес подписки в приложении:</p>
-<button id="copy-link" data-copy-value="{safe}" data-copy-status="copy-status" type="button">Скопировать адрес подписки</button><small class="status" id="copy-status" role="status" aria-live="polite"></small>
-<small>Incy и Rawline получают правила и обход приложений. Happ получает правила маршрутизации. В v2rayNG правила нужно настроить отдельно.</small></details>
-<small>Личная ссылка. Передавайте её только владельцу подписки.</small></main><script>{COPY_SCRIPT}</script></body></html>'''.encode()
+<meta name="theme-color" content="#000000"><title>{html.escape(title)}</title><style>{styles}</style></head>
+<body><main><header><div class="brand"><svg aria-hidden="true" width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2"><circle cx="16" cy="16" r="10"/><ellipse cx="16" cy="16" rx="16" ry="5" transform="rotate(-32 16 16)"/><circle cx="26" cy="6" r="2" fill="currentColor"/></svg>DKBOX<span>Личная подписка</span></div>
+<h1>{name}</h1><div class="row"><span>Профилей · <strong>{int(count)}</strong></span><span>Обновляется раз в час*</span></div><p style="font-size:13px;margin-top:8px">* Если в приложении включено автообновление с этим интервалом.</p></header>
+<section><h2>Добавить подписку</h2><p>Выберите установленное приложение и подтвердите импорт.</p>
+<a href="incy://import/{safe}"><b aria-hidden="true">I</b>Добавить в Incy<span aria-hidden="true">↗</span></a>
+<a href="happ://add/{safe}"><b aria-hidden="true">H</b>Добавить в Happ<span aria-hidden="true">↗</span></a>
+<button id="copy-page" data-copy-value="{html.escape(base_url,quote=True)}" data-copy-status="page-copy-status" type="button"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="7" y="7" width="11" height="11" rx="2"/><path d="M4 13H3Q2 13 2 11V4Q2 2 4 2H11Q13 2 13 4V5"/></svg>Скопировать ссылку</button>
+<small class="status" id="page-copy-status" role="status" aria-live="polite"></small>
+<details><summary>NextGateway (NG)</summary>
+<p>Скопируйте ссылку и вставьте её в поле адреса подписки в NG. В заголовках укажите User-Agent <strong>v2rayNG</strong>. После добавления нажмите «Обновить», чтобы загрузить подключения.</p>
+<button id="copy-ng" data-copy-value="{html.escape(base_url,quote=True)}" data-copy-status="ng-status" type="button">Скопировать для NextGateway</button>
+<small class="status" id="ng-status" role="status" aria-live="polite"></small>
+<p>NG получит список подключений. Маршрутизацию настройте в самом шлюзе.</p></details>
+<details><summary>Другое приложение или ручной импорт</summary>
+<p>Если кнопка не открывает приложение, скопируйте адрес ниже. В разделе «Подписки» нажмите «+», вставьте адрес и обновите список.</p>
+<button id="copy-link" data-copy-value="{safe}" data-copy-status="copy-status" type="button">Скопировать адрес для импорта</button><small class="status" id="copy-status" role="status" aria-live="polite"></small>
+<p>Incy и Rawline получают правила и обход приложений. Happ получает правила маршрутизации. В v2rayNG правила нужно настроить отдельно.</p>
+</details><details><summary>Как обновлять подписку</summary>
+<p>Включите автообновление в приложении. Рекомендуемый интервал — один час. Чтобы получить изменения сразу, обновите подписку вручную.</p>
+<p>Если браузер показывает список ключей, используйте ссылку для просмотра страницы.</p>
+<button data-copy-value="{safe_page}" data-copy-status="open-status" type="button">Скопировать ссылку на страницу</button><small class="status" id="open-status" role="status"></small></details></section>
+<footer>Ссылка даёт доступ к вашим подключениям.<br>Не пересылайте её другим людям.</footer></main><script>{COPY_SCRIPT}</script></body></html>'''.encode()
 
 
 def profile_title(c):
@@ -202,7 +242,7 @@ def full_config(c):
         result['outbounds'][0]['settings']['vnext'][0]['users'][0]['encryption']=c['encryption']
     return result
 
-def headers(packages, full=False, incy=True, supported=True, title=None):
+def headers(packages, full=False, incy=True, supported=True, title=None, geo_host=None):
     from app_bypass import validate
     packages=validate(packages)
     h={'Profile-Title':'base64:'+base64.b64encode((title or TITLE).encode()).decode(),
@@ -212,7 +252,7 @@ def headers(packages, full=False, incy=True, supported=True, title=None):
         return {k:v for k,v in h.items() if not k.startswith('Per-App-')}
     if not full or incy:
         updated=int(max(Path(__file__).stat().st_mtime,(ROOT/'scripts/client_policy.py').stat().st_mtime,GEO.stat().st_mtime))
-        p=profile(NODE.get('subscription_address',NODE['address']),updated=updated,own_zones=NODE['own_zones']);p['Name']='DKBOX 2.0 • RU Direct • '+NODE['node'].upper()
+        p=profile(geo_host or NODE.get('subscription_address',NODE['address']),updated=updated,own_zones=NODE['own_zones']);p['Name']='DKBOX 2.0 • RU Direct • '+NODE['node'].upper()
         h['Routing']=('incy' if incy else 'happ')+'://routing/onadd/'+base64.b64encode(json.dumps(p,ensure_ascii=False,separators=(',',':')).encode()).decode()
         h['Routing-Geo-Update-Interval']='24'
         if not incy:

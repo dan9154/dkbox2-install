@@ -117,3 +117,86 @@ def transport_restart_budget(previous, now, age, eligible=True):
     restart=reason is None
     if restart:times.append(now)
     return {'transport_restarts':times,'recovery_wait':reason},restart
+
+
+# Only called for opt-in managed regional routes. No client cookies or identifiers.
+def regional_probe(port, *, ephemeral=False, remote=False):
+    if int(port) not in PORTS and not (ephemeral and 1024<=int(port)<=65535):
+        raise ValueError('Unknown regional listener')
+    data=diagnose(port,'aqz-KE-bpKQ',remote=True) if remote else diagnose(port,'aqz-KE-bpKQ')
+    code=data.get('next',data.get('http',0))
+    ok=code==200 and data.get('status')=='OK' and data.get('comments') is True
+    reason=('ok' if ok else data['failure'] if data.get('failure') else 'login_required' if data.get('status')=='LOGIN_REQUIRED'
+            else 'redirect' if data.get('http') in (301,302,303,307,308)
+            else 'comments_failed' if data.get('status')=='OK' and data.get('comments') is not True
+            else 'region_probe_failed')
+    return dict(ok=ok,http_code=code,region=data.get('gl'),checked_at=time.time(),reason=reason,
+                page_ms=data.get('ms'),comments_ms=data.get('comments_ms'))
+
+
+def comments_token(tree):
+    if isinstance(tree, dict):
+        if 'itemSectionRenderer' in tree:
+            section = tree['itemSectionRenderer']
+            if section.get('sectionIdentifier') == 'comment-item-section' or section.get('targetId') == 'comments-section':
+                for item in section.get('contents', []):
+                    endpoint = item.get('continuationItemRenderer', {}).get('continuationEndpoint', {})
+                    token = endpoint.get('continuationCommand', {}).get('token')
+                    if isinstance(token, str) and token:
+                        return token
+        for child in tree.values():
+            found = comments_token(child)
+            if found:
+                return found
+    elif isinstance(tree, list):
+        for item in tree:
+            found = comments_token(item)
+            if found:
+                return found
+
+
+def diagnose(port, video, *, remote=False):
+    import re, subprocess as sp
+    if video not in ('aqz-KE-bpKQ', 'jNQXAC9IVRw'):
+        raise ValueError('Unknown control video')
+    # Remote checks traverse an extra relay and a CPU-limited probe core.
+    limit=7 if remote else 5
+    base = ['curl','-q','--compressed','--noproxy','','--max-time',str(limit),'--max-filesize','6291456',
+            '--socks5-hostname','127.0.0.1:'+str(port), '-sS','-w','\n%{http_code}']
+    start=time.monotonic()
+    report={}
+    phase='page'
+    try:
+        p=sp.run(base+['https://www.youtube.com/watch?v='+video+'&hl=en'],capture_output=True,timeout=limit+2)
+        page,_,code=p.stdout.decode(errors='replace').rpartition('\n')
+        report.update(http=int(code),ms=round(1000*(time.monotonic()-start)))
+        if p.returncode:
+            report['failure']='page_timeout' if p.returncode==28 else 'page_transfer_failed'
+        if code!='200' or p.returncode:
+            return report
+        gl=re.search(r'"GL"\s*:\s*"([A-Z]{2})"',page)
+        play=re.search(r'"playabilityStatus":\{"status":"([A-Z_]{1,32})"',page)
+        report.update(gl=gl[1] if gl else None,status=play[1] if play else None)
+        version=re.search(r'"INNERTUBE_CLIENT_VERSION":"([A-Za-z0-9._-]{1,60})"',page)
+        data=re.search(r'var ytInitialData\s*=\s*',page)
+        report.update(version=bool(version),initial=bool(data))
+        if not version or not data or report['status']!='OK':
+            return report
+        token=comments_token(json.JSONDecoder().raw_decode(page[data.end():])[0])
+        if not token:
+            return dict(report,comments='unknown')
+        body=dict(context=dict(client=dict(clientName='WEB',clientVersion=version[1],hl='en')),continuation=token)
+        phase='comments'
+        start=time.monotonic()
+        p=sp.run(base+['-H','Content-Type: application/json','--data-binary','@-',
+            'https://www.youtube.com/youtubei/v1/next'],input=json.dumps(body).encode(),capture_output=True,timeout=limit+2)
+        report['comments_ms']=round(1000*(time.monotonic()-start))
+        if p.returncode:
+            report['failure']='comments_timeout' if p.returncode==28 else 'comments_transfer_failed'
+        payload,_,code=p.stdout.rpartition(b'\n')
+        report.update(next=int(code),comments=bool(not p.returncode and code==b'200' and b'"commentThreadRenderer":' in payload))
+    except sp.TimeoutExpired:
+        report.update(incomplete=True,failure=phase+'_timeout')
+    except (ValueError,TypeError,AttributeError,sp.SubprocessError,OSError):
+        report['incomplete']=True
+    return report

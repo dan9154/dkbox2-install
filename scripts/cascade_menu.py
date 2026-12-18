@@ -20,15 +20,15 @@ def select_profile(ui,rows,direction=True):
    selected=tests if group=='tests' else ordinary
    while True:
     transports=list(dict.fromkeys(r['menu']['transport'] for r in selected))
-    transport=ui.select_items('🔌 Транспорт · '+chosen,[{'id':t,'label':t} for t in transports]) if group!='tests' and len(transports)>1 else None
-    if group!='tests' and len(transports)>1 and transport is None:break
+    transport=ui.select_items('🔌 Транспорт · '+chosen,[{'id':t,'label':t} for t in transports]) if len(transports)>1 else None
+    if len(transports)>1 and transport is None:break
     variants=[r for r in selected if transport is None or r['menu']['transport']==transport]
     variants=sorted(variants,key=lambda r:(r['menu'].get('test_number') or 0,{'IPv4':0,'IPv6':1,'AUTO 6→4':2}.get(r['menu']['family'],3),r['menu']['family'],r['id']))
-    labels=[('🧪 ТЕСТ '+str(r['menu']['test_number'])+' · ' if group=='tests' else '')+r['menu']['family'] for r in variants]
+    labels=[(('☁ СХЕМА 7' if r['menu']['test_number']==7 else '🧪 ТЕСТ '+str(r['menu']['test_number']))+' · ' if group=='tests' else '')+r['menu']['family'] for r in variants]
     options=[{'id':r['id'],'label':label+(' · вариант '+str(i+1) if labels.count(label)>1 else '')} for i,(r,label) in enumerate(zip(variants,labels))]
     picked=ui.select_items(('🧪 WARP-тесты' if group=='tests' else transport or transports[0])+' · '+chosen,options,intro='Выберите подключение. Просмотр настроек ничего не меняет.')
     if picked is not None:return picked
-    if group=='tests' or len(transports)==1:break
+    if len(transports)==1:break
    if len(groups)==1:break
   if not direction:return None
 
@@ -112,11 +112,32 @@ def reserve_summary(rows,names):
  return lines
 
 
+def regional_summary(rows):
+ if len(rows)!=2 or rows[0].get('display',{}).get('number') not in (7,8) or not rows[0].get('reserve'):return []
+ entry,exit=(r['node'].upper() for r in rows)
+ info=rows[0].get('channel',{})
+ lines=[entry+' → '+exit+' · '+warp_channel(rows[0].get('via_warp','off')),
+        '▶ YouTube · предпочтение RU, при равных условиях WARP '+exit,
+        '🛟 Второй выход · WARP '+entry]
+ if rows[1].get('available') and rows[1].get('choice',{}).get('traffic')=='youtube':
+  lines.append('🌐 Остальное · '+exit+' без WARP, с учётом правил')
+ else:lines.append('⚠ Проверьте настройки выходной ноды')
+ current=info.get('current')
+ if current=='next':lines.append('Выбран WARP '+exit)
+ elif current=='failed':lines.append('⚠ Обе проверки не прошли')
+ elif current in ('ipv4-only','ipv6-only','auto','node'):lines.append('Выбран WARP '+entry)
+ else:lines.append('Текущий выход не подтверждён')
+ for k,n in [('local_gl',entry),('remote_gl',exit)]:
+  if info.get(k):lines.append('Регион YouTube на '+n+' · '+info[k])
+ return lines
+
+
 def traffic_summary(data):
  """Show independent link and exit policies, never infer live availability."""
  from operator_console import width,cells
  rows=data['stages']
  if not rows:return ['Сведения о ступенях недоступны.']
+ if regional_summary(rows):return regional_summary(rows)
  names=[r['node'].upper() for r in rows]
  exits=[exit_point(rows,True),exit_point(rows,False)]
  table=[('📱 Устройство → '+names[0],'VPN')]
@@ -197,6 +218,7 @@ def route_tree(data):
  """Draw the common prefix once, then branch where each policy exits."""
  rows=data['stages']
  if not rows:return ['Сведения о ступенях недоступны.']
+ if regional_summary(rows):return ['📱 Устройство → '+rows[0]['node'].upper()]+regional_summary(rows)
  names=[r['node'].upper() for r in rows]
  points=[exit_point(rows,True),exit_point(rows,False)]
  labels=['▶️ YouTube','🌐 Остальные сайты']
@@ -229,6 +251,14 @@ def route_card(data):
  if display.get('transport'):
   lines.append('📡 '+display['transport']+(' · '+str(display['port']) if display.get('port') else ''))
  lines.extend(traffic_summary(data))
+ observed=rows[-1].get('region_observed')
+ if observed:
+  import time
+  source='дополнительный WARP' if observed['extra'] else 'основная пара WARP'
+  lines.append('▶ YouTube на '+rows[-1]['node'].upper()+' · '+observed['country']+' · '+source+' · '+str(max(0,int(time.time()-observed['checked_at'])))+' с назад')
+ if rows[-1].get('region','auto')!='auto':
+  from warp_menu import region_label
+  lines.append('🌍 Предпочтение на '+rows[-1]['node'].upper()+' · '+region_label(rows[-1]['region']))
  for r in rows[:-1]:
   if r.get('next_node') and r.get('via_warp') in ('ipv4-only','ipv6-only'):
    lines.append('⚪ '+r['node'].upper()+' → '+r['next_node'].upper()+' · резерв WARP выключен')
@@ -328,7 +358,7 @@ def stages(ui,operation=None):
    via=data['stages'][0].get('via_warp')
    links=[{'id':'link','label':'🛟 Межнодовый WARP · '+('перейти на IPv4 без резерва' if via=='auto' else 'AUTO · сначала IPv4, резерв IPv6')}] if len(data['stages'])==2 and via in ('ipv4-only','auto') else []
    number=data['stages'][0].get('display',{}).get('number')
-   title=('🧪 ТЕСТ '+str(number) if number else '🧭 Каскад')+' · '+heading
+   title=('☁ СХЕМА 7' if number==7 else '🧪 ТЕСТ '+str(number) if number else '🧭 Каскад')+' · '+heading
    options=[{'id':'map','label':'🗺 Показать схему маршрута'},{'id':'edit','label':'⚙ Настроить WARP и резервы'}]+links
    if repair:options.append({'id':'youtube','label':'🔧 Передавать YouTube далее по каскаду'})
    options.extend([{'id':'probe','label':'🩺 Проверить IP и задержку' if data.get('intent')=='create' else '🩺 Задержка между нодами'},{'id':'details','label':'📋 Правила, история и пользователи'},{'id':'refresh','label':'🔄 Обновить сведения'}])
@@ -366,8 +396,27 @@ def stages(ui,operation=None):
   for i,r in enumerate(rows[:-1]):
    pair=rows[i:i+2]
    warn_duplicate_youtube(ui,[v['node'] for v in pair],{v['node']:v['choice'] for v in pair if v['choice']},bool(r.get('reserve')))
-  selected=ui.select_items('Какую ступень изменить?',[{'id':r['node'],'label':ui.console.node_label(r['node'])+' · '+(STATUS_TRAFFIC[r['choice']['traffic']]+' · '+('как у ноды' if r['choice']['family']=='node' else MODES[r['choice']['family']]) if r['available'] else r['reason'])} for r in rows]+[{'id':'reserve','label':'🛟 Резерв YouTube на следующую ступень: '+('включён' if active else 'выключен')},{'id':'local-reserve','label':'🛟 Резерв WARP на выходной ноде: '+('включён' if rows[-1].get('reserve') else 'выключен')}])
+  from warp_menu import region_label,region_choice
+  end=rows[-1]
+  mode=(end.get('choice') or {}).get('traffic')
+  default=end.get('region_default')
+  region_options=[]
+  if mode in ('youtube','all'):
+   region_options=[{'id':'geo-exit','label':'🌍 Регион выхода '+end['node'].upper()+' · '+region_label(end.get('region','auto'),default)}]
+  selected=ui.select_items('Какую ступень изменить?',[{'id':r['node'],'label':ui.console.node_label(r['node'])+' · '+(STATUS_TRAFFIC[r['choice']['traffic']]+' · '+('как у ноды' if r['choice']['family']=='node' else MODES[r['choice']['family']]) if r['available'] else r['reason'])} for r in rows]+region_options+[{'id':'reserve','label':'🛟 Резерв YouTube на следующую ступень: '+('включён' if active else 'выключен')},{'id':'local-reserve','label':'🛟 Резерв WARP на выходной ноде: '+('включён' if rows[-1].get('reserve') else 'выключен')}])
   if selected is None:editing=False;continue
+  if selected=='geo-exit':
+   if default=='RU':ui.print('Схема 7 сохраняет приоритет RU между нодами. Здесь выбирается регион только внутри выходной ноды.')
+   value=region_choice(ui,mode,end.get('region','auto'),default)
+   if not value:continue
+   params={'operation':operation,'region':value}
+   p=ui.read_payload('chain-region-plan',params)
+   if p and p.get('changed'):
+    ui.print('Регион выхода '+end['node'].upper()+' · '+region_label(value,default))
+    ui.print('Только этот каскад. Регион применяется к трафику, дошедшему до выхода. Правило имеет приоритет над местным резервом. Перезапустится Xray выходной ноды.')
+    ui.rpc('chain-region-set',{**params,'expected':p['expected']},mutation=True)
+   elif p:ui.print('Регион уже настроен.')
+   continue
   if selected=='local-reserve':
    family=ui.select_items('Независимый запасной туннель WARP на '+rows[-1]['node'].upper(),[{'id':'ipv4-only','label':'IPv4'},{'id':'ipv6-only','label':'IPv6'},{'id':'auto','label':'AUTO'}])
    if family is None:continue
@@ -436,6 +485,13 @@ def create(ui):
  policies=creation_policies(ui,[entry]+[h['node'] for h in hops])
  if policies is None:return
  route_summary(ui,entry,hops,policies)
+ region='auto'
+ mode=policies[hops[-1]['node']]['traffic']
+ if mode in ('youtube','all'):
+  from warp_menu import region_choice,region_label
+  region=region_choice(ui,mode,suggest=remote['relay'].get('region_default','auto'))
+  if not region:return
+  ui.print('Регион выхода: '+region_label(region))
  name=ui.named_id('Название каскада',[r['id'] for r in info['node']['managed']])
  users=[]
  if info['node'].get('users'):
@@ -443,18 +499,19 @@ def create(ui):
   if users is None:return
  ui.print('Профиль создаётся на входной ноде '+entry.upper()+'. Назначения прежних пользователей не меняются.')
  ui.print('⚠ Применение перезапустит службы участвующих нод. После внешнего теста подтвердите результат за 5 минут, иначе откат.')
- ui.rpc('chain-create',{'spec':{'name':name,'entry':entry,'source':source,'hops':hops,'warp':policies,**({'users':users} if users else {})}},mutation=True)
+ ui.rpc('chain-create',{'spec':{'name':name,'entry':entry,'source':source,'hops':hops,'warp':policies,**({'region':region} if region!='auto' else {}),**({'users':users} if users else {})}},mutation=True)
 
 def view(ui):
  while True:
   ui.title('🔀 Каскады · управление с главной')
-  ui.menu('1. ➕ Создать каскад с любой входной нодой\n2. ⚙️ Существующие каскады и их настройки\n3. 📋 Подтверждение, восстановление и удаление\n4. 🧭 Схема трафика и WARP\n5. 🔁 Автоматическое создание для добавленной ноды\n0. Назад · M. Главное меню')
+  ui.menu('1. ➕ Создать каскад с любой входной нодой\n2. ⚙️ Существующие каскады и их настройки\n3. 📋 Подтверждение, восстановление и удаление\n4. 🧭 Схема трафика и WARP\n5. 🔁 Автоматическое создание для добавленной ноды\n6. ☁ Создать WARP по схеме 1–7\n0. Назад · M. Главное меню')
   choice=ui.prompt()
   if choice=='0':return
   if choice=='1':create(ui)
-  elif choice=='5':
+  elif choice in ('5','6'):
    import cascade_enrollment
-   cascade_enrollment.menu(ui)
+   if choice=='6':cascade_enrollment.menu(ui,warp_only=True)
+   else:cascade_enrollment.menu(ui)
   elif choice=='2':
    data=ui.read_payload('chain-list',{'node':None})
    if not data:continue

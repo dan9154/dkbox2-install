@@ -19,16 +19,21 @@ def access(coordinator=False, exclusive=False):
     import fcntl
     c=cluster_menu.settings()
     pending=Path(c['database']).parent/'native-handover.pending'
-    if not exclusive and pending.exists():raise ValueError('Перенос управления ещё не завершён; запись временно закрыта')
     path=Path(c['database']).parent/'writers.lock'
     fd=os.open(path,os.O_CREAT|os.O_RDWR|getattr(os,'O_NOFOLLOW',0),0o600)
     try:
         try:fcntl.flock(fd,(fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)|fcntl.LOCK_NB)
         except BlockingIOError:raise ValueError('Есть выполняющаяся операция или открытый раздел управления; вернитесь в главное меню') from None
+        # A transfer may have left a pending marker just before we locked.
+        # Only the exclusive recovery path can proceed in that situation.
+        if not exclusive and (pending.exists() or pending.is_symlink()):raise ValueError('Перенос управления ещё не завершён; запись временно закрыта')
         state=cluster_menu.local(c,'status')
         if not exclusive and state['frozen']:raise ValueError('Перенос главной роли: изменения приостановлены')
         if coordinator and state['state']['primary']!=c['node']:raise ValueError('Общие изменения выполняются через текущую главную ноду')
-        yield
+        if coordinator:
+            from cluster_election import writer
+            with writer(c,state['state']):yield
+        else:yield
     finally:os.close(fd)
 
 

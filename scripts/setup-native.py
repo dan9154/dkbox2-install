@@ -46,9 +46,8 @@ def collect(read=input):
     node = validate_node({'node': node_id, 'ipv4': address, 'routing_region': region, 'site': site,
                           'address': vpn, 'own_zones': list(dict.fromkeys([site_zone, vpn_zone])),
                           'owner': owner, 'xray_version': version})
-    role = choose('Роль управления', ('primary', 'secondary'), 'secondary', read)
-    primary = node_id if role == 'primary' else ask('ID главной ноды', read=read)
-    if not re.fullmatch('[a-z][a-z0-9-]{0,20}', primary):raise ValueError('Некорректный ID главной ноды')
+    role = choose('Инфраструктура: primary — создать новую, secondary — присоединиться к существующей', ('primary', 'secondary'), 'secondary', read)
+    primary = node_id if role == 'primary' else '@plan'
     lampac = choose('Lampac: closed — по коду, open — открытая маскировка', ('closed', 'open'), 'closed', read)
     ts = choose('Встроенный TorrServer', ('yes', 'no'), 'no', read) if lampac == 'closed' else 'no'
     modules = ask('Модули закрытого Lampac через запятую, либо none', 'online', read) if lampac == 'closed' else ''
@@ -97,25 +96,46 @@ def collect(read=input):
         path=Path(ask('Путь к приватному плану подключения этой ноды',read=read)).expanduser().resolve()
         options+=['--cluster-plan',str(path)]
         print('Будет проверен подготовленный план. Общий HTTPS и DNS-переключение требуют отдельной проверки; рабочие SSH-ключи не заменяются.')
-        if choose('Подготовить отдельный обычный сайт для адреса подписок',('yes','no'),'no',read)=='yes':
+        if choose('Подготовить общий адрес подписок',('yes','no'),'no',read)=='yes':
             node['subscription_address']=domain(ask('Общий нейтральный адрес подписок',read=read))
-            style=choose('Оформление: journal — журнал, gallery — галерея, notes — заметки',
-                         ('journal','gallery','notes'),'journal',read)
-            title=ask('Название отдельного сайта этой ноды',read=read)
-            description=ask('Краткое описание сайта',read=read)
-            articles=[]
-            for number in range(1,4):
-                articles.append({'title':ask('Заголовок материала '+str(number),read=read),
-                                 'text':ask('Текст материала '+str(number),read=read)})
-            node['subscription_website']={'title':title,'description':description,'style':style,'articles':articles}
+            node['subscription_origin']=node['address']
+            if choose('Подготовить отдельный сайт',('yes','no'),'no',read)=='yes':
+                style=choose('Оформление: journal — журнал, gallery — галерея, notes — заметки',
+                             ('journal','gallery','notes'),'journal',read)
+                title=ask('Название отдельного сайта этой ноды',read=read)
+                description=ask('Краткое описание сайта',read=read)
+                articles=[]
+                for number in range(1,4):
+                    articles.append({'title':ask('Заголовок материала '+str(number),read=read),
+                                     'text':ask('Текст материала '+str(number),read=read)})
+                node['subscription_website']={'title':title,'description':description,'style':style,'articles':articles}
+            else:
+                node['subscription_lampac_redirect']=True
             validate_node(node)
-            print('Материалы сайта будут подготовлены отдельно от Lampac. Публикация общего HTTPS требует проверки сертификата и маршрута на каждой ноде.')
-            if choose('Подготовить сертификат и применить отдельный HTTPS после установки адаптера',('yes','no'),'no',read)=='yes':
+            print('Публикация общего HTTPS требует проверки сертификата и маршрута на каждой ноде.')
+            orbit=choose('DNS подписок: manual — вручную без токена, https — обычный HTTPS, create/join — зона с API',('https','manual','create','join'),'manual',read)
+            if orbit=='manual':
+                options.append('--orbit-manual')
+            elif orbit=='join':
+                options.append('--orbit-join')
+            elif orbit=='create':
+                from subscription_https import credentials
+                ini=credentials(Path(ask('Приватный INI Cloudflare на первой ноде',read=read)).expanduser().resolve())
+                options+=['--orbit-authority','--subscription-https-credentials',str(ini)]
+            elif choose('Подготовить сертификат и применить отдельный HTTPS после установки адаптера',('yes','no'),'no',read)=='yes':
                 credential=Path(ask('Путь к приватному INI-файлу Certbot Cloudflare',read=read)).expanduser().resolve()
                 from subscription_https import credentials
                 credentials(credential)
                 options+=['--subscription-https-credentials',str(credential)]
                 print('Нужен установленный модуль Certbot dns-cloudflare. Записи A/AAAA этим этапом не переключаются.')
+    if any(flag in options for flag in ('--orbit-manual','--orbit-join','--orbit-authority')):
+        if choose('Автовыбор с ограниченными ключами для 3–7 нод. Для двух останется ручная передача',('yes','no'),'no',read)=='yes':
+            options.append('--coordinator-auto')
+    if role=='secondary' and '--cluster-plan' not in options:
+        coordinator=ask('Имя действующего координатора',read=read)
+        if not re.fullmatch('[a-z][a-z0-9-]{0,20}',coordinator) or coordinator==node_id:
+            raise ValueError('Проверьте имя действующего координатора')
+        options[options.index('--primary')+1]=coordinator
     return node, options
 
 

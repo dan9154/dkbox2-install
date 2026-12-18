@@ -31,15 +31,24 @@ def remote_args(c,node,purpose):
 
 @guarded(coordinator=True)
 def sync(c):
+    return sync_snapshot(c)
+
+
+def sync_snapshot(c):
     status=local(c,'status');state=status['state']
     if status['frozen'] or state['primary']!=c['node']:raise ValueError('Синхронизацию запускает доступная главная нода')
     snapshot=local(c,'export');operation=uuid.uuid4().hex;results=[]
     for node in snapshot['state']['members']:
         if node==c['node']:continue
-        try:
-            p=subprocess.run(remote_args(c,node,'replica'),input=json.dumps({'id':operation,'snapshot':snapshot}),text=True,capture_output=True,timeout=90)
-            ok=p.returncode==0 and json.loads(p.stdout).get('ok') is True
-        except (ValueError,subprocess.SubprocessError):ok=False
+        # Reuse the same operation ID when the receiver committed but
+        # its acknowledgement was lost. Go rejects conflicting replays.
+        request=json.dumps({'id':operation,'snapshot':snapshot})
+        for attempt in range(2):
+            try:
+                p=subprocess.run(remote_args(c,node,'replica'),input=request,text=True,capture_output=True,timeout=90)
+                ok=p.returncode==0 and json.loads(p.stdout).get('ok') is True
+            except (ValueError,subprocess.SubprocessError):ok=False
+            if ok:break
         results.append((node,ok))
     return results
 
@@ -52,16 +61,38 @@ def publish(c):
         path=Path(folder)/'bundle.json'
         p=subprocess.run(['python3',str(Path(__file__).with_name('subscription_replica_export.py')),str(path)],capture_output=True,timeout=120)
         if p.returncode:raise ValueError('Не удалось подготовить согласованную подписку')
-        local(c,'publish',{'id':uuid.uuid4().hex,'expected':status['state'],'bundle':json.loads(path.read_text())})
+        bundle=json.loads(path.read_text())
+        from cluster_election import enabled
+        if enabled(c):
+            from cluster_election import recent
+            if recent(c) and local(c,'export')['bundle']==bundle:return
+        local(c,'publish',{'id':uuid.uuid4().hex,'expected':status['state'],'bundle':bundle})
+        if enabled(c):return sync_snapshot(c)
 
 
 def open_console(c):
     status=local(c,'status')
     if status['frozen']:raise ValueError('Перенос роли: изменения временно запрещены')
     primary=status['state']['primary']
-    if primary==c['node']:raise ValueError('Вы уже на главной: используйте обычные разделы меню')
+    if primary==c['node']:
+        print('Управление уже здесь. Вернитесь в главное меню клавишей M.')
+        return
     p=subprocess.run(remote_args(c,primary,'console'))
-    if p.returncode:raise ValueError('Главная недоступна или отказала во входе; локальное управление не повышено')
+    if p.returncode:
+        from cluster_election import enabled
+        if enabled(c):
+            print('Нет связи с консолью '+primary.upper()+'. Проверяю решение участников…',flush=True)
+            from cluster_election import tick
+            tick(c)
+            updated=local(c,'status')
+            target=updated['state']['primary']
+            if target!=primary and not updated['frozen']:
+                if target==c['node']:
+                    print('Управление перешло сюда. Нажмите M для обновления меню.')
+                    return
+                if subprocess.run(remote_args(c,target,'console')).returncode==0:return
+            raise ValueError('Новый координатор пока не подтверждён. Состояние доступно в пункте 1.')
+        raise ValueError('Нет доступа к координатору. Автоматические выборы выключены.')
 
 
 def prepare_transfer(c,target):
@@ -87,11 +118,12 @@ def view(ui):
     c=settings()
     while True:
         ui.title('🌐 Управление схемой и реплики подписок')
-        ui.menu('1. Главная нода и версия данных\n2. Управлять всей схемой через главную\n3. Передать текущую подписку резервным адаптерам\n4. Журнал репликации\n5. Подготовить актуальные подписки\n6. Подготовить архив для переноса главной роли\n7. Доступность общего адреса подписки\n8. Перенести главную роль\n9. Продолжить или отменить перенос\n10. Восстановить изменения пользователей\n0. Назад · M. Главное меню')
+        ui.menu('1. Координатор и версия данных\n2. Управлять всей схемой\n3. Передать текущую подписку резервным адаптерам\n4. Журнал репликации\n5. Подготовить актуальные подписки\n6. Подготовить архив для переноса главной роли\n7. Подписки · доступность и DNS\n8. Перенести главную роль\n9. Продолжить или отменить перенос\n10. Восстановить изменения пользователей\n0. Назад · M. Главное меню')
         choice=ui.prompt()
         if choice=='0':return
         if choice=='1':
-            s=local(c,'status');print('Главная:',s['state']['primary'],'· версия:',s['state']['revision'],'· подписок:',s['subscriptions']);print('Изменения:', 'приостановлены' if s['frozen'] else 'через главную ноду')
+            from cluster_election import summary
+            print(summary(c,local(c,'status')))
         elif choice=='2':open_console(c)
         elif choice=='3':
             if ui.prompt('Передать уже подготовленную версию? Введите да: ').lower()=='да':
@@ -108,16 +140,40 @@ def view(ui):
                 if ui.prompt('Подготовить архив? Введите да: ').lower()=='да':
                     result=prepare_transfer(c,target);print('Архив:',result['archive'],'· файлов:',result['files']);print('Для переноса используйте пункт 8; он отдельно проверит готовность всех участников.')
         elif choice=='7':
+            from orbit_authority import PUBLIC
+            if PUBLIC.is_file():
+                from orbit_recovery import report
+                try:
+                    from orbit_manual import report as instructions
+                    print(report(c))
+                    print('Проверяю DNS у провайдера…',flush=True)
+                    print(instructions(json.loads(PUBLIC.read_text())))
+                except (ValueError,OSError,KeyError,subprocess.SubprocessError):
+                    print('Не удалось подтвердить состояние Orbit. Проверьте службы и журнал.')
+                ui.prompt('Enter — назад: ')
+                continue
             from subscription_failover import CONFIG as failover_config,run as observe
-            if not failover_config.exists():print('Наблюдатель на этой ноде не настроен. Он должен работать отдельно от серверов выдачи подписки.');continue
+            if not failover_config.exists():print('Переключение адреса на этой ноде пока не подключено.');continue
+            policy=json.loads(failover_config.read_text())
+            if policy.get('quorum'):
+                count=len(policy['endpoints'])
+                print(f"Для смены адреса нужно голосов — {count//2+1} из {count}")
+                print('Порядок выдачи — '+' → '.join(e['node'].upper() for e in policy['endpoints']))
+            else:print('Прежний режим с одной управляющей нодой')
             result=observe(False)
             print({'preview':'Подготовлено переключение','unchanged':'Текущий адрес сохранён','no-healthy-replica':'Нет подходящей подтверждённой реплики'}.get(result['status'],'Требуется проверка'))
             if result.get('target'):print('Сервер выдачи:',result['target'])
             if result.get('stale'):print('⚠ Используется последняя доступная версия: новые изменения и отзывы могут ещё не попасть в неё.')
             print('Личные ключи подписок не меняются. Переключение учитывает кеш DNS.')
             if result.get('would_change') and ui.prompt('Применить подготовленное переключение? Введите да: ').lower()=='да':
-                result=observe(True);print('Подтверждено' if result.get('changed') else 'Изменений нет; состояние перепроверено')
+                result=observe(True)
+                if result['status']=='waiting-quorum':print('Большинство пока не подтвердило смену адреса. DNS сохранён.')
+                else:print('Подтверждено' if result.get('changed') else 'Изменений нет, состояние перепроверено')
         elif choice=='8':
+            from cluster_election import enabled
+            if enabled(c):
+                print('Включены выборы координатора. Ручной перенос заблокирован.')
+                continue
             from cluster_transfer_rpc import run
             state=local(c,'status')['state']
             if c['node']!=state['primary']:print('Откройте меню текущей главной через пункт 2.');continue

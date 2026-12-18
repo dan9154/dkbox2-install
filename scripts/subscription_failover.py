@@ -1,7 +1,6 @@
-"""Opt-in single observer for a dedicated subscription hostname.
+"""Opt-in standalone or quorum DNS controller for a dedicated subscription hostname.
 
-No registration, VPN changes or implicit DNS adoption. The observer must be
-outside the replica endpoints. DNS writes require marked record IDs and explicit
+No registration, VPN changes or implicit DNS adoption. Standalone mode requires a separate host. DNS writes require marked record IDs and explicit
 apply; its failure leaves DNS untouched. Private configuration is never printed.
 """
 import argparse
@@ -33,7 +32,9 @@ def private_text(path):
 
 def validate(c):
     required={'observer','hostname','zone','records','endpoints','token_file','health_key_file','database','failure_threshold','recovery_threshold','automatic','purpose','stale_policy'}
-    if set(c)!=required or c['purpose']!='subscriptions-only':raise ValueError('Нужна отдельная конфигурация адреса подписки')
+    if type(c.get('failback',False)) is not bool:raise ValueError('Invalid failback option')
+    if type(c.get('quorum',False)) is not bool:raise ValueError('Invalid voting option')
+    if set(c)-{'failback','quorum'}!=required or c['purpose']!='subscriptions-only':raise ValueError('Нужна отдельная конфигурация адреса подписки')
     from mtproto_model import hostname
     hostname(c['hostname'])
     if not ID.fullmatch(c['observer']) or not re.fullmatch('[a-f0-9]{32}',c['zone']):raise ValueError('Некорректный наблюдатель или зона')
@@ -44,13 +45,17 @@ def validate(c):
     if not 2<=len(c['endpoints'])<=32:raise ValueError('Нужно минимум две реплики')
     names=set();addresses=set()
     for e in c['endpoints']:
-        if set(e)!={'node','addresses'} or not ID.fullmatch(e['node']) or e['node'] in names or e['node']==c['observer']:raise ValueError('Наблюдатель должен быть вне обслуживающих реплик')
+        if 'health_key_file' in e and not Path(e['health_key_file']).is_absolute():raise ValueError('Absolute health key path required')
+        if set(e)-{'health_key_file'}!={'node','addresses'} or not ID.fullmatch(e['node']) or e['node'] in names or (not c.get('quorum') and e['node']==c['observer']):raise ValueError('Наблюдатель должен быть вне обслуживающих реплик')
         names.add(e['node'])
         if set(e['addresses'])!=set(c['records']):raise ValueError('На каждой реплике нужны все опубликованные семейства IP')
         for kind,addr in e['addresses'].items():
             ip=ipaddress.ip_address(addr)
             if ip.version!=({'A':4,'AAAA':6}[kind]) or not ip.is_global or str(ip) in addresses:raise ValueError('Некорректный или повторный адрес')
             addresses.add(str(ip))
+    if c.get('quorum') and (c['observer'] not in names or len(names)<3 or not c.get('failback')
+                            or c['stale_policy']!='refuse' or not c['automatic']):
+        raise ValueError('Quorum requires at least three replicas including this node and strict version checks')
     for k in ('database','token_file','health_key_file'):
         if not Path(c[k]).is_absolute():raise ValueError('Нужны абсолютные пути')
     return c
@@ -65,8 +70,8 @@ class PinnedHTTPS(http.client.HTTPSConnection):
         except BaseException:sock.close();raise
 
 
-def probe(c,endpoint):
-    token=private_text(c['health_key_file']);values=[]
+def probe(c,endpoint,*,on_health=None,read_key=private_text):
+    token=read_key(endpoint.get('health_key_file') or c['health_key_file']);values=[]
     for addr in endpoint['addresses'].values():
         conn=PinnedHTTPS(c['hostname'],addr)
         try:
@@ -76,6 +81,8 @@ def probe(c,endpoint):
             data=json.loads(raw);s=data['state']
             if data['node']!=endpoint['node'] or endpoint['node'] not in s['members'] or s['primary'] not in s['members']:raise ValueError('Неверная идентичность')
             if type(s['epoch']) is not int or s['epoch']<1 or type(s['revision']) is not int or s['revision']<1 or not re.fullmatch('[a-f0-9]{64}',s['snapshot']):raise ValueError('Неверная версия')
+            if on_health is not None:
+                on_health((s['epoch'],s['revision'],s['snapshot']),data)
             for path in ('/geo/geosite.dat','/geo/geoip.dat'):
                 conn.request('HEAD',path)
                 asset=conn.getresponse();asset.read()
@@ -121,6 +128,11 @@ def records(c,client):
 
 def tick(c,client,health=probe,apply=False):
     validate(c)
+    voting=c.get('quorum',False)
+    if voting and apply:
+        from subscription_quorum import Ballot,digest,elect,now
+        ballot=Ballot(c)
+        ballot.publish('')
     # BEGIN IMMEDIATE serializes menu/timer and preserves a pending DNS intent
     # before any network mutation. No automatic rollback to an unhealthy node.
     with database(c['database']) as db:
@@ -151,9 +163,21 @@ def tick(c,client,health=probe,apply=False):
         eligible=[e for e in c['endpoints'] if e['node'] in observed and observed[e['node']][:2]==best and counts[e['node']][0]>=c['recovery_threshold']]
         active=next((e for e in c['endpoints'] if all(current[k]['content']==v for k,v in e['addresses'].items())),None)
         pending=db.execute('select pending from state where id=1').fetchone()[0]
+        # A previous writer may have lost its response. A private intent must
+        # never override the deterministic choice of all other voters.
+        if voting and pending:
+            if active:
+                event='switch-recovered' if active['node']==pending else 'intent-superseded'
+                db.execute('insert into audit(at,event,node) values(?,?,?)',(time.time(),event,pending))
+                db.execute('update state set pending=null where id=1')
+            pending=None
         # A partial/lost-response update remains resumable, but only to a
         # currently healthy replica; no blind completion of an obsolete intent.
         if pending and any(e['node']==pending for e in eligible):target=next(e for e in eligible if e['node']==pending)
+        elif (c.get('failback') and eligible and not pending and active and
+              active in eligible and eligible[0] is not active and
+              eligible[0] is c['endpoints'][0] and not (floor and best<floor[:2])):
+            target=eligible[0]
         elif active and (active in eligible or (active['node'] not in observed and counts[active['node']][1]<c['failure_threshold']) or (observed.get(active['node'],())[:2]==best and counts[active['node']][0]<c['recovery_threshold'])):target=active
         else:target=eligible[0] if eligible else None
         if target is None:
@@ -166,6 +190,14 @@ def tick(c,client,health=probe,apply=False):
                 db.execute('insert into audit(at,event,node) values(?,?,?)',(time.time(),'switch-recovered',target['node']))
             db.commit();return {'status':'preview' if changed else 'unchanged','target':target['node'],'changed':False,'would_change':changed,'stale':stale}
         if target not in eligible:db.commit();raise ValueError('Целевая реплика ещё не прошла проверки')
+        if voting:
+            idea=digest([target['node'],observed[target['node']],{k:r['content'] for k,r in current.items()}])
+            db.commit()
+            ballot.publish(idea)
+            deadline=elect(c,idea)
+            if deadline is None:
+                return {'status':'waiting-quorum','changed':False,'target':target['node']}
+            if health(c,target)!=observed[target['node']]:raise ValueError('Replica changed during election')
         db.execute('update state set pending=? where id=1',(target['node'],))
         db.execute('insert into audit(at,event,node) values(?,?,?)',(time.time(),'switch-started',target['node']));db.commit()
         # A per-process flock held by run() covers the network interval between
@@ -173,6 +205,7 @@ def tick(c,client,health=probe,apply=False):
         if records(c,client)!=current:raise ValueError('DNS изменён после предпросмотра')
         for kind,address in target['addresses'].items():
             if current[kind]['content']==address:continue
+            if voting and now()>=deadline:raise ValueError('DNS lease expired')
             client.call('PATCH','/zones/'+c['zone']+'/dns_records/'+c['records'][kind],{'content':address,'ttl':60})
         actual=records(c,client)
         if any(actual[k]['content']!=v for k,v in target['addresses'].items()):raise ValueError('Изменение DNS не подтверждено; операция сохранена')

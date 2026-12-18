@@ -23,7 +23,7 @@ def selected(config, operation):
   if rows==[expected]:return family
  raise ValueError('Резервный выход изменён вне управления')
 
-def build(config,operation,client,on,family='ipv4-only'):
+def build(config,operation,client,on,family='ipv4-only',*,guarded=False):
  import relay_model
  relay_model.operation(operation)
  if type(on) is not bool or family not in ('ipv4-only','ipv6-only','auto'):raise ValueError('Выберите отдельный резерв WARP')
@@ -38,16 +38,26 @@ def build(config,operation,client,on,family='ipv4-only'):
  row={'type':'field','ruleTag':m,'user':emails,'network':'tcp,udp','balancerTag':m}
  if traffic=='youtube':row['domain']=profiles.YOUTUBE.copy()
  bal={'tag':m,'selector':[m+'-primary'],'fallbackTag':m+'-fallback','strategy':{'type':'leastPing'}}
+ # For regional groups Xray starts on the verified primary only.
+ # The observer promotes a second listener explicitly after real checks.
+ gated={'tag':m,'selector':[m+'-primary'],'strategy':{'type':'random'}}
  old=selected(result,operation)
  if reserve.enabled(result,profile):
   if not old:raise ValueError('Уже используется межсерверный резерв')
   backup=profiles.outbound(old);backup['tag']=m+'-fallback'
+  import warp_region_pool
+  warp_region_pool.normalize(result,m)
+  if gated in result['routing'].get('balancers',[]):bal=gated
   if [r for r in rules if r.get('ruleTag')==m]!=[row] or [b for b in result['routing'].get('balancers',[]) if b['tag']==m]!=[bal] or [o for o in result['outbounds'] if o['tag']==primary['tag']]!=[primary]:raise ValueError('Резерв изменён вне управления')
   if any(r.get('ruleTag')!=m and (r.get('balancerTag')==m or r.get('outboundTag') in (primary['tag'],backup['tag'])) for r in rules):raise ValueError('Резерв используется другим правилом')
+  import warp_region_pool
+  warp_region_pool.detach(result,m)
   rules.remove(row);result['routing']['balancers'].remove(bal);result['outbounds'].remove(primary);result['outbounds'].remove(backup)
+  if bal==gated and not result['routing']['balancers']:result['routing'].pop('balancers')
   obs=result.get('observatory',{});obs['subjectSelector']=[s for s in obs.get('subjectSelector',[]) if s!=primary['tag']]
   if not obs.get('subjectSelector'):result.pop('observatory',None)
  if on:
+  if guarded:bal=gated
   if family==profiles.family(result,profile):raise ValueError('Основной и резервный WARP должны быть независимыми')
   backup=profiles.outbound(family);backup['tag']=m+'-fallback'
   if any(o['tag'] in (primary['tag'],backup['tag']) for o in result['outbounds']):raise ValueError('Конфликт меток резерва')
@@ -63,7 +73,11 @@ def build(config,operation,client,on,family='ipv4-only'):
   result['outbounds'] += [primary,backup];result['routing'].setdefault('balancers',[]).append(bal)
   rules.insert(next(i for i,r in enumerate(rules) if r.get('ruleTag')==profiles.tag(profile)),row)
   from cascade_observation import watch
-  watch(result,primary['tag'],preserve_custom=True)
+  if guarded and traffic=='youtube':
+   import warp_region_pool
+   warp_region_pool.attach(result,m)
+   warp_region_pool.seed(result,m,'RU')
+  if not guarded:watch(result,primary['tag'],preserve_custom=True)
  for r in rules:
   if r.get('ruleTag')==profiles.tag(profile):r['ruleTag']=stage+'-warp'
  return result

@@ -16,6 +16,18 @@ def ordered(inventory):
     return [n for n in stored if n in inventory]+[n for n in default if n not in stored]
 
 
+def subscription_order(inventory):
+    order=ordered(inventory)
+    if os.environ.get('CREDENTIALS_DIRECTORY'):return order
+    from coordinator_dns import DIRECTORY
+    path=DIRECTORY/'preference.json'
+    if not path.is_file():return order
+    preferred=json.loads(path.read_text())['order']
+    if not isinstance(preferred,list) or len(set(preferred))!=len(preferred):
+        raise ValueError('Invalid coordinator priority')
+    return [n for n in preferred if n in inventory]+[n for n in order if n not in preferred]
+
+
 def authorize_fleet_key(key,confirmed_nodes):
     """New personal keys join auto-DNS only after all published nodes confirm."""
     if not FLEET_FILE.exists():return
@@ -72,7 +84,7 @@ def apply(config,key):
         own_domestic=[dict(domestic,address='https://'+inventory['ru']['host']+'/resolve/'+key,timeoutMs=2000)]
         config['routing']['rules'].insert(0,{'type':'field','inboundTag':['client-dns'],
             'domain':['full:'+inventory['ru']['host']],'outboundTag':'direct'})
-    order=ordered(inventory)
+    order=subscription_order(inventory)
     config['dns']['servers']=own_domestic+[domestic]+[
         {'address':'https://'+inventory[n]['host']+'/resolve/'+key,'timeoutMs':2000}
         for n in order]+[

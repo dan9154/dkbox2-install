@@ -289,7 +289,8 @@ def publish(old,new,catalog,group,transaction_id=None):
         c=settings();state=local(c,'status')['state'];journal=Journal(DB)
         if pending():raise ValueError('Сначала восстановите операцию пользователей в управлении схемой')
         pairs,addresses=changes(old,new,catalog);nodes={};found=set()
-        for name,p in peers_for(c,state['members']).items():
+        from cluster_election import selected_entries
+        for name,p in peers_for(c,selected_entries(c,state,addresses)).items():
             inventory=p.user_inventory()
             if inventory['node']!=name or inventory.get('protocol')!=1:raise ValueError('Entry protocol unavailable')
             address=inventory['address']

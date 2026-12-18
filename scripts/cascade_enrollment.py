@@ -41,7 +41,7 @@ def signature(source):
     return 'mlkem' if source.get('mlkem') else source['transport']
 
 
-def plan(inventories, new_nodes, records, *, warp=False):
+def plan(inventories, new_nodes, records, *, warp=False, extended=True):
     if not new_nodes or not set(new_nodes)<=set(inventories):raise ValueError('Новая нода не зарегистрирована')
     existing={r['name']:r for r in records if r.get('intent')=='create' and r.get('state')!='rolled_back'}
     items=[];skipped=[]
@@ -78,9 +78,12 @@ def plan(inventories, new_nodes, records, *, warp=False):
                         if old['state']=='committed':continue
                     items.append({'spec':spec,'transport':transport,'exit_ipv4':right['relay']['ipv4'],'state':'pending'})
             if warp:
-                from warp_test_templates import enrollment
-                extra,missing=enrollment(entry,exit,left,right,ls.get('xhttp'),rs.get('xhttp'),existing)
-                items.extend(extra);skipped.extend(missing)
+                from warp_test_templates import enrollment, TRANSPORTS, DEFAULT
+                variants=[(l,r) for l in TRANSPORTS if l in ls for r in TRANSPORTS if r in rs] if extended else [DEFAULT]
+                for pair in variants:
+                    extra,missing=enrollment(entry,exit,left,right,ls.get(pair[0]),rs.get(pair[1]),existing,
+                                             pair=pair,regional=extended)
+                    items.extend(extra);skipped.extend(missing)
     items.sort(key=lambda i:'warp_template' in i['spec'])
     return {'version':3 if warp else 2,'new_nodes':sorted(set(new_nodes)),'items':items,'skipped':skipped,'created':time.time()}
 
@@ -90,7 +93,12 @@ def preview(new_nodes):
     inventories={n:chains.inventory(n) for n in names}
     for n in names:
         inventories[n]['node']['warp']=chains.entry_call(n,{'action':'warp-inventory'})
-    return plan(inventories,new_nodes,chains.records(),warp=True)
+    ready=all(row['node']['warp'].get('matrix_version',0)>=3 for row in inventories.values())
+    result=plan(inventories,new_nodes,chains.records(),warp=True,extended=ready)
+    if len(new_nodes)==1:
+        result['warp_pairs']=inventories[next(iter(new_nodes))]['node']['warp'].get('warp_pairs','pick')
+    result['legacy']=not ready
+    return result
 
 
 def path(token):return BASE/policy.identifier(token)
@@ -136,7 +144,7 @@ def warp_probe(item):
 def finish_warp(item):
     import chain_warp
     op=item['operation']
-    for key,fn,args,idx in [('cross_reserve',chain_warp.reserve,(),0),('local_reserve',chain_warp.local_reserve,('ipv6-only',),-1)]:
+    for key,fn,args,idx in [('cross_reserve',chain_warp.reserve,(),0),('local_reserve',chain_warp.local_reserve,(item.get('backup_family','ipv6-only'),),-1)]:
         if not item[key]:continue
         if not chain_warp.status(op)['stages'][idx]['reserve']:
             preview=fn(op,True,*args)
@@ -200,9 +208,44 @@ def run(token, progress=print):
             save(token,value);raise
 
 
-def menu(ui,new_node=None):
+def filter_warp(ui,value):
+    from warp_test_templates import TRANSPORTS, NUMBERS, DESCRIPTIONS
+    rows=[r for r in value['items'] if 'warp_template' in r['spec']]
+    if not rows:return True
+    pairs={tuple(r['spec']['warp_template']['pair']) for r in rows}
+    choices=[{'id':'base','label':'Одинаковые + XHTTP TLS → REALITY / ML-KEM'},
+             {'id':'pick','label':'Выбрать входные и межсерверные транспорты'},
+             {'id':'all','label':f'Все сочетания · {len(rows)} профилей WARP'},
+             {'id':'off','label':'Только обычные каскады'}]
+    preset=value.get('warp_pairs','pick')
+    if preset in ('base','all'):
+        choices.sort(key=lambda c:c['id']!=preset)
+        choices[0]['label']+=' · выбор при установке'
+    mode=ui.select_items('☁ WARP · какие транспорты добавить?',choices)
+    if not mode:return False
+    if mode=='base':pairs={p for p in pairs if p[0]==p[1] or p in MIXED}
+    if mode=='pick':
+        for i,title in enumerate(('Телефон → входная нода','Между нодами')):
+            options=[{'id':k,'label':label} for k,label in TRANSPORTS.items() if any(p[i]==k for p in pairs)]
+            picked=ui.select_items(title,options,True)
+            if not picked:return False
+            pairs={p for p in pairs if p[i] in picked}
+    available={r['metadata']['number'] for r in rows if tuple(r['spec']['warp_template']['pair']) in pairs}
+    numbers=[]
+    if mode!='off':
+        if not available:
+            ui.print('Нет новых совместимых пар.');return False
+        options=[{'id':str(i),'label':str(i)+' · '+(DESCRIPTIONS[i-1] if i!=7 else 'YouTube с предпочтением RU, зарубежный WARP → WARP входа')} for i in NUMBERS if i in available]
+        numbers=ui.select_items('Схемы WARP',options,True,[r['id'] for r in options])
+        if not numbers:return False
+    value['items']=[r for r in value['items'] if 'warp_template' not in r['spec'] or
+                    (tuple(r['spec']['warp_template']['pair']) in pairs and str(r['metadata']['number']) in numbers)]
+    return True
+
+
+def menu(ui,new_node=None,*,warp_only=False):
     ui.title('🔀 Автоматическое создание каскадов')
-    ui.print('Российские входы → зарубежные выходы. Шесть одинаковых транспортов и смешанные XHTTP TLS → REALITY / ML-KEM. IPv4, доступный IPv6 и AUTO IPv6→IPv4. Без RU↔RU и тройных цепочек. До шести схем WARP на направление. Только подписка владельца, личные назначения сохраняются.')
+    ui.print('Российские входы → зарубежные выходы. Шесть одинаковых транспортов и смешанные XHTTP TLS → REALITY / ML-KEM. IPv4, доступный IPv6 и AUTO IPv6→IPv4. Без RU↔RU и тройных цепочек. WARP · схемы 1–7, любые доступные пары транспортов. Только подписка владельца, личные назначения сохраняются.')
     settings=json.loads(SETTINGS.read_text()) if SETTINGS.exists() else {'enabled':False}
     if new_node and not settings['enabled']:
         if not ui.yes_no('Создавать этот набор при добавлении новых нод? да/нет',True):return
@@ -212,6 +255,23 @@ def menu(ui,new_node=None):
         new_node=ui.select_items('Для какой добавленной ноды создать недостающие каскады?',[{'id':n,'label':ui.console.node_label(n)} for n in nodes])
         if new_node is None:return
     value=preview([new_node])
+    if warp_only:
+        options={}
+        for item in value['items']:
+            spec=item['spec']
+            if 'warp_template' not in spec:continue
+            direction=spec['entry']+' → '+spec['hops'][0]['node']
+            options.setdefault(direction,[]).append(item)
+        if not options:
+            ui.print('Нет новых совместимых схем WARP. Проверьте доступность выходов WARP и существующие каскады.');return
+        direction=ui.select_items('Направление WARP',[{'id':k,'label':k.upper()} for k in options])
+        if not direction:return
+        value['items']=options[direction]
+    if value.get('legacy'):
+        ui.print('Сначала обновите управление всех нод. Пока доступны только XHTTP TLS и схемы 1–6.')
+        for item in value['items']:
+            if 'warp_template' in item['spec']:item['spec']['warp_template'].pop('pair',None)
+    elif not filter_warp(ui,value):return
     groups={}
     for item in value['items']:
         s=item['spec'];h=s['hops'][0];groups.setdefault((s['entry'],h['node']),[]).append(item)
@@ -222,10 +282,21 @@ def menu(ui,new_node=None):
     ui.print(f"Всего новых {len(value['items'])}, из них WARP {len(tests)}. Пропущено {len(value['skipped'])}.")
     if value['items']:
         ui.print('На прямых участках IPv4 и IPv6 задают предпочтение. Резерв требует второго подтверждённого адреса и поддержки на входе. У WARP свой режим.')
-    for item in tests:
+    if len(tests)>12:
+        ui.print('Предпросмотр ограничен 12 строками. Количество указано выше для всего набора.')
+        if ui.yes_no('Показать все варианты? да/нет',False):limit=len(tests)
+        else:limit=12
+    else:limit=len(tests)
+    for item in tests[:limit]:
         ui.print(item['metadata']['label'])
         via=item['spec']['hops'][0].get('via_warp')
-        if via:ui.print('  Между нодами: '+('AUTO IPv4 → IPv6' if via=='auto' else 'только WARP IPv4, без резерва'))
+        families={'auto':'AUTO · приоритет IPv4','ipv6-only':'IPv6','ipv4-only':'IPv4'}
+        if via:ui.print('  Между нодами · WARP '+families[via])
+        for node,choice in item['spec']['warp'].items():
+            if choice['traffic']!='off':ui.print('  '+node.upper()+' · '+families[choice['family']])
+        if item.get('standby_pending'):ui.print('  Резерв ожидает успешных проверок')
+        if item.get('region_skipped'):ui.print('  ⚠ Регион ноды пропущен — нет пары выходов или свежей проверки')
+        if item['spec'].get('region'):ui.print('  🌍 YouTube · '+item['spec']['region'][-2:])
         if item.get('no_local_reserve'):ui.print('  ⚠ На выходе нет исправного запасного WARP IPv6')
     for s in value['skipped']:
         if 'transport' not in s:ui.print(f"{s['entry']} → {s['exit']} · WARP {s.get('number','')}: {s['reason']}")

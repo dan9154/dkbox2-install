@@ -106,6 +106,8 @@ def candidate(config, catalog, profile, mode, selected_family='node'):
         raise ValueError('Неизвестный режим WARP')
     emails = identities(config, catalog, profile)
     owned(config, profile, emails)
+    import warp_region
+    config=warp_region.change(config,profile,'auto')
     old_out=outbound(family(config,profile))
     old_rows=[o for o in config['outbounds'] if o.get('tag')==old_out['tag']]
     if old_rows and old_rows!=[old_out]:raise ValueError('Выход WARP изменён вне менеджера')
@@ -160,7 +162,8 @@ def inventory(config, catalog):
         row = {'id': key, 'label': label(source, key), 'mode': None, 'available': False}
         try:
             emails = identities(config, catalog, key)
-            row.update(available=True, mode=owned(config, key, emails) or 'off', accounts=len(emails), family=family(config,key))
+            import warp_region
+            row.update(region=warp_region.current(config,key), available=True, mode=owned(config, key, emails) or 'off', accounts=len(emails), family=family(config,key))
         except ValueError as error:
             row['reason'] = str(error)
         rows.append(row)

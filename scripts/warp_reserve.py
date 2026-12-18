@@ -148,6 +148,11 @@ def channel_status(config,profile,choice,via=None):
   if changes:info['changes']=changes[-3:]
   state=check['groups'][group]
   if not state['applied']:return info
+  for key,field in [('local_gl','youtube'),('remote_gl','fallback_youtube')]:
+   sample=state.get(field,{})
+   gl=sample.get('region')
+   if sample.get('ok') and isinstance(gl,str) and len(gl)==2 and gl.isascii() and gl.isalpha() and 0<=time.time()-sample.get('checked_at',0)<300:
+    info[key]=gl
   if state['status']=='both_unhealthy':info['current']='failed'
   else:
    tag=selected_tag(health.api(config),group)

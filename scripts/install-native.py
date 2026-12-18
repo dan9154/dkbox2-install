@@ -67,6 +67,11 @@ def main():
     p.add_argument('mode',choices=['fresh','management'])
     p.add_argument('--config',type=Path)
     p.add_argument('--cluster-plan',type=Path,help='Reviewed private cluster enrollment plan; does not create peer trust or public DNS')
+    p.add_argument('--coordinator-auto',action='store_true',help='Automatic coordinator on 3–7 members, manual handover on a pair')
+    p.add_argument('--orbit-manual',action='store_true',help='Delegate DNS manually without provider credentials')
+    p.add_argument('--orbit-join',action='store_true',help='Join an existing delegated subscription zone')
+    p.add_argument('--orbit-authority',action='store_true',help='Prepare delegated DNS on a cluster member')
+    p.add_argument('--subscription-failover-plan',type=Path,help='Private new DNS name and checked HTTPS replicas, observer only')
     p.add_argument('--subscription-https-credentials',type=Path,help='Private Certbot DNS-01 credentials; publish HTTPS after cluster installation')
     p.add_argument('--link-inventory',type=Path,help='Reviewed node addresses for all directed TCP/TLS monitoring paths')
     p.add_argument('--role',choices=['primary','secondary'],required=True)
@@ -91,6 +96,12 @@ def main():
     p.add_argument('--cloudflare-token-file',type=Path,help='Optional root-only token file; token never printed')
     a=p.parse_args()
     import re
+    if a.primary=='@plan' and a.cluster_plan and a.role=='secondary':
+        import importlib.util
+        spec=importlib.util.spec_from_file_location('install_cluster',ROOT/'scripts/install-cluster.py')
+        loader=importlib.util.module_from_spec(spec);spec.loader.exec_module(loader)
+        _,prepared=loader.load_plan(a.cluster_plan)
+        a.primary=prepared['state']['primary']
     if not re.fullmatch('[a-z][a-z0-9-]{0,20}',a.primary):raise ValueError('Invalid primary ID')
     if a.mode=='fresh' and a.apply and a.dns is None:
         if not sys.stdin.isatty():raise ValueError('Choose --dns yes or --dns no explicitly')
@@ -133,13 +144,54 @@ def main():
         source=json.loads((a.config or ROOT/'config/node.json').read_text())['node']
         if cluster['node']!=source:raise ValueError('Cluster plan belongs to another node')
         plan.append([sys.executable,str(ROOT/'scripts/install-cluster.py'),'--plan',str(a.cluster_plan.resolve()),'--apply'])
+    if a.orbit_manual and (a.subscription_https_credentials or a.orbit_join or a.orbit_authority or a.subscription_failover_plan):
+        raise ValueError('Ручное делегирование несовместимо с автоматическим управлением родительской зоной')
     if a.subscription_https_credentials:
         if not a.cluster_plan:raise ValueError('HTTPS stage requires the prepared cluster plan')
         from subscription_https import credentials
         credentials(a.subscription_https_credentials)
         site_node=json.loads((a.config or ROOT/'config/node.json').read_text())
         if not site_node.get('subscription_address'):raise ValueError('Dedicated subscription hostname required')
-        plan.append([sys.executable,str(ROOT/'scripts/subscription_https.py'),'--credentials',str(a.subscription_https_credentials.resolve()),'--apply'])
+        if not a.orbit_authority:plan.append([sys.executable,str(ROOT/'scripts/subscription_https.py'),'--credentials',str(a.subscription_https_credentials.resolve()),'--apply'])
+    if a.orbit_authority or a.orbit_join or a.orbit_manual:
+        if not a.cluster_plan or a.subscription_failover_plan or (a.orbit_join and a.orbit_authority) or bool(a.subscription_https_credentials)!=a.orbit_authority:
+            raise ValueError('Orbit requires one enrollment mode and no legacy observer')
+        if not json.loads((a.config or ROOT/'config/node.json').read_text()).get('subscription_address'):
+            raise ValueError('Orbit requires cluster HTTPS without legacy failover')
+        if a.apply:
+            caps=subprocess.check_output([cluster['binary'],'capabilities'],timeout=8)
+            if json.loads(caps).get('quorum_repair')!=1:
+                raise ValueError('Устаревший модуль кластера. Обновите бинарный файл и его контрольную сумму в плане.')
+        if cluster['offline_policy']!='last-accepted' or cluster['max_age_seconds']!=3600:
+            raise ValueError('Для Orbit в плане кластера выберите last-accepted и срок свежести 3600 секунд')
+        if not 2<=len(snapshot['state']['members'])<=7:
+            raise ValueError('Orbit requires 2–7 authorities')
+        if a.orbit_authority and a.role!='primary':
+            raise ValueError('Создание зоны доступно первой ноде. На остальных выберите подключение.')
+        plan.append([sys.executable,str(ROOT/'scripts/orbit_authority.py')]+(['manual'] if a.orbit_manual else ['join'] if a.orbit_join else ['install',str(a.subscription_https_credentials.resolve())]))
+        plan.append([sys.executable,str(ROOT/'scripts/orbit_recovery.py'),'arm'])
+    from cluster_election import installation_mode
+    if a.coordinator_auto and not a.cluster_plan:
+        raise ValueError('Для автовыбора нужен план кластера')
+    state=snapshot['state'] if a.cluster_plan else {'members':[a.primary]}
+    coordinator=installation_mode(state,a.coordinator_auto)
+    if a.coordinator_auto and len(state['members'])>=3:
+        if not (a.orbit_manual or a.orbit_join or a.orbit_authority):
+            raise ValueError('Для автоматической смены нужен общий адрес')
+        plan.append([sys.executable,str(ROOT/'scripts/cluster_election.py'),'install'])
+    elif a.coordinator_auto:
+        print(coordinator,file=sys.stderr,flush=True)
+    if a.subscription_failover_plan:
+        if not a.cluster_plan:
+            raise ValueError('Observer requires a cluster plan and must be separate from HTTPS replicas')
+        from subscription_dns_bootstrap import observer_plan
+        from subscription_failover import CONFIG
+        if a.apply and CONFIG.exists():raise ValueError('Observer already configured')
+        voting=observer_plan(a.subscription_failover_plan,json.loads((a.config or ROOT/'config/node.json').read_text()))
+        if bool(a.subscription_https_credentials)!=bool(voting.get('quorum')):
+            raise ValueError('DNS voting requires a local HTTPS replica, standalone mode forbids one')
+        plan.append([sys.executable,str(ROOT/'scripts/subscription_dns_bootstrap.py'),'--plan',
+                     str(a.subscription_failover_plan.resolve()),'--apply','--enable-observer'])
     if a.link_inventory:
         from link_monitor import inventory_targets
         source=json.loads(a.config.read_text())['node'] if a.config else json.loads((ROOT/'config/node.json').read_text())['node']
@@ -156,7 +208,7 @@ def main():
             raise ValueError('Standalone TorrServer choice and dedicated hostname must agree')
         if a.mode=='fresh' and node.get('cover_website'):
             plan.append([sys.executable,str(ROOT/'scripts/configure-fresh-website.py')])
-    print(json.dumps({'mode':a.mode,'commands':plan,'external_acceptance_required':a.mode=='fresh',
+    print(json.dumps({'mode':a.mode,'commands':plan,'coordinator':coordinator,'external_acceptance_required':a.mode=='fresh',
                      'guard':{'existing':'preserved','fresh_choice':a.guard_mode or 'observe','external_source_and_transport_tests':'required before acceptance'},
                      'dns':{'install_own':a.dns=='yes' and a.mode=='fresh','system':a.system_dns or 'keep','xray':a.xray_dns or 'keep','subscriptions':a.client_dns or 'keep','future_users':'public reserves; own mode requires personal keys'},
                      'x_ui':'not installed or used'},ensure_ascii=False),flush=True)

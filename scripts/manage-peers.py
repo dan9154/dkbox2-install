@@ -45,6 +45,12 @@ def main():
             print('Проверю закреплённый ключ и идентичность ноды до добавления канала. VPN/пользователи/SSH-служба не меняются.')
             if prompt('Введите ID новой ноды для подтверждения: ') != node:continue
             print(json.dumps(peer.register(node, address, port, key, expected, settings['node']), ensure_ascii=False))
+            from orbit_manual import membership_note
+            try:
+                note=membership_note(node)
+                if note:print(note)
+            except (KeyError,ValueError,OSError):
+                print('Канал создан. Состав DNS подписок требует проверки в пункте 7 управления схемой.')
             import direct_enrollment,management_ui
             from link_monitor_fleet import sync_menu
             sync_menu(management_ui)
