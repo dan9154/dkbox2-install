@@ -26,7 +26,7 @@ def local(c,command,payload=None):
 
 def remote_args(c,node,purpose):
     if not re.fullmatch('[a-z][a-z0-9-]{0,20}',node) or purpose not in ('console','replica','handover'):raise ValueError('Некорректное назначение')
-    return ['ssh','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ConnectTimeout=8','-F',c['ssh_config'],*(['-tt'] if purpose=='console' else []),'dkbox2-'+purpose+'-'+node,purpose]
+    return ['ssh',*(['-C'] if purpose=='replica' else []),'-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ConnectTimeout=8','-F',c['ssh_config'],*(['-tt'] if purpose=='console' else []),'dkbox2-'+purpose+'-'+node,purpose]
 
 
 @guarded(coordinator=True)

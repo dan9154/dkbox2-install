@@ -270,6 +270,11 @@ def probe_delay(sample,active,recovering):
  if sample.get('reason') in ('rejected','unavailable_or_schema_changed'):return 30
  return (45 if recovering else 90) if active else 240
 
+def youtube_only(config,tag):
+ # An all-traffic or mixed group must never inherit a YouTube-only policy.
+ rules=[r for r in config.get('routing',{}).get('rules',[]) if r.get('balancerTag')==tag]
+ return bool(tag and rules) and all('geosite:youtube' in (r.get('domain') or []) for r in rules)
+
 def observations(config,rows,old,now):
  targets={}
  # Observe installed local slots even when no profile has been assigned yet.
@@ -301,11 +306,15 @@ def observations(config,rows,old,now):
      targets['region:'+key]=targets[key]
  except (OSError,ValueError):pass
  for r in rows:
-  if not r.get('region'):continue
+  if not r.get('region') and youtube_only(config,r.get('tag')):
+   r['check_player']=True
+  if not (r.get('region') or r.get('check_player')):continue
   for key in (str(r['port']),r['fallback_key']):
    regional.add('region:'+key)
    targets['region:'+key]=targets[key]
-   if key.startswith('route:'):targets.pop(key,None)
+   if key.startswith('route:') and not any(
+       x['fallback_key']==key and not x.get('region') and not youtube_only(config,x.get('tag')) for x in rows):
+    targets.pop(key,None)
  extra_ports={p for row in rows for p in row.get('extras',{})}
  if extra_ports or regional.intersection({'region:19640','region:19660'}):
   import warp_region_pool
@@ -357,12 +366,31 @@ def observations(config,rows,old,now):
   # Refresh once per target, even when several groups share the same slot.
   refresh=set()
   for row in rows:
-   if row.get('region'):continue
+   detailed=row.get('region') or row.get('check_player')
    current,other=str(row['port']),row['fallback_key']
    if row.get('recovering'):current,other=other,current
+   if detailed:
+    first,second=(local_sample(samples,k,now) for k in (current,other))
+    if (not second.get('ok') or first.get('http_code')==429
+        or not warp_health.fresh_api(second,now)):continue
+    promote=not first.get('ok')
+    if row.get('region'):
+     # Also confirm a change of preferred country on healthy paths.
+     country=row.get('country','RU')
+     promote |= second.get('region')==country and first.get('region')!=country
+    elif row.get('recovering'):
+     promote |= row.get('successes',0)>=2
+    if promote and now-second['checked_at']>=15:
+     refresh.add('region:'+other)
+    continue
    if not samples[current].get('ok') and samples[other].get('ok') and now-samples[other].get('checked_at',0)>=15:
     refresh.add(other)
-  samples.update(pool.map(lambda key:check((key,targets[key]),True),refresh))
+  # A forced remote check consumes the same budget as a scheduled probe.
+  remote=sorted((k for k in refresh if targets[k][0]=='route'),key=lambda k:samples[k]['checked_at'])
+  excess=remote[max(0,6-len(budget)):]
+  for k in excess:
+   samples[k]=dict(ok=False,reason='deferred',checked_at=0)
+  samples.update(pool.map(lambda key:check((key,targets[key]),True),refresh-set(excess)))
   return samples
 
 def decision(previous,ok):
@@ -402,6 +430,7 @@ def tick():
  for r in rows:
   prior=previous.get(r['tag'],{})
   r['recovering']=prior.get('automatic',prior).get('forced',False)
+  r['successes']=prior.get('automatic',prior).get('recovery_successes',0)
  regional_groups(config,rows)
  if not cached:
   # Configuration changes do not change the independent WARP services.
@@ -412,11 +441,14 @@ def tick():
   state['regional_pool']=pool_choice(api_checks,old.get('regional_pool',{}),time.time())
  state['transitions']=old.get('transitions',[])[-96:] if previous else []
  for r in rows:
-  prefix='region:' if r.get('region') else ''
+  prefix='region:' if r.get('region') or r.get('check_player') else ''
   primary=api_checks[prefix+str(r['port'])];fallback=api_checks[prefix+r['fallback_key']]
   if prefix:
    primary=local_sample(api_checks,str(r['port']),time.time())
    fallback=local_sample(api_checks,r['fallback_key'],time.time())
+  if r.get('check_player') and any(x.get('http_code')==429 or not warp_health.fresh_api(x,time.time()) for x in (primary,fallback)):
+   state['groups'][r['tag']]=dict(previous.get(r['tag'],{}),status='waiting',applied=False)
+   continue
   if fallback.get('reason')=='deferred' and not prefix:
    state['groups'][r['tag']]=previous.get(r['tag'],dict(forced=False,status='waiting',applied=False))
    continue

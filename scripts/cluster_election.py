@@ -316,6 +316,39 @@ def writer(c,s):
         gather(c,s['members'],dict(q,op='release',required=required,receipt=receipt))
 
 
+def retire_superseded_vote(c,s,views):
+    """Only retire a vote whose exact previous state can no longer win.
+
+    Revisions within a term cannot decrease. Require a later identical
+    checkpoint from a majority including both parties, not just a heartbeat.
+    The local old archive remains ineligible until a fresh checkpoint arrives.
+    """
+    me=c['node']
+    own=views.get(me,{})
+    vote=own.get('vote')
+    if not vote or own.get('state')!=s or own.get('blocked') or me==s['primary']:
+        return False
+    target=vote['next']['primary']
+    if vote!=decision(s,target,vote['archive']):return False
+    leader=views.get(s['primary'],{})
+    newer=leader.get('state')
+    if not newer or term(newer)!=term(s) or newer['revision']<=s['revision']:return False
+    archive=leader.get('archive')
+    if not archive:return False
+    agreeing={n for n,v in views.items() if n in s['members'] and v.get('node')==n
+              and v['state']==newer and v['armed'] and not v['blocked'] and not v['vote']
+              and v['archive']==archive}
+    if not {s['primary'],target}<=agreeing or not majority(s,agreeing):return False
+    if any(v.get('committed')==vote or term(v['state'])!=term(s) for v in views.values()):return False
+    with tx(c) as (_,current,log,frozen,_bundle):
+        if (frozen or current!=s or log['vote']!=vote or log['holds'] or not log.get('armed')
+                or log.get('installing') or (Path(c['database']).parent/'native-handover.pending').exists()):
+            return False
+        log.update(vote=None,missing=None,required='unconfirmed',
+                   retired_vote=dict(id=vote['id'],revision=newer['revision'],witnesses=sorted(agreeing)))
+        return True
+
+
 def record_vote(c,views,healthy,boot,now):
     with tx(c) as (_,s,log,frozen,_bundle):
         if log['vote']:return log['vote']
@@ -463,6 +496,8 @@ def step(c,p,boot,now):
     if frozen or marker.exists():return 'planned-transfer'
     views=gather(c,s['members'],dict(op='status'))
     if node not in views:return 'local-unavailable'
+    if log['vote'] and not p.pending() and retire_superseded_vote(c,s,views):
+        return 'stale-vote-retired'
     if log['holds'] and (s['primary'] not in views or node==s['primary']) and not p.pending() and reconcile(c,s,views):
         return 'receipt-recovered'
     orphan={n:v['orphan'] for n,v in views.items() if v.get('orphan')}
