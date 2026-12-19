@@ -1,5 +1,5 @@
 """Central cascade workspace. Reading and cancelling never applies a change."""
-LINK_LABELS={'off':'напрямую','node':'через WARP · режим ноды','ipv4-only':'через WARP IPv4','ipv6-only':'через WARP IPv6','auto':'через WARP AUTO'}
+LINK_LABELS={'off':'К следующей ноде без WARP','node':'через WARP · режим ноды','ipv4-only':'через WARP IPv4','ipv6-only':'через WARP IPv6','auto':'через WARP AUTO'}
 STATUS_TRAFFIC={'off':'WARP выключен','youtube':'YouTube через WARP','all':'весь разрешённый трафик через WARP'}
 
 
@@ -81,6 +81,7 @@ def warp_channel(mode):
 
 
 def selection_line(where,current):
+ if current=='extra':return '🟢 '+where+' · выбран дополнительный WARP'
  if current=='failed':return '⚠ '+where+' · оба пути не прошли проверку'
  family={'ipv4-only':'IPv4','ipv6-only':'IPv6','node':'режим ноды','auto':'AUTO','next':'резерв на следующей ноде'}.get(current)
  return ('🟢 '+where+' · выбран '+family) if family else ('⚪ '+where+' · выбор не подтверждён')
@@ -104,8 +105,13 @@ def reserve_summary(rows,names):
     if info.get('current')=='next':lines.append('🟢 YouTube · выбран резерв на '+names[i+1])
     elif info:lines.append(selection_line('YouTube на '+names[i],info.get('current')))
    elif info.get('backup') in modes and info.get('primary') in modes:
-    lines+=['🛟 Выход '+names[i]+' · '+modes[info['primary']]+' → '+modes[info['backup']],
-            selection_line('Выход '+names[i],info.get('current'))]
+    label='Выход '+names[i]
+    count=info.get('extra_count',0)
+    suffix=' · доп. WARP: '+str(count) if count else ''
+    lines.append('🛟 '+label+' · '+modes[info['primary']]+' → '+modes[info['backup']]+suffix)
+    if count and info.get('current')=='failed':
+     lines.append('⚠ '+label+' · ни один выход не прошёл проверку')
+    else:lines.append(selection_line(label,info.get('current')))
    else:lines.append('🛟 На '+names[i]+' есть запасной WARP')
   elif (r.get('choice') or {}).get('family')=='auto' and r['choice']['traffic']!='off' and info.get('auto_managed'):
    lines+=['🛟 Выход '+names[i]+' · IPv4 → IPv6',selection_line('Выход '+names[i],info.get('auto_current'))]
@@ -164,6 +170,7 @@ def traffic_summary(data):
   audit=r.get('youtube_path') or {}
   if audit.get('repair_required'):lines.append('⚠ '+r['node'].upper()+' · '+(audit.get('reason') or 'Проверьте маршрут YouTube'))
  if any(r.get('via_warp','off')!='off' for r in rows[:-1]):lines.append('Между нодами прямого обхода нет.')
+ lines.append('Обход на телефоне · выбранные приложения не входят в каскад.')
  lines.append('Исключения и блокировки сохраняются.')
  if any(r.get('channel') for r in rows):
   lines.append('Выбор Xray на момент открытия карточки.')
@@ -438,7 +445,13 @@ def stages(ui,operation=None):
    continue
   row=next(r for r in rows if r['node']==selected)
   if not row['available']:ui.print(row['reason']);ui.prompt('Enter — назад: ');continue
-  value=stage_choice(ui,selected,row['choice'])
+  if data.get('intent')=='create' and row is rows[0] and row.get('reserve') and row['choice']['traffic']=='youtube':
+   family=ui.select_items('YouTube · WARP на '+selected.upper()+' · резерв через '+rows[1]['node'].upper()+' сохранится',[
+    {'id':'auto','label':'🔄 AUTO · переключать IPv4 и IPv6'},
+    {'id':'ipv4-only','label':'Только IPv4'},
+    {'id':'ipv6-only','label':'Только IPv6'}])
+   value={'traffic':'youtube','family':family} if family else None
+  else:value=stage_choice(ui,selected,row['choice'])
   if value is None:continue
   params={'operation':operation,'node':selected,'choice':value}
   p=ui.read_payload('chain-warp-plan',params)
@@ -537,8 +550,8 @@ def youtube(ui,identifier,node):
  rows=[r for r in (status or {}).get('cascades',[]) if r['profile_id']==identifier]
  if not status or not status.get('supported') or len(rows)!=1:
   ui.print('Для этого каскада индивидуальный маршрут YouTube сейчас недоступен. Общие правила не изменены.');return
- row=rows[0];labels={'ru':'через входную RU','relay':'через выход каскада','inherit':'по общему правилу'}
- ui.print('Сейчас: '+labels[row['override']]+'; фактически: '+labels[row['effective']])
+ row=rows[0];labels={'ru':'выход в интернет с '+ui.console.node_label(node),'relay':'передать следующей ноде','inherit':'по общему правилу'}
+ ui.print('Сейчас: '+labels[row['override']]+' · по правилам: '+labels[row['effective']])
  mode=ui.select_items('Маршрут YouTube только этого каскада',[{'id':k,'label':v} for k,v in labels.items()])
  if mode is None:return
  params={'cascade':row['id'],'mode':mode}

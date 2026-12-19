@@ -12,7 +12,8 @@ def compile_routes(source):
     result = copy.deepcopy(source)
     routing = result['routing']
     rules = routing['rules']
-    anchors = [i for i, r in enumerate(rules) if 'geoip:ru' in r.get('ip', []) and not r.get('user')]
+    anchors = [i for i, r in enumerate(rules) if 'geoip:ru' in r.get('ip', []) and not r.get('user')
+               and not str(r.get('ruleTag','')).startswith('dkbox-custom-')]
     if len(anchors) != 1 or routing.get('domainStrategy') != 'IPIfNonMatch':
         raise ValueError('Ожидалась стандартная политика DKBOX с одним правилом GeoIP RU')
     pos = anchors[0]

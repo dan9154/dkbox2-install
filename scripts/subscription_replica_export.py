@@ -31,10 +31,15 @@ def build(renderer, catalog, registry, owner, packages, geo_host=None):
         personal=resolve(registry,user['path'],catalog)
         if personal is not None:
             records.append((user['path'],personal['id'],personal['title'],personal['clients']))
+    from app_bypass import read_policy, effective, USERS
+    from route_policy import render
+    policy=read_policy(USERS)
     entries={}
     for path,user,title,clients in records:
         if path in entries:raise ValueError('Duplicate subscription address')
         key=renderer.dns_key_for(user);override=renderer.client_dns_policy_for(user,key)
+        ids=list(catalog) if path==owner['path'] else list(next(u['assignments'] for u in registry['users'] if u['path']==path))
+        selected_packages=effective(packages,path,policy)
         variants={}
         page=renderer.import_page(title,path,len(clients)).decode()
         variants['page']={'body':page,'headers':{'Content-Type':'text/html; charset=utf-8',
@@ -45,9 +50,9 @@ def build(renderer, catalog, registry, owner, packages, geo_host=None):
                 full=fmt=='json'
                 managed=(bool(key) or override is not None) and (client=='incy' or full) and fmt!='base64'
                 if managed:full=True
-                body=json.dumps([renderer.client_dns_render(renderer.full_config(c),key if managed else None,override if managed else None) for c in clients],ensure_ascii=False) if full else '\n'.join(renderer.vless(c) for c in clients)+'\n'
+                body=json.dumps([render(renderer.client_dns_render(renderer.full_config(c),key if managed else None,override if managed else None),policy,path,pid,renderer.NODE.get('own_zones',())) for pid,c in zip(ids,clients,strict=True)],ensure_ascii=False) if full else '\n'.join(renderer.vless(c) for c in clients)+'\n'
                 if fmt=='base64':body=base64.b64encode(body.encode()).decode()
-                headers=renderer.headers(packages,full,client=='incy',bool(client),title=title,geo_host=geo_host)
+                headers=renderer.headers(selected_packages,full,client=='incy',bool(client),title=title,geo_host=geo_host)
                 headers['Content-Type']='application/json; charset=utf-8' if full else 'text/plain; charset=utf-8'
                 variants[(client+'-' if client else '')+fmt]={'body':body,'headers':headers}
         entries[path]={'variants':variants}

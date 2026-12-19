@@ -25,6 +25,12 @@ def command(action, params):
     if not isinstance(params,dict):raise ValueError('Parameters must be an object')
     def fields(*names):
         if set(params)!=set(names):raise ValueError('Unexpected or missing parameters')
+    if action in ('client-route-list','client-route-plan','client-route-apply'):
+        from route_policy import client_command
+        return client_command(action,params)
+    if action in ('app-bypass-list','app-bypass-plan','app-bypass-apply'):
+        import app_bypass
+        return app_bypass.command(action,params)
     if action in ('chain-route-probe','chain-route-rules'):
         fields('operation')
         from relay_model import operation
@@ -639,9 +645,27 @@ def command(action, params):
             if not isinstance(params['id'],str) or not re.fullmatch('[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}',params['id']):raise ValueError('Invalid backup ID')
             args+=['--id',params['id']]
         return args,op in ('create','restore-dns')
-    if action in ('routing-list','routing-add','routing-remove'):
+    if action=='routing-diagnose':
+        from route_diagnostic import validate
+        validate(params)
+        return ['python3',str(ROOT/'manage-routing.py'),'diagnose','--search='+json.dumps(params)],False
+    if action=='routing-observed':
+        from route_activity import command as observations
+        return observations(params)
+    if action in ('routing-services','routing-service-save'):
+        from route_services import command as services
+        return services(action,params)
+    if action=='routing-geo':
+        from route_geo import command as geo_command
+        return geo_command(params)
+    if action=='routing-choices':
+        fields()
+        return ['python3',str(ROOT/'manage-routing.py'),'choices'],False
+    if action in ('routing-list','routing-add','routing-edit','routing-remove'):
         op=action[8:]
-        fields(*({'list':['search'],'add':['id','domains','target'],'remove':['id']}[op]))
+        required={'list':['search'],'add':['id','domains','target'],'edit':['id','domains','target'],'remove':['id']}[op]
+        advanced=op in ('add','edit') and 'network' in params
+        fields(*(required+(['port','network','profile'] if advanced else [])))
         args=['python3',str(ROOT/'manage-routing.py'),op]
         if op=='list':
             if not isinstance(params['search'],str) or len(params['search'])>253:raise ValueError('Invalid search')
@@ -649,11 +673,16 @@ def command(action, params):
         else:
             if not isinstance(params['id'],str) or not re.fullmatch('[a-z][a-z0-9-]{0,40}',params['id']):raise ValueError('Invalid rule ID')
             args+=['--id',params['id']]
-        if op=='add':
+        if op in ('add','edit'):
             values=params['domains']
-            if params['target'] not in ('direct','block') or not isinstance(values,list) or not 1<=len(values)<=100:raise ValueError('Invalid custom rule')
-            if any(not isinstance(v,str) or not re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9.-]{1,252}',v) for v in values):raise ValueError('Invalid domains')
+            if not re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,99}',params['target']) or not isinstance(values,list) or not 1<=len(values)<=100:raise ValueError('Invalid custom rule')
+            if any(not isinstance(v,str) or not re.fullmatch(r'[a-zA-Z0-9:][a-zA-Z0-9._:/-]{1,257}',v) for v in values):raise ValueError('Invalid domains')
             args+=['--target',params['target'],'--domains',*values]
+            if advanced:
+                from route_policy import filters
+                filters(params['port'],params['network'])
+                if not re.fullmatch('[a-z0-9-]{0,120}',params['profile']):raise ValueError('Неверный профиль')
+                args+=['--network='+params['network'],'--port='+params['port'],'--profile='+params['profile']]
         return args,op!='list'
     if action in ('dns-settings','dns-cache','dns-upstream','dns-add-source','dns-remove-source','dns-source-order','dns-negative-cache','dns-log-level','dns-ads-filter','dns-ru-selection'):
         op={'dns-settings':'status','dns-cache':'cache','dns-upstream':'upstream'}.get(action,action[4:])
@@ -783,6 +812,22 @@ def response_output(raw):
     return raw
 
 
+def request_subscription_sync():
+    # Only use a locally enabled, already scheduled publisher. Its own
+    # coordinator fence still applies. Never restart an in-flight publish.
+    if not Path('/etc/dkbox2/cluster-console.json').is_file():return 'standalone'
+    def invoke(*args):
+        return subprocess.run(['systemctl',*args],capture_output=True,timeout=3).returncode==0
+    try:
+        if not invoke('is-active','--quiet','dkbox2-cluster-sync.timer'):
+            return 'inactive'
+        if invoke('--no-block','start','dkbox2-cluster-sync.service'):
+            return 'requested'
+    except (OSError,subprocess.SubprocessError):
+        pass
+    return 'unconfirmed'
+
+
 def _execute(request):
     if not isinstance(request,dict):raise ValueError('Request must be an object')
     action=request.get('action');params=request.get('params',{})
@@ -809,10 +854,27 @@ def _execute(request):
     if mutation and phase=='read':raise ValueError('Preview and confirmation required')
     if phase=='preview':
         if not mutation:raise ValueError('Read operation needs no preview')
+        detail={}
+        revision=fingerprint()
+        if action=='routing-service-save':
+            probe=subprocess.run(args+['--preview'],text=True,capture_output=True,timeout=15)
+            if probe.returncode:raise ValueError('Не удалось проверить библиотеку категорий')
+            detail=json.loads(probe.stdout)
+            if detail.get('error'):raise ValueError(detail['error'])
+        if action=='client-route-apply':
+            probe=subprocess.run(command('client-route-plan',params)[0],text=True,capture_output=True,timeout=60)
+            if probe.returncode:raise ValueError('Не удалось проверить план. Обновите список правил.')
+            detail=json.loads(probe.stdout)
+        if action in ('routing-add','routing-edit','routing-remove'):
+            probe=subprocess.run(args+['--preview'],text=True,capture_output=True,timeout=60)
+            if probe.returncode:raise ValueError('Xray не принял правило. Рабочая конфигурация сохранена.')
+            detail=json.loads(probe.stdout)
+            if detail.get('error'):raise ValueError(detail['error'])
+            if revision!=fingerprint():raise ValueError('Конфигурация изменилась. Повторите просмотр.')
         token=secrets.token_hex(24)
         with connect() as db:
-            db.execute('insert into operations values (?,?,?,?,?,?,?)',(token,time.time(),action,json.dumps(params,sort_keys=True),fingerprint(),'prepared',None))
-        return {'token':token,'action':action,'params':params,'expires_in':300,'requires_confirmation':True}
+            db.execute('insert into operations values (?,?,?,?,?,?,?)',(token,time.time(),action,json.dumps(params,sort_keys=True),revision,'prepared',None))
+        return {'token':token,'action':action,'params':params,'detail':detail,'expires_in':300,'requires_confirmation':True}
     operation=None
     if mutation:
         operation=request.get('token')
@@ -842,6 +904,11 @@ def _execute(request):
                 if isinstance(diagnostic,dict):
                     result['output']=json.dumps({k:diagnostic[k] for k in ('checked_at','ok','local_doh','dot_tls','error_type') if k in diagnostic})
             except (ValueError,TypeError):pass
+        if action=='client-route-plan' and p.returncode:
+            # Only expose bounded Russian validation messages, never tracebacks.
+            message=p.stderr.strip().splitlines()[-1:] or ['']
+            if re.fullmatch(r'ValueError: [А-Яа-яЁё0-9 ,.–-]{1,140}',message[0]):
+                result['output']=message[0].removeprefix('ValueError: ')
         if action=='maintenance-apply':
             try:
                 receipt=json.loads(p.stdout)
@@ -858,6 +925,8 @@ def _execute(request):
             outcome=management_outcome(operation)
             if outcome is not None:result=outcome;interrupted=outcome['pending']
         with connect() as db:db.execute('update operations set state=?,result=? where id=?',('unknown' if interrupted else 'succeeded' if result['ok'] else 'failed',json.dumps(result),operation))
+        if result['ok'] and action in ('app-bypass-apply','client-route-apply'):
+            result['subscription_sync']=request_subscription_sync()
     return result
 
 

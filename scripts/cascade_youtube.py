@@ -31,7 +31,7 @@ def _parts(config):
         if not isinstance(key,str) or not re.fullmatch('[a-z][a-z0-9-]{0,100}',key) or key in selectors:
             raise ValueError('Duplicate or invalid cascade route ID')
         selectors[key]=(i,rule)
-    global_rules=[i for i,r in enumerate(rules) if set(r)<={'type','ruleTag','domain','outboundTag'} and r.get('domain') and set(r['domain'])<=DOMAINS and r.get('outboundTag')=='direct']
+    global_rules=[i for i,r in enumerate(rules) if not str(r.get('ruleTag','')).startswith('dkbox-custom-') and set(r)<={'type','ruleTag','domain','outboundTag'} and r.get('domain') and set(r['domain'])<=DOMAINS and r.get('outboundTag')=='direct']
     if not selectors:raise ValueError('No unambiguous catch-all cascade routes found')
     if len(global_rules)!=1:raise ValueError('Expected exactly one global RU YouTube direct fallback')
     index=global_rules[0];positions=[i for i,_ in selectors.values()]

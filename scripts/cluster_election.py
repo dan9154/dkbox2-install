@@ -179,7 +179,14 @@ def probe(c):
     # the prefix. All decisions still read the entire snapshot under tx().
     with closing(sqlite3.connect(Path(c['database']).resolve().as_uri()+'?mode=ro',uri=True)) as db:
         db.execute('begin')
-        prefix,frozen=db.execute('select substr(snapshot,1,4096),frozen from cluster_state where id=1').fetchone()
+        frozen=db.execute('select frozen from cluster_state where id=1').fetchone()[0]
+        if hasattr(db, 'blobopen'):
+            # SQL substr() materializes the entire BLOB first. Keep both reads
+            # inside the same read transaction, without retaining a BLOB handle.
+            with db.blobopen('cluster_state', 'snapshot', 1, readonly=True) as blob:
+                prefix=blob.read(4096)
+        else:
+            prefix=db.execute('select substr(snapshot,1,4096) from cluster_state where id=1').fetchone()[0]
         state=None
         if prefix.startswith(b'{"state":'):
             try:

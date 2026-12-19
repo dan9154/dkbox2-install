@@ -69,6 +69,31 @@ def build(config,catalog,profile,on):
  return result
 
 
+def entry_family(config,catalog,profile,family):
+ """Retarget only this managed YouTube entry. Preserve rule order and fallback."""
+ if family not in ('ipv4-only','ipv6-only','auto'):raise ValueError('Выберите IPv4, IPv6 или AUTO')
+ if not enabled(config,profile):raise ValueError('Резерв отсутствует')
+ # Reuse ownership checks for the primary, fallback, identities and AUTO loop.
+ build(config,catalog,profile,False)
+ emails=profiles.identities(config,catalog,profile)
+ if profiles.owned(config,profile,emails)!='youtube':raise ValueError('Требуется резерв YouTube')
+ result=copy.deepcopy(config)
+ slot=profiles.outbound(family)
+ group=marker(profile)
+ existing=[o for o in result['outbounds'] if o['tag']==slot['tag']]
+ if existing and existing!=[slot]:raise ValueError('Выход WARP изменён вне управления')
+ if not existing:
+  if any(slot['tag'].startswith(prefix) for b in result['routing']['balancers'] for prefix in b.get('selector',[])):
+   raise ValueError('Выход попадёт в другую группу')
+  result['outbounds'].append(slot)
+ for rule in result['routing']['rules']:
+  if rule.get('ruleTag')==profiles.tag(profile):rule['outboundTag']=slot['tag']
+ for i,out in enumerate(result['outbounds']):
+  if out['tag']==group+'-primary':result['outbounds'][i]=dict(slot,tag=out['tag'])
+ build(result,catalog,profile,False)
+ return result
+
+
 def stage_build(config,operation,client,on):
  """Compile an intermediate server-forward stage using its isolated identity."""
  import relay_model
@@ -123,7 +148,9 @@ def channel_status(config,profile,choice,via=None):
  if not enabled(config,profile):return info
  try:
   group=marker(profile)
-  row=next((r for r in health.groups(config) if r['tag']==group),None)
+  rows,covered=health.effective_groups(config,health.groups(config))
+  group=covered.get(group,group)
+  row=next((r for r in rows if r['tag']==group),None)
   if not row:return info
   ports={p:f for f,p in slots.PORTS.items()}
   fallback=next(o for o in config['outbounds'] if o['tag']==row['fallback'])
@@ -153,10 +180,17 @@ def channel_status(config,profile,choice,via=None):
    gl=sample.get('region')
    if sample.get('ok') and isinstance(gl,str) and len(gl)==2 and gl.isascii() and gl.isalpha() and 0<=time.time()-sample.get('checked_at',0)<300:
     info[key]=gl
+  import warp_region_pool as pool
+  extras=pool.attached(config,group)
+  if extras:info['extra_count']=len(extras)
   if state['status']=='both_unhealthy':info['current']='failed'
   else:
    tag=selected_tag(health.api(config),group)
-   if tag==group+'-primary':info['current']=primary
+   if not tag:return info
+   selected=next((p for p,o in extras.items() if o['tag']==tag),None)
+   if selected is not None:
+    if selected==state.get('selected_port'):info['current']='extra'
+   elif tag==group+'-primary':info['current']=primary
    elif tag==row['fallback']:info['current']=info['backup']
  except errors:pass
  return info

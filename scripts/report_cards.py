@@ -64,7 +64,7 @@ def routing(ui,node=None,search=''):
         if rows is None:return
         def label(row):
             match=', '.join(row['domain'][:2] or row['ip'][:2] or row['protocol'] or ['служебное условие'])
-            return str(row['index']+1)+'. '+match+' → '+str(row['destination'])
+            return str(row['index']+1)+'. '+match+' → '+ui.route_label(row['destination'],node)
         picked=ui.select_items('🧭 Правила маршрутизации',[{'id':str(r['index']),'label':label(r)} for r in rows],
                               actions={'F':'🔎 Найти домен / IP'},intro='Правила выполняются сверху вниз. Выберите правило для подробностей.')
         if picked is None:return
@@ -73,15 +73,32 @@ def routing(ui,node=None,search=''):
             if search=='0':search=''
             continue
         row=next(r for r in rows if str(r['index'])==picked)
-        lines=['Позиция: '+str(row['index']+1),'Направление: '+str(row['destination']),
-               'Управление: '+('своё доменное правило' if row['custom'] else 'служебное правило / правило каскада'),
+        lines=['Позиция: '+str(row['index']+1),'Направление: '+ui.route_label(row['destination'],node),
+               'Управление: '+('своё правило' if row['custom'] else 'служебное правило / правило каскада'),
                'Персональных условий: '+str(row['users'])]
         for key,label_ in [('domain','Домены'),('ip','Сети'),('protocol','Протоколы')]:
             if row[key]:lines+=['',label_+':']+['• '+str(v) for v in row[key]]
+        if row.get('network'):lines.append('Транспорт: '+row['network'].upper())
         if row.get('port'):lines.append('Порты: '+str(row['port']))
         text(ui,'🧭 Карточка правила',lines)
         if row['custom']:
-            picked=ui.select_items('Действия с правилом',[{'id':'delete','label':'🗑 Удалить это правило'}],intro='Остальные правила и исключения не меняются.')
+            picked=ui.select_items('Действия с правилом',[{'id':'edit','label':'✏ Изменить на месте'},{'id':'copy','label':'📋 Создать похожее для других адресов'},{'id':'delete','label':'🗑 Удалить это правило'}],intro=('Только выбранные учётные записи.' if row.get('users') else 'Правило всей ноды.')+' Изменение сохраняет позицию.')
+            if picked in ('edit','copy') and (row.get('network') or row.get('port') or row.get('users') or row['destination'] not in ('direct','block') or row['id'].startswith('dkbox-custom-scope-')):
+                import route_menu
+                try:route_menu.server(ui,node,row if picked=='edit' else None)
+                except ValueError as exc:ui.print('⚠ '+str(exc))
+                continue
+            if picked in ('edit','copy'):
+                import secrets
+                current=[v.removeprefix('domain:') for v in row['domain'] or row['ip']]
+                ui.print('Сейчас · '+', '.join(current))
+                raw=ui.prompt('Домены или сети через пробел · 0 назад'+(' · Enter оставить адреса' if picked=='edit' else '')+' → ').strip()
+                if raw=='0' or (not raw and picked=='copy'):continue
+                values=raw.replace(',',' ').split() if raw else current
+                target=ui.select_items('Действие',[{'id':'direct','label':ui.route_label('direct',node)},{'id':'block','label':'⛔ Заблокировать'}])
+                if target is None:continue
+                identifier=row['id'].removeprefix('dkbox-custom-') if picked=='edit' else 'rule-'+secrets.token_hex(6)
+                ui.rpc('routing-edit' if picked=='edit' else 'routing-add',dict(id=identifier,domains=values,target=target),node,True)
             if picked=='delete':ui.rpc('routing-remove',{'id':row['id'].removeprefix('dkbox-custom-')},node,True)
 
 def history(ui,node=None):

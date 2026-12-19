@@ -1530,7 +1530,7 @@ def audit(policy: dict, state_root: pathlib.Path) -> dict:
     }
 
 
-def read_jsonl(path: pathlib.Path) -> list[dict]:
+def read_jsonl(path: pathlib.Path, *, since=None) -> list[dict]:
     values = []
     with (sys.stdin if str(path) == "-" else path.open("r", encoding="utf-8")) as stream:
         for number, line in enumerate(stream, 1):
@@ -1542,6 +1542,13 @@ def read_jsonl(path: pathlib.Path) -> list[dict]:
                 raise ValueError(f"{path}:{number}: некорректный JSON") from error
             if not isinstance(value, dict):
                 raise ValueError(f"{path}:{number}: событие должно быть объектом")
+            if since is not None:
+                try:
+                    if parse_timestamp(value['timestamp']) < since:
+                        continue
+                except (KeyError, ValueError, TypeError):
+                    # Downstream validation of malformed events stays unchanged.
+                    pass
             values.append(value)
     return values
 
@@ -2723,6 +2730,14 @@ def set_rule(policy: dict, state_root: pathlib.Path, identifier: str, *,
             "managed": True, "note": "Новые решения только по событиям после сохранения. Прежняя общая автоматика заменена правилами."}
 
 
+def rule_window(config, fast):
+    # The independent Fail2Ban jail may use a longer window than Guard.
+    windows = [r['window_seconds'] for r in config['rules'] if 'window_seconds' in r]
+    if fast and fast.get('state') == 'on':
+        windows.append(fast['findtime'])
+    return timedelta(seconds=max([86400, *windows]))
+
+
 def reconcile_rules(policy: dict, state_root: pathlib.Path) -> dict:
     if pending_rule_transaction(state_root):
         return {'managed': True, 'added': 0, 'pending_transaction': True}
@@ -2755,7 +2770,14 @@ def reconcile_rules(policy: dict, state_root: pathlib.Path) -> dict:
         if item["ban_id"] not in retained_ids and parse_timestamp(item["expires_at"]) > now:
             item["original_expires_at"] = item["expires_at"]
             item["expires_at"] = iso(now)
-    rows = read_jsonl(state_root / "events.jsonl") if (state_root / "events.jsonl").is_file() else []
+    # Bound only the live matching pass. Statistics and audit still read history.
+    fast = None
+    if config.get('preset') == STANDARD_PRESET and (
+            config.get('preset_enabled_at') or config.get('web_owned_enabled_at')
+            or any(r.get('scope') == 'web' for r in config['rules'])):
+        fast = web_protection_status()
+    path = state_root / "events.jsonl"
+    rows = read_jsonl(path, since=now - rule_window(config, fast)) if path.is_file() else []
     added, observations = [], []
     modes = module_modes(policy)
     for rule in sorted(rules.values(), key=lambda r: (r["seconds"],
@@ -2839,7 +2861,7 @@ def reconcile_rules(policy: dict, state_root: pathlib.Path) -> dict:
             {'timestamp': iso(now), 'target': b['cidr'], 'ban_id': b['ban_id'],
              'decision': 'automatic-unban', 'reason': 'expired', 'enforcement': 'applied'}
             for b in expired])
-    web = reconcile_web_reputation(policy, state_root, config, rows)
+    web = reconcile_web_reputation(policy, state_root, config, rows, fast)
     return {"managed": True, "added": len(added), "observations": len(observations), "active": state["bans"],
             "web_reputation": web}
 
@@ -2882,7 +2904,7 @@ def owned_web_module():
     return module
 
 
-def reconcile_web_reputation(policy: dict, state_root: pathlib.Path, config: dict, rows: list[dict]) -> dict:
+def reconcile_web_reputation(policy: dict, state_root: pathlib.Path, config: dict, rows: list[dict], fast=None) -> dict:
     """Use the configured executor; upgrades never silently migrate live bans."""
     if config.get('web_executor') == 'owned-nginx-v1':
         engine = types.SimpleNamespace(**globals())
@@ -2892,14 +2914,15 @@ def reconcile_web_reputation(policy: dict, state_root: pathlib.Path, config: dic
             # Owned rules must not silently replace this independent executor.
             fast_config = {**config, 'web_executor': 'legacy', 'rules': [],
                            'preset_enabled_at': config.get('web_owned_enabled_at') or max((r['enabled_at'] for r in config['rules'] if r.get('scope')=='web'), default=config.get('preset_enabled_at'))}
-            result['fast_fail2ban'] = reconcile_web_reputation(policy, state_root, fast_config, rows)
+            result['fast_fail2ban'] = reconcile_web_reputation(policy, state_root, fast_config, rows, fast)
         return result
     rules = [r for r in config['rules'] if rule_kind(r) in
              {'web-list-access', 'web-threat', 'web-probe', 'exchange-probe', 'exploit-attempt', 'web-slow-day', 'web-threat-day'} and r['mode'] != 'off' and not r.get('retired')]
     if config.get('preset') == STANDARD_PRESET and config.get('preset_enabled_at'):
         # The same fast condition covers all confirmed probe categories, including
         # paths absent from the legacy Nginx scanner log. Fail2Ban owns its settings.
-        fast = web_protection_status()
+        if fast is None:
+            fast = web_protection_status()
         if fast.get('state') == 'on':
             rules.append({'id': 'web-scanner-fast', 'mode': 'block',
                 'events': fast['maxretry'], 'window_seconds': fast['findtime'],
@@ -4135,8 +4158,12 @@ def fail2ban_history(hours: int = 24, log_root: pathlib.Path = pathlib.Path('/va
                     if read_bytes > 32 * 1024 * 1024:
                         errors.append('Большой журнал прочитан не полностью: ' + path.name)
                         break
+                    # Lines unrelated to a ban, release or jail stop cannot
+                    # contribute to the report. Count them toward the byte cap.
+                    if not any(t in line for t in ('Ban', 'Unban', 'Stopping all jails', 'Failed to execute unban jail')):
+                        continue
                     header = re.match(r'^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)[,.]\d+ .*?\[(\d+)\]:', line)
-                    if header:
+                    if header and ('Stopping all jails' in line or 'Failed to execute unban jail' in line):
                         try:
                             log_time = datetime.strptime(header[1], '%Y-%m-%d %H:%M:%S').astimezone(timezone.utc)
                             if 'Stopping all jails' in line:

@@ -20,7 +20,8 @@ def main(purpose,sender):
     parent=purpose=='handover' and original=='handover-orbit-parent'
     election=purpose=='handover' and original=='handover-coordinator'
     candidate=purpose=='handover' and original=='handover-candidate-key'
-    if not candidate and not election and not parent and not recovery and not orbit_info and not dns_vote and original not in (purpose,purpose+'-check'):raise ValueError('Denied')
+    device=purpose=='handover' and original=='handover-device'
+    if not device and not candidate and not election and not parent and not recovery and not orbit_info and not dns_vote and original not in (purpose,purpose+'-check'):raise ValueError('Denied')
     c=settings()
     if election:
         if sys.stdin.isatty() or sys.stdout.isatty():raise ValueError('Terminal denied')
@@ -31,6 +32,15 @@ def main(purpose,sender):
         return 0
     s=local(c,'status')
     if sender not in s['state']['members']:raise ValueError('Unknown peer')
+    if device:
+        if sys.stdin.isatty() or sys.stdout.isatty():raise ValueError('Terminal denied')
+        data=sys.stdin.buffer.read(513)
+        if not data or len(data)>512:raise ValueError('Invalid device request')
+        result=subprocess.run(['/opt/dkbox2/bin/dkbox-device-adapter','-db',c['database'],
+                               '-node',c['node'],'device-admit'],input=data,capture_output=True,timeout=6,check=True)
+        if len(result.stdout)>128:raise ValueError('Invalid device response')
+        sys.stdout.buffer.write(result.stdout)
+        return 0
     if candidate:
         from cluster_election import enabled
         from management_jobs import nodes

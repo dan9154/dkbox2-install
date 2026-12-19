@@ -14,7 +14,31 @@ YOUTUBE = ['geosite:youtube', 'domain:youtube.com', 'domain:googlevideo.com', 'd
 def load_catalog(path):
     import subscription
     from connection_policy import load_catalog as local_catalog
-    return getattr(subscription, 'load_catalog', local_catalog)(path)
+    catalog=dict(getattr(subscription, 'load_catalog', local_catalog)(path))
+    # Older exit nodes use local transport names. Keep the disk ID so
+    # warp_labels.update reads the same file. Never expand subscription exports.
+    import json
+    pilot=catalog.get('pilot-client',{})
+    known={item.get('uuid') for item in catalog.values()}
+    for name in ('xhttp','xhttp-reality','mlkem','ws','grpc'):
+        key=name+'-client'
+        file=path/(key+'.json')
+        if key in catalog or not file.is_file() or file.is_symlink():continue
+        source=json.loads(file.read_bytes())
+        if (not source.get('uuid') or source['uuid'] in known or not pilot.get('address')
+                or source.get('address')!=pilot['address'] or source.get('managed_route')
+                or source.get('cascade') or source.get('warp_test')
+                or source.get('transport')!=('xhttp' if name=='mlkem' else name)
+                or (source.get('encryption','none')!='none')!=(name=='mlkem')):
+            continue
+        catalog[key]=source
+    return catalog
+
+
+def direct(source):
+    meta=source.get('managed_route') or {}
+    return not (source.get('cascade') or source.get('warp_test') or meta.get('chain')
+                or meta.get('relay') or meta.get('kind','direct')!='direct')
 
 
 def identifier(value):
@@ -159,7 +183,7 @@ def inventory(config, catalog):
             return source['warp_test']['label']
         return profile_title(source)
     for key, source in catalog.items():
-        row = {'id': key, 'label': label(source, key), 'mode': None, 'available': False}
+        row = {'id': key, 'label': label(source, key), 'mode': None, 'available': False, 'direct': direct(source)}
         try:
             emails = identities(config, catalog, key)
             import warp_region

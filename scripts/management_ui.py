@@ -198,6 +198,54 @@ def menu_section(function):
 
 
 def show(result,action=None):
+    if action in ('youtube-set','youtube-cascade-set') and result.get('token'):
+        mode=result.get('params',{}).get('mode')
+        label={'ru':'выход в интернет с '+exit_node(result.get('display_node')),
+               'relay':'передать следующей ноде','inherit':'как в общем режиме'}
+        print('Только выбранный каскад' if action=='youtube-cascade-set' else 'Общий маршрут каскадов')
+        print('YouTube · '+label[mode])
+        print('Применение потребует перезапуска Xray.')
+        return
+    if action=='routing-service-save' and result.get('token'):
+        from route_library import show_value
+        before=result['detail']['before']
+        after=result['detail']['after']
+        if before and after:
+            print('Категория · '+before['name']+(' → '+after['name'] if before['name']!=after['name'] else ''))
+            print('Адресов · '+str(len(before['values']))+' → '+str(len(after['values'])))
+        else:
+            print(('Создать · ' if after else 'Удалить · ')+(after or before)['name'])
+        for label,row,other in [('Убрать',before,after),('Добавить',after,before)]:
+            if row:
+                for value in row['values']:
+                    if not other or value not in other['values']:
+                        print('  '+label+' · '+show_value(value))
+        print('Изменится только библиотека сервисов. Маршруты и подписки останутся прежними.')
+        return
+    if action in ('client-route-apply','routing-add','routing-edit') and result.get('token'):
+        category=result.get('detail',{}).get('category')
+        if category:
+            from route_menu import summary
+            print(summary(category))
+    if action in ('routing-add','routing-edit','routing-remove') and result.get('token'):
+        print('🧭 Серверное правило · проверка Xray пройдена')
+        for field,label in (('before','Было'),('after','Будет')):
+            row=result['detail'].get(field)
+            if row:
+                direction=route_label(row['destination'],result.get('display_node'))
+                print(label+' · № '+str(row['index']+1)+' · '+direction)
+                print((row.get('network') or 'TCP и UDP')+' · '+str(row.get('port') or 'все порты')+' · '+('учётных записей Xray '+str(row['users']) if row.get('users') else 'вся нода'))
+                from route_menu import item_label
+                print(', '.join(map(item_label,row['domain'] or row['ip'])))
+            elif field=='after':print('Правило будет удалено.')
+        print('⚠ Применение перезапустит Xray этой ноды. При ошибке запуска восстановится прежняя конфигурация.')
+        return
+    if action=='client-route-apply' and result.get('token'):
+        print('Синтаксис правил проверен Xray. Изменения вступят в силу после обновления JSON-подписки. Перезапуска нет.')
+        return
+    if action=='app-bypass-apply' and result.get('token'):
+        print('Изменится только обход приложений. Предыдущий список можно вернуть через меню.')
+        return
     if action=='warp-apply' and result.get('token'):
         print('⚠ Применение затронет отдельный тестовый WARP этой ноды. Возможен перерыв его тестовых подключений.')
         print('Будут сохранены прежние настройки, проверена конфигурация и фактический выход. При ошибке — откат.');return
@@ -223,7 +271,7 @@ def show(result,action=None):
                     print('Маршрут YouTube для каскадов на этой ноде недоступен. Настройка выполняется на входной RU.')
                 else:print('❌ Не удалось определить маршрут YouTube в серверных правилах. Изменение не выполняйте до проверки конфигурации.')
                 return
-            mode={'ru':'через входную RU','relay':'через конечную ноду'}.get(status.get('mode'))
+            mode={'ru':'выход в интернет с '+exit_node(result.get('display_node')),'relay':'передать следующей ноде'}.get(status.get('mode'))
             if mode is None:
                 print('❌ Не удалось определить текущий маршрут YouTube. Проверьте серверные правила.');return
             print('YouTube в каскадах: '+mode)
@@ -235,7 +283,7 @@ def show(result,action=None):
         try:plan=json.loads(result['output'])
         except (KeyError,TypeError,ValueError):plan=None
         if isinstance(plan,dict) and isinstance(plan.get('after'),dict):
-            mode={'ru':'через входную RU','relay':'через конечную ноду'}.get(plan['after'].get('mode'))
+            mode={'ru':'выход в интернет с '+exit_node(result.get('display_node')),'relay':'передать следующей ноде'}.get(plan['after'].get('mode'))
             if mode:
                 print('План: YouTube в каскадах → '+mode)
                 print('Каскадных маршрутов: '+str(plan['after'].get('cascade_route_count','неизвестно')))
@@ -250,9 +298,9 @@ def show(result,action=None):
         if isinstance(plan,dict) and isinstance(plan.get('after'),dict):
             row=next((r for r in plan['after'].get('cascades',[]) if r['id']==plan.get('cascade')),None)
             if row:
-                names={'ru':'через входную RU','relay':'через конечную ноду','inherit':'как в общем режиме'}
+                names={'ru':'выход в интернет с '+exit_node(result.get('display_node')),'relay':'передать следующей ноде','inherit':'как в общем режиме'}
                 print('План для выбранного каскада: '+names[row['override']])
-                print('Фактический выход YouTube: '+names[row['effective']])
+                print('Маршрут YouTube по правилам: '+names[row['effective']])
                 print('Остальные каскады и прямые подключения сохраняют свои маршруты.')
                 print('Конфигурация Xray проверена.' if plan.get('core_validated') else '❌ Проверка конфигурации Xray не подтверждена.')
                 print('Потребуется короткий перезапуск Xray.' if plan.get('xray_restart_required') else 'Изменений нет; перезапуск не нужен.');return
@@ -372,7 +420,9 @@ def rpc(action,params=None,node=None,mutation=False,display=True):
     def send(request):return send_request(request,node)
     request={'action':action,'params':params or {}} if action!='history' else {'action':action}
     if mutation:
-        request['phase']='preview';preview=send(request);show(preview,action)
+        request['phase']='preview';preview=send(request)
+        if action in ('routing-add','routing-edit','routing-remove','youtube-set','youtube-cascade-set'):preview=dict(preview,display_node=node)
+        show(preview,action)
         if not preview.get('token'):return
         confirmed=False
         try:confirmed=confirm_operation(queue=True) if node else confirm_operation()
@@ -398,7 +448,7 @@ def rpc(action,params=None,node=None,mutation=False,display=True):
             print('✅ В очереди. Результат — в разделе «Центральные задания».');return
         request.update(phase='apply',token=preview['token'])
     result=send(request)
-    if display:show(result,action)
+    if display:show(dict(result,display_node=node) if action in ('youtube-status','youtube-plan','youtube-cascade-plan') else result,action)
     return result
 
 
@@ -1361,34 +1411,253 @@ def doh_devices_menu(node=None):
 
 
 
+APP_NAMES={
+        'com.newword.medved.bbb':'POIZON · Россия (ДЭВУ)',
+        'com.shizhuang.poizon.hk':'POIZON · международная версия',
+        'com.shizhuang.duapp':'POIZON · Китай (得物 / Dewu)',
+        'com.vkontakte.android':'ВКонтакте','ru.ozon.app.android':'Ozon',
+        'ru.ozon.fintech.finance':'Ozon Банк','ru.beru.android':'Яндекс Маркет',
+        'com.wildberries.ru':'Wildberries','ru.oneme.app':'MAX',
+        'ru.sberbankmobile':'СберБанк Онлайн','ru.vtb24.mobilebanking.android':'ВТБ Онлайн',
+        'com.idamob.tinkoff.android':'Т-Банк','ru.alfabank.mobile.android':'Альфа-Банк',
+        'ru.mts.mymts':'Мой МТС','ru.megafon.mlk':'МегаФон','ru.beeline.services':'Билайн',
+        'ru.tele2.mytele2':'Мой t2','ru.yota.android':'Yota','ru.nspk.mirpay':'Mir Pay',
+        'ru.nspk.sbpay':'СБПэй','ru.tander.magnit':'Магнит','ru.vkusvill':'ВкусВилл',
+        'ru.perekrestok.app':'Перекрёсток','club.chizhik':'Чижик','ru.mts.bank':'МТС Банк',
+        'ru.pyaterochka.app.browser':'Пятёрочка','ru.sberbank_sbbol':'СберБизнес',
+        'ru.tinkoff.sme':'Т-Бизнес','ru.tinkoff.mvno':'Т-Мобайл',
+        'ru.sberbank.sberkids':'СберKids','ru.otpbank.mobile':'ОТП Банк',
+        'ru.gazprombank.android.mobilebank.app':'Газпромбанк','ru.mkb.mobile':'МКБ',
+        'ru.bestprice.fixprice':'Fix Price','com.icemobile.lenta.prod':'Лента',
+        'ru.myauchan.droid':'Ашан','goldapple.ru.goldapple.customers':'Золотое яблоко'}
+
+
+PLAY_LABELS={}
+
+def app_label(package):
+    name=APP_NAMES.get(package) or PLAY_LABELS.get(package)
+    return name+' · '+package if name else package
+
+
+def app_search(query):
+    def norm(text):
+        return ''.join(ch for ch in text.casefold().replace('ё','е') if ch.isalnum())
+    key=norm(query)
+    if not key:return []
+    matches=[]
+    for package,name in APP_NAMES.items():
+        aliases=' пойзон поизон' if name.startswith('POIZON') else ''
+        if any(key in norm(term) for term in (name,package,*aliases.split())):
+            matches.append(package)
+    return matches
+
+
+def app_input(current):
+    from app_bypass import batch
+    from urllib.parse import urlsplit, parse_qs
+    while True:
+        print('Для названия с точкой введите ? перед ним. Пакеты можно вставлять списком.')
+        raw=prompt('Google Play, RuStore, GetApps · название, ссылка или ID пакета · 0 назад: ').strip()
+        if raw in ('','0'):return []
+        if '://' in raw:
+            try:
+                url=urlsplit(raw)
+                ids=parse_qs(url.query,keep_blank_values=True).get('id',[])
+                if url.scheme!='https':raise ValueError
+                if url.netloc in ('rustore.ru','www.rustore.ru') and url.path.startswith('/catalog/app/'):
+                    ids=[url.path.removeprefix('/catalog/app/').removesuffix('/')]
+                elif (url.netloc,url.path) not in {
+                        ('play.google.com','/store/apps/details'),
+                        ('global.app.mi.com','/details'),('app.mi.com','/details')}:
+                    raise ValueError
+                if len(ids)!=1 or batch(ids[0])!=ids:raise ValueError
+                return ids
+            except ValueError:
+                print('Нужна HTTPS-ссылка на приложение из Google Play, RuStore или GetApps.')
+                continue
+        if '.' in raw and raw.isascii() and not raw.startswith('?'):
+            try:return batch(raw)
+            except ValueError:
+                print('Проверьте ID пакетов. До 128 разных ID через пробел или запятую.')
+                continue
+        import google_play_search as play
+        raw=raw.removeprefix('?').strip()
+        remote,sources,status=console.waiting_call(lambda:play.search_all(raw),'Поиск в трёх магазинах')
+        local=app_search(raw)
+        if 'invalid' in status.values():
+            print('Введите только название приложения, до 120 символов.')
+            continue
+        notices={'cached':'из кеша','empty':'нет совпадений','offline':'недоступен'}
+        intro=' · '.join(store+' — '+notices[state] for store,state in status.items() if state in notices)
+        if not local and not remote:
+            print(intro)
+            print('Попробуйте другое название, ссылку магазина или ID пакета.')
+            continue
+        def label(p):
+            if p in remote:
+                title,developer=remote[p]
+                stores=' + '.join(x+(' (старый кеш)' if status[x]=='offline' else '') for x in sources[p])
+                name=APP_NAMES.get(p,title)+' · '+developer+' · '+stores
+            else:
+                name=APP_NAMES[p]+' · локально'
+            return name+' · '+p+(' · уже в обходе' if p in current else '')
+        matches=list(dict.fromkeys(local+list(remote)))
+        chosen=select_items('📱 Выберите приложение',[
+            {'id':p,'label':label(p)} for p in matches],
+            intro=(intro+'\n' if intro else '')+'Сверьте разработчика и ID перед добавлением.')
+        if chosen in remote:
+            PLAY_LABELS[chosen]=' · '.join(remote[chosen])
+        if chosen is None:return []
+        if chosen in current:
+            print('Это приложение уже выходит через интернет устройства.')
+            continue
+        return [chosen]
+
+
+@menu_section
+def bypass_menu(user=None):
+    if Path('/etc/dkbox2/cluster-console.json').is_file():
+        import cluster_menu
+        cfg=cluster_menu.settings()
+        primary=cluster_menu.local(cfg,'status')['state']['primary']
+        if primary!=cfg['node']:
+            print('Общий список хранится на '+primary.upper()+'. Откройте там «Маршруты» → 8.')
+            if prompt('1 — открыть консоль '+primary.upper()+' · 0 — назад: ')=='1':
+                cluster_menu.open_console(cfg)
+            return
+    scope = 'all' if user is None else '@owner' if user.get('role')=='owner' else 'user-'+user['id']
+    from google_play_search import known_labels
+    PLAY_LABELS.update(known_labels())
+    while True:
+        title('📱 В обход VPN · '+(user['name'] if user else 'Общий список'))
+        state=read_payload('app-bypass-list',{'scope':scope})
+        if state is None:return
+        print('Приложений:',len(state['packages']),' · добавлено:',len(state['added']),' · исключено:',len(state['removed']))
+        print('📱 Обход · устройство → Wi-Fi или мобильная сеть. VPN и каскад не используются.')
+        print('Изменения вступят в силу после обновления подписки в совместимом Android-клиенте.')
+        print('Список передаётся Incy, Happ и Rawline. В v2rayNG настройте обход вручную.')
+        print('Личные исключения сохраняются до замены ссылки.' if user else 'Личные исключения имеют приоритет.')
+        menu('1. 🔎 Список и поиск\n2. ➕ Найти в трёх магазинах и добавить\n3. ➖ Убрать из обхода\n4. ↩ Сбросить изменения этого списка')
+        if state['undo']: menu('5. ⏪ Отменить последнее изменение')
+        menu('0. Назад · M. Главное меню')
+        c=prompt()
+        if c=='0':return
+        package=''
+        if c in ('1','3'):
+            if not state['packages']:
+                print('Список пуст.')
+                continue
+            package=select_items('Убрать из обхода' if c=='3' else 'Приложения в обход VPN',
+                                 [{'id':p,'label':app_label(p)} for p in state['packages']],multiple=c=='3')
+            if not package:continue
+            if c=='1':
+                print(package, '· добавлено вручную' if package in state['added'] else '· из базового списка')
+                prompt('Enter — назад ')
+                continue
+            if len(package)>128:
+                print('Выберите до 128 приложений за один раз.')
+                continue
+            package=','.join(package)
+            op='remove'
+        elif c=='2':
+            packages=app_input(state['packages'])
+            if not packages:continue
+            pending=[item for item in packages if item not in state['packages']]
+            if len(pending)!=len(packages):
+                print('Уже в обходе, пропущено:',len(packages)-len(pending))
+            if not pending:continue
+            package=','.join(pending)
+            op='add'
+        elif c=='4':op='reset'
+        elif c=='5' and state['undo']:op='undo'
+        else:continue
+        params=dict(scope=scope,op=op,package=package,expected=state['revision'])
+        plan=read_payload('app-bypass-plan',params)
+        if plan is None:continue
+        print('📱 Через сеть устройства без VPN:',', '.join(map(app_label,plan['added'])) or 'без добавлений')
+        print('Вернуть под правила клиента:',', '.join(map(app_label,plan['removed'])) or 'без удалений')
+        print('Изменится подписок:',len(plan['affected']),'· приложений в списке:',plan['count'])
+        if not (plan['added'] or plan['removed']):
+            if not plan.get('overrides_changed'):
+                print('Состав списка не меняется.')
+                continue
+            print('Изменятся личные исключения для будущих обновлений общего списка.')
+        result=rpc('app-bypass-apply',params,mutation=True,display=False)
+        if result:
+            from route_menu import refresh_notice
+            print('Сохранено. '+refresh_notice(result) if result.get('ok') else 'Не удалось сохранить. Обновите список.')
+            prompt('Enter — продолжить ')
+
+
+def exit_node(node):
+    name=console.node_label(node)
+    return 'этой ноды' if name=='эта нода' else name
+
+
+def route_label(target,node=None):
+    if target=='direct':return '🖥 Выход в интернет с '+exit_node(node)
+    if target=='block':return '⛔ Блокировка на '+console.node_label(node)
+    if str(target).startswith('dkbox-warp-slot-'):
+        return '☁ WARP на '+exit_node(node)+' · '+target.removeprefix('dkbox-warp-slot-').upper()
+    return str(target)
+
+
 @menu_section
 def routing_menu(node=None):
     while True:
-        title('🔀 Серверные маршруты · '+console.node_label(node),section='routing_menu',node=node)
-        menu('1. Все правила\n2. Поиск домена/IP\n3. Добавить своё доменное правило\n4. Удалить своё правило\n5. YouTube в каскадах: текущий маршрут\n6. Общий маршрут YouTube\n7. YouTube для одного каскада\n0. Назад · M. Главное меню')
-        print('Применение требует перезапуска Xray. Правила клиента в подписке этим разделом не меняются.')
+        title('🔀 Маршрутизация · '+console.node_label(node),section='routing_menu',node=node)
+        menu('1. Серверные правила и действия\n2. 🔎 Сервис, домен, IP или категория\n3. Быстро добавить адрес для всей ноды\n4. Удалить своё правило\n5. YouTube в каскадах: текущий маршрут\n6. Общий маршрут YouTube\n7. YouTube для одного каскада')
+        if not node:menu('8. 📱 Приложения в обход VPN · общий список')
+        menu('9. 🧭 Правило ноды или профиля · порты, каскад, WARP\n10. 🔎 Проверить маршрут · правила и журнал Xray')
+        if not node:menu('11. 📱 Правила устройства · общие и личные')
+        menu('12. 📋 Журнал подключений Xray\n13. 🗂 Мои категории сервисов\n14. 🌐 Найти сайт по названию')
+        menu('0. Назад · M. Главное меню')
+        print('🖥 Выход с '+console.node_label(node)+' · VPN до этой ноды, затем в интернет без следующей ступени.')
+        print('🔗 Через другую ноду · она сама выбирает выход по своим правилам.')
+        print('Серверное правило перезапустит Xray. Обновлять подписку не нужно.')
+        print('Правила устройства и обход приложений требуют обновления подписки.')
         c=prompt()
         if c=='0':return
-        if c in ('1','2'):
+        if c=='8' and not node:bypass_menu();continue
+        if c in ('12','13','14'):
+            import route_menu,route_library
+            if c=='13':route_library.categories(sys.modules[__name__],node)
+            else:
+                selected=route_library.activity(sys.modules[__name__],node) if c=='12' else route_library.sites(sys.modules[__name__])
+                if selected:route_menu.assign(sys.modules[__name__],node,selected)
+            continue
+        if c in ('9','10') or (c=='11' and not node):
+            import route_menu
+            try:
+                if c=='11':route_menu.client(sys.modules[__name__])
+                elif c=='9':route_menu.server(sys.modules[__name__],node)
+                else:route_menu.explain(sys.modules[__name__],node)
+            except ValueError as exc:print('⚠ '+str(exc))
+            continue
+        if c=='2':
+            import route_menu
+            try:route_menu.search(sys.modules[__name__],node)
+            except ValueError as exc:print('⚠ '+str(exc))
+        elif c=='1':
             from report_cards import routing
-            routing(sys.modules[__name__],node,prompt('Поиск: ') if c=='2' else '')
+            routing(sys.modules[__name__],node)
         elif c=='3':
             print('Правило сохраняет системные ограничения и исключения собственных доменов.')
-            domains=prompt('Домены через пробел (0 — назад): ').split()
+            domains=prompt('Домены с поддоменами или IP и сети CIDR через пробел (0 — назад): ').replace(',', ' ').split()
             if not domains or domains==['0']:continue
-            target=select_items('Куда направлять эти домены',[{'id':'direct','label':'➡ Напрямую с этой ноды'}, {'id':'block','label':'⛔ Заблокировать на этой ноде'}])
+            target=select_items('Куда направлять трафик',[{'id':'direct','label':route_label('direct',node)}, {'id':'block','label':'⛔ Заблокировать на этой ноде'}])
             if target is None:continue
             import secrets
             rpc('routing-add',{'id':'rule-'+secrets.token_hex(6),'domains':domains,'target':target},node,True)
         elif c=='4':
             data=read_payload('routing-list',{'search':''},node)
             if data is None:continue
-            identifier=select_items('Свои доменные правила',[{'id':r['id'].removeprefix('dkbox-custom-'),'label':', '.join(r['domain'])+' → '+str(r['destination'])} for r in data if r['custom']])
+            identifier=select_items('Свои правила',[{'id':r['id'].removeprefix('dkbox-custom-'),'label':', '.join(r['domain'] or r['ip'])+' → '+route_label(r['destination'],node)} for r in data if r['custom']])
             if identifier is not None:rpc('routing-remove',{'id':identifier},node,True)
         elif c=='5':rpc('youtube-status',node=node)
         elif c=='6':
-            print('Только входная RU. Прямые подключения сохраняют свой маршрут; ограничения и пользовательские исключения не снимаются.')
-            mode=prompt('1 — через RU; 2 — через следующую ноду; 0 — отмена: ')
+            print('Входная нода · '+console.node_label(node)+'. Действует только на каскады с учётом исключений.')
+            mode=prompt('1 — выход с '+console.node_label(node)+' · 2 — передать следующей ноде · 0 — назад: ')
             if mode not in ('1','2'):continue
             params={'mode':'ru' if mode=='1' else 'relay'}
             result=rpc('youtube-plan',params,node)
@@ -1399,16 +1668,16 @@ def routing_menu(node=None):
                 print('Индивидуальные маршруты доступны на входной RU после проверки её правил.');continue
             catalog=read_payload('users-catalog',node=node)
             names={p['id']:p['title'] for p in (catalog or {}).get('profiles',[])} if isinstance(catalog,dict) else {}
-            modes={'ru':'через RU','relay':'через конечную ноду','inherit':'по общему правилу'}
+            modes={'ru':'выход с '+console.node_label(node),'relay':'передать следующей ноде','inherit':'по общему правилу'}
             rows=status['cascades']
             selected=select_items('YouTube · выбрать каскад',[{'id':r['id'],'label':names.get(r['profile_id'],r['id'])+' · '+modes[r['override']]} for r in rows])
             if selected is None:continue
             row=next(r for r in rows if r['id']==selected)
-            print('Сейчас: '+modes[row['override']]+'; фактически: '+modes[row['effective']]+'.')
+            print('Сейчас: '+modes[row['override']]+' · по правилам: '+modes[row['effective']]+'.')
             mode=select_items('Куда направлять YouTube только в этом каскаде',[
                 {'id':'inherit','label':'↩ Как в общем режиме'},
-                {'id':'ru','label':'🇷🇺 Через входную RU'},
-                {'id':'relay','label':'➡ Через конечную ноду'}])
+                {'id':'ru','label':'Выход с '+console.node_label(node)},
+                {'id':'relay','label':'➡ Передать следующей ноде'}])
             if mode is None:continue
             params={'cascade':selected,'mode':mode}
             plan=rpc('youtube-cascade-plan',params,node)
@@ -1685,7 +1954,7 @@ def show_shared_subscription(identifier,host):
     # Keep one uninterrupted line for copying on narrow SSH terminals.
     sys.stdout.write(url+'\n')
     console.mark_output()
-    print('В браузере откроется страница импорта. Прежняя ссылка сохранена.')
+    print('Одна ссылка для браузера и приложения. В Incy или Happ вставьте её в «Подписки».')
 
 
 @menu_section
@@ -1729,10 +1998,12 @@ def user_card_menu(identifier):
         menu('9. 🎛 Личные услуги: выдать, продлить, показать доступ')
         if not owner: menu('10. ⏸ Все услуги: приостановить или вернуть')
         if shared:menu('11. 🔗 Подписка '+shared.split('.')[0].capitalize()+' · показать ссылку')
+        if (owner or user['profiles']) and not frozen:menu('12. 📱 Приложения в обход VPN')
         menu('0. Назад · M. Главное меню')
         c=prompt()
         if c=='0':return
-        if c=='1':user_services_menu.access(sys.modules[__name__],user)
+        if c=='1':user_services_menu.access(sys.modules[__name__],user,shared=shared)
+        elif c=='12' and (owner or user['profiles']) and not frozen:bypass_menu(user)
         elif c=='11' and shared:show_shared_subscription(identifier,shared)
         elif c=='2':
             catalog=read_payload('users-catalog')

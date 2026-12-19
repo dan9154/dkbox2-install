@@ -421,8 +421,30 @@ def api(config):
  if not address.startswith('127.0.0.1:') or not address[10:].isdigit() or 'RoutingService' not in value.get('services',[]):raise ValueError('Local RoutingService is required')
  return address
 
+def effective_groups(config,rows):
+ """Only collapse an adjacent, identical, same-owner YouTube rule pair."""
+ import collections,re
+ rules=config.get('routing',{}).get('rules',[])
+ counts=collections.Counter(r.get('balancerTag') for r in rules)
+ known={r['tag'] for r in rows}
+ aliases={}
+ def conditions(rule):
+  return {k:v for k,v in rule.items() if k not in ('ruleTag','balancerTag')}
+ for first,second in zip(rules,rules[1:]):
+  base=second.get('balancerTag')
+  winner=first.get('balancerTag')
+  if base not in known or winner not in known:continue
+  if counts[base]!=1 or counts[winner]!=1:continue
+  if not re.fullmatch(r'dkbox-warp-profile-[a-f0-9]{24}-reserve',base):continue
+  if not re.fullmatch(re.escape(base[:-8])+r'-geo-youtube-[A-Z]{2}-reserve',winner):continue
+  if first.get('ruleTag')!=winner or second.get('ruleTag')!=base:continue
+  if first.get('type')!='field' or not first.get('user') or 'geosite:youtube' not in first.get('domain',[]):continue
+  if conditions(first)==conditions(second):aliases[base]=winner
+ return [r for r in rows if r['tag'] not in aliases],aliases
+
+
 def tick():
- raw=CONFIG.read_bytes();config=json.loads(raw);rows=groups(config)
+ raw=CONFIG.read_bytes();config=json.loads(raw);rows,aliases=effective_groups(config,groups(config))
  endpoint=api(config) if rows else None;version=hashlib.sha256(raw).hexdigest()
  old=json.loads(STATE.read_bytes()) if STATE.exists() else {}
  previous=old.get('groups',{}) if old.get('version')==version else {}
@@ -436,7 +458,7 @@ def tick():
   # Configuration changes do not change the independent WARP services.
   cached={k:v for k,v in old.get('api_checks',{}).items() if k.startswith('region:') and k[7:].isdigit()}
  api_checks=observations(config,rows,cached,now)
- state={'version':version,'checked_at':now,'groups':{},'api_checks':api_checks}
+ state={'version':version,'checked_at':now,'groups':{},'api_checks':api_checks,'covered':aliases}
  if 'region:19640' in api_checks or 'region:19660' in api_checks:
   state['regional_pool']=pool_choice(api_checks,old.get('regional_pool',{}),time.time())
  state['transitions']=old.get('transitions',[])[-96:] if previous else []

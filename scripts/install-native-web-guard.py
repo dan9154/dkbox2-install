@@ -63,6 +63,8 @@ def main():
         print(json.dumps({'management_addresses':admins,'web_only':True,'ssh_scoped':True,'external_acceptance_required':True}));return
     assert os.geteuid()==0
     run('fail2ban-client','--version')
+    from nginx_rotation import configure, GUARD
+    configure(GUARD)
     ports=sorted({line.split()[1] for line in run('/usr/sbin/sshd','-T').splitlines() if line.startswith('port ')})
     assert ports and all(p.isdigit() for p in ports)
     ignore='127.0.0.0/8 ::1 '+' '.join(admins)
@@ -80,7 +82,6 @@ def main():
       Path('/etc/fail2ban/jail.d/dkbox-nginx-scanner.local'):(VENDOR/'templates/fail2ban/dkbox-nginx-scanner.local').read_text().replace('ignoreip = 127.0.0.0/8 ::1','ignoreip = '+ignore),
       Path('/usr/local/sbin/dkbox-nginx-ban.py'):(VENDOR/'scripts/dkbox-nginx-ban.py').read_text(),
       Path('/etc/fail2ban/jail.d/zz-dkbox-sshd.local'):'[sshd]\nenabled = true\nbackend = systemd\nport = '+','.join(ports)+'\nbanaction = nftables-multiport\naction = nftables-multiport\nmaxretry = 3\nfindtime = 900\nbantime = 86400\nbantime.increment = true\nbantime.multipliers = 1 7 30\nbantime.maxtime = 30d\nignoreip = '+ignore+'\n',
-      Path('/etc/logrotate.d/dkbox-web-guard'):'/var/log/nginx/dkbox-source.log /var/log/nginx/dkbox-scanners.log {\n daily\n rotate 7\n missingok\n notifempty\n compress\n delaycompress\n sharedscripts\n postrotate\n /usr/sbin/nginx -s reopen\n endscript\n}\n',
     }
     guard=Path('/etc/nginx/dkbox-web-guard');guard.mkdir(exist_ok=True)
     for name,value in [('blocked.map','# Web-only bans\n'),('blocked.json','[]\n')]:
@@ -103,7 +104,7 @@ def main():
         for path,value in files.items():
             path.parent.mkdir(parents=True,exist_ok=True);path.write_text(value)
             path.chmod(0o755 if path.suffix=='.py' else 0o644)
-        Path('/var/log/nginx/dkbox-scanners.log').touch(exist_ok=True)
+        Path('/var/log/nginx/dkbox-scanners.log').touch(mode=0o600,exist_ok=True)
         run('nginx','-t');run('fail2ban-client','-t')
         run('systemctl','reload','nginx');run('systemctl','enable','--now','fail2ban');run('systemctl','restart','fail2ban')
     except BaseException:

@@ -21,6 +21,19 @@ def main():
     parser.add_argument('--role',choices=['primary','secondary'])
     parser.add_argument('--primary',help='Management primary node ID')
     args=parser.parse_args()
+    # Fail before touching services if a distribution missed a routing dependency.
+    from route_diagnostic import diagnose,egress,links
+    from warp_profiles import load_catalog as warp_catalog
+    from warp_menu import profiles as select_warp
+    from route_activity import summarize
+    from route_services import normalize
+    from route_library import categories
+    from route_sites import query_name
+    from route_geo import category,lookup
+    from route_policy import client_command,render
+    from route_menu import server,client,explain,exit_picker
+    if not all(map(callable,(client_command,render,server,client,explain,category,lookup,summarize,normalize,categories,query_name,diagnose,egress,links,warp_catalog,select_warp,exit_picker))):
+        raise RuntimeError('Не найдены компоненты управления маршрутами')
     node=json.loads((ROOT/'config/node.json').read_text())
     if Path('/etc/x-ui/x-ui.db').exists():raise RuntimeError('Refusing installation over 3x-ui')
     existing=Path('/etc/dkbox2/management.json')
@@ -44,6 +57,8 @@ def main():
         if not args.apply:
             print(json.dumps({'management':settings,'guard':plan},ensure_ascii=False));return
         if os.geteuid()!=0:raise PermissionError('root required')
+        from nginx_rotation import configure
+        configure()  # Upgrade only the two known legacy rules, if present.
         # replace_policy=False preserves the installed policy and rule settings.
         # Run the vendor's checked runtime upgrade even when policy exists;
         # skipping it leaves old handlers/UI behind after a repository update.

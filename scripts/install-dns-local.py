@@ -58,6 +58,8 @@ def main():
     publication=stage('publish-dns.py','REMOTE',{'node':node['node'],'keys':keys,'config':config(region,True)})
     geo=None
     try:
+        from nginx_rotation import configure, DNS
+        configure(DNS)
         health=stage('install-dns-monitor.py','CODE',{'node':node,'script':(ROOT/'scripts/dns-health.py').read_text(),'observer':(ROOT/'scripts/guard_dns_observer.py').read_text()})
         if not health.get('ok'):raise RuntimeError('DNS health failed')
         rules=Path('/var/lib/dkbox2-dns/rules');rules.mkdir(mode=0o750,exist_ok=True)

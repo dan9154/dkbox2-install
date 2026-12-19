@@ -86,7 +86,10 @@ def main():
                   'scope': 'Меняется только выбранный профиль. Выбранный трафик выходит через WARP этой ноды и не идёт дальше по каскаду. Защита и прямые исключения сохраняются. При отказе WARP автоматического выхода напрямую нет.'}
         if a.action == 'apply':
             result['transaction'] = tx.apply('xray', updated, tx.digest(raw))
-            result['label'] = __import__('warp_labels').update(a.profile)
+            if result['transaction'].get('verified'):
+                try:result['label'] = __import__('warp_labels').update(a.profile,prepared=catalog)
+                except (OSError,KeyError,ValueError):
+                    result['label'] = {'ok':False}
     print(json.dumps(result, ensure_ascii=False))
 
 

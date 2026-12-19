@@ -25,7 +25,7 @@ SERVER = Path('/etc/dkbox-xray/server.json')
 
 def share_url(node,path,machine=False):
     url='https://'+node.get('subscription_address',node['address'])+path
-    return url+'?format=text' if machine else url+'/open'
+    return url+'?format=text' if machine else url
 
 
 def atomic(path, data, group=None):

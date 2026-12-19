@@ -168,7 +168,7 @@ STAGES = {('deploy-dns.py', 'INSTALL'): '\n'
                                      'x=json.load(sys.stdin)\n'
                                      "p=pathlib.Path('/opt/dkbox2/scripts/dns-health.py');p.write_text(x['script']);p.chmod(0o644)\n"
                                      "p=pathlib.Path('/opt/dkbox2/scripts/guard_dns_observer.py');p.write_text(x['observer']);p.chmod(0o644)\n"
-                                     "pathlib.Path('/var/log/nginx/dkbox2-dns.log').touch(exist_ok=True)\n"
+                                     "pathlib.Path('/var/log/nginx/dkbox2-dns.log').touch(mode=0o600,exist_ok=True)\n"
                                      "pathlib.Path('/etc/dkbox2-dns/node.json').write_text(json.dumps(x['node']))\n"
                                      "pathlib.Path('/etc/systemd/system/dkbox2-dns-health.service').write_text('[Unit]\\nDescription=DKBOX "
                                      'DNS health '
@@ -185,9 +185,6 @@ STAGES = {('deploy-dns.py', 'INSTALL'): '\n'
                                      'Guard DNS observation every '
                                      'minute\\n[Timer]\\nOnBootSec=110s\\nOnCalendar=*-*-* '
                                      "*:*:25\\nAccuracySec=1s\\n[Install]\\nWantedBy=timers.target\\n')\n"
-                                     "pathlib.Path('/etc/logrotate.d/dkbox2-dns').write_text('/var/log/nginx/dkbox2-dns.log "
-                                     '{\\n daily\\n rotate 7\\n compress\\n missingok\\n notifempty\\n '
-                                     "copytruncate\\n}\\n')\n"
                                      "subprocess.run(['systemctl','daemon-reload'],check=True)\n"
                                      "subprocess.run(['systemctl','enable','--now','dkbox2-dns-health.timer'],check=True,capture_output=True)\n"
                                      "subprocess.run(['systemctl','enable','--now','dkbox2-guard-dns-observer.timer'],check=True,capture_output=True)\n"

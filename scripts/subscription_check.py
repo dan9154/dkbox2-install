@@ -22,9 +22,9 @@ def inspect(body, headers, expected_ids, packages):
         routing=json.loads(base64.b64decode(headers['routing'].split('/onadd/',1)[1],validate=True))
     except (ValueError,TypeError):raise ValueError('Правила Incy повреждены') from None
     if not isinstance(routing,dict) or not routing:raise ValueError('Правила Incy пусты')
-    if (set(headers.get('per-app-proxy-list','').split(','))!=set(packages)
+    if (set(filter(None,headers.get('per-app-proxy-list','').split(',')))!=set(packages)
             or headers.get('per-app-proxy-mode')!='bypass'
-            or headers.get('per-app-proxy-enable')!='1'):
+            or headers.get('per-app-proxy-enable')!=('1' if packages else '0')):
         raise ValueError('Обход приложений не совпадает с текущим списком')
     if headers.get('profile-update-interval')!='1':raise ValueError('Нет часового интервала обновления')
     try:
@@ -77,7 +77,8 @@ def run(creds, registry, node, catalog, packages):
     rows.extend({'id':u['id'],'name':u['name'],'enabled':u['enabled'],'path':u['path'],
                  'ids':list(u['assignments'].values())} for u in registry['users'])
     with ThreadPoolExecutor(max_workers=4) as pool:
-        results=list(pool.map(lambda row:check_one(row,host,packages),rows))
+        from app_bypass import effective
+        results=list(pool.map(lambda row:check_one(row,host,effective(packages,row['path'])),rows))
     return {'users':len(rows),'checked':sum(r['status'] in ('ok','error') for r in results),
             'errors':sum(r['status']=='error' for r in results),'results':results,
             'checked_at':datetime.now(timezone.utc).isoformat(),

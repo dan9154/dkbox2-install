@@ -21,10 +21,12 @@ def summary(ui,user):
             lines.append(line)
     return lines
 
-def access(ui,user):
+def access(ui,user,*,shared=None):
     local=json.loads(Path('/etc/dkbox2/management.json').read_text())['node']
     ui.title('🔐 Данные пользователя • '+user['name'])
-    if user.get('enabled') or user.get('profiles'):
+    if shared:
+        ui.show_shared_subscription(user['id'],shared)
+    elif user.get('enabled') or user.get('profiles'):
         ui.run_visible(['python3','/opt/dkbox2/scripts/manage-users.py','url','--id',user['id']])
     else:ui.print('VPN не выдан. Личная ссылка VPN не требуется.')
     state=ui.read_payload('user-services-list',{'user':user['id']})

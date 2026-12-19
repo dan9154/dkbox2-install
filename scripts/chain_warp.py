@@ -59,7 +59,12 @@ def sync_label(operation):
 def plan(operation,node,choice):
     value=state(operation)
     require_entry_path(value,node)
-    if any(call(value,n,'warp-status').get('reserve') for n in value['nodes']):raise ValueError('Сначала отключите резервы WARP в этой карточке')
+    entry=call(value,value['nodes'][0],'warp-status')
+    family_only=(value.get('intent')=='create' and node==value['nodes'][0] and entry.get('reserve') and
+                 entry.get('choice',{}).get('traffic')==choice.get('traffic')=='youtube' and
+                 choice.get('family') in ('auto','ipv4-only','ipv6-only'))
+    if not family_only and (entry.get('reserve') or any(call(value,n,'warp-status').get('reserve') for n in value['nodes'][1:])):
+        raise ValueError('С активным резервом можно менять режим IP входного WARP для YouTube. Для смены трафика сначала отключите резерв.')
     return call(state(operation),node,'warp-plan',{'choice':policy.choice(choice)})
 
 

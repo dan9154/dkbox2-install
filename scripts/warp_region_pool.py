@@ -368,6 +368,8 @@ def report():
         reason={'login_required':'YouTube требует входа','redirect':'перенаправление',
                 'comments_failed':'комментарии не подтверждены','warp_unconfirmed':'WARP не подтверждён',
                 'rejected':'API отклонил запрос'}.get(s.get('reason'),'проверка не прошла')
+        if s.get('reason')=='login_required' and s.get('bot_check'):
+            reason='YouTube просит подтвердить, что запрос не от бота'
         if s.get('ok'):reason='проверен' if i<2 or s.get('successes',0)>=2 else 'ждём повторную проверку'
         code=s.get('http_code')
         if type(code)==int and code>0 and not s.get('ok'):reason+=' · HTTP '+str(code)

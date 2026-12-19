@@ -211,6 +211,11 @@ def profiles(ui,node=None,active_only=False,profile=None):
    ui.print('Назначений через это меню пока нет.' if active_only else 'На этой ноде нет доступных подключений для назначения.')
    ui.print('Отдельные тестовые WARP-каскады в этот список не входят.')
    ui.prompt('Enter — назад: ');return
+  if profile is None and any(r.get('direct') for r in rows) and any(not r.get('direct') for r in rows):
+   kind=ui.select_items('Тип подключения',[{'id':'direct','label':'Прямое · одна нода'},
+                                          {'id':'cascade','label':'Каскад · WARP на входе'}])
+   if not kind:return
+   rows=[r for r in rows if bool(r.get('direct'))==(kind=='direct')]
   selected=profile or ui.select_items('🔀 WARP · выберите подключение',[{'id':r['id'],'label':r['label']+' · '+(('WARP выключен' if r['mode']=='off' else MODES[r['mode']]) if r['available'] else 'нужна подготовка')} for r in rows])
   if not selected:return
   row=next(r for r in rows if r['id']==selected)
@@ -220,10 +225,24 @@ def profiles(ui,node=None,active_only=False,profile=None):
   families={'node':'как у ноды','ipv4-only':'свой IPv4','ipv6-only':'свой IPv6','auto':'свой AUTO'}
   if row.get('region','auto')!='auto':ui.print('Регион · '+region_label(row['region']))
   if row['mode']!='off':ui.print('Соединение с Cloudflare: '+families.get(row.get('family','node'),'неизвестно'))
-  ui.print('Меняется трафик только этого профиля на выбранной ноде. Можно наследовать режим ноды или выбрать независимый выход.')
-  ui.print('WARP на выходной ноде каскада этим действием не включается.')
-  mode=ui.select_items('Какой трафик направить через WARP?',[{'id':k,'label':v} for k,v in MODES.items()])
+  ui.print('Выбор касается всех учётных записей этого профиля. Более ранние правила сохраняют приоритет.')
+  options=[{'id':k,'label':v} for k,v in MODES.items()]
+  if row.get('direct'):
+   name=ui.console.node_label(node)
+   ui.print(f'Прямое подключение · телефон → {name}. Второй VPS нет.')
+   ui.print(f'Только YouTube · {name} → WARP → YouTube и Google Video. Остальное — по правилам {name}.')
+   options.append({'id':'rule','label':'Отдельное правило для сайта, IP или категории'})
+  else:
+   ui.print('WARP на входе завершает выбранный трафик здесь. Выходную ноду настраивайте в карточке каскада.')
+  mode=ui.select_items('Какой трафик направить через WARP?',options)
   if mode is None:return
+  if mode=='rule':
+   import route_menu
+   try:route_menu.server(ui,node,pinned=selected)
+   except ValueError as exc:ui.print(str(exc))
+   ui.prompt('Enter — назад: ')
+   if profile is not None:return
+   continue
   family='node'
   if mode!='off':
    family=ui.select_items('Соединение с Cloudflare для этого профиля',[{'id':'node','label':'Как у ноды — общий туннель'},{'id':'ipv4-only','label':'Свой режим: IPv4'},{'id':'ipv6-only','label':'Свой режим: IPv6'},{'id':'auto','label':'Свой режим: AUTO'}])
@@ -253,7 +272,9 @@ def profiles(ui,node=None,active_only=False,profile=None):
    else:
     receipt=json.loads(response['output']);transaction=receipt['transaction']
     ui.print('✅ Настройки сохранены, Xray запущен.' if transaction.get('verified') else '⚠ Результат требует проверки.')
-    ui.print('Режим: '+MODES[mode])
+    if transaction.get('verified'):
+     ui.print('Режим · '+MODES[mode])
+     if receipt.get('label',{}).get('ok') is False:ui.print('⚠ Не удалось обновить облачко в названии профиля.')
     if transaction.get('transaction'):ui.print('Операция и резервная копия: '+transaction['transaction'])
     ui.print('Проверка сайта с устройства нужна отдельно: запуск службы не доказывает работу всего маршрута.')
    ui.prompt('Enter — назад к подключениям: ')

@@ -51,28 +51,25 @@ copyButton.addEventListener('click', async () => {
 COPY_SCRIPT_HASH=base64.b64encode(hashlib.sha256(COPY_SCRIPT.encode()).digest()).decode()
 
 
-def browser_request(ua, accept, explicit_format=False, view=None):
+def browser_request(ua, accept, explicit_format=False, view=None, *, navigation=False):
     # The bare URL is the shareable page. Known subscription clients keep their
     # existing response; other clients can request a machine format explicitly.
     browser_ua=any(marker in ua.lower() for marker in ('mozilla/','applewebkit','chrome/','safari/','yabrowser/'))
-    if view=='page': return True
-    if explicit_format: return False
+    if view=='page' or navigation: return True
     # An embedded browser may append its host app's name (Incy/Rawline/Happ)
     # to a browser UA. Its HTML navigation still needs the human page.
-    if browser_ua and 'text/html' in accept.lower(): return True
     machine_clients=('incy','happ','rawline','v2ray','nextgateway','clash','sing-box','hiddify',
                      'curl','wget','python-requests','go-http-client')
-    return not any(client in ua.lower() for client in machine_clients)
+    known=any(client in ua.lower() for client in machine_clients)
+    if browser_ua and 'text/html' in accept.lower() and not (explicit_format and known): return True
+    return not explicit_format and not known
 
 
 def import_page(title, path, count):
-    # Use the configured host, never an untrusted Host header. Explicit text also
-    # keeps browser-like app fetches from receiving this page during import.
+    # Keep one address across the browser, clipboard and application imports.
+    # Never derive a subscription origin from the request Host.
     base_url='https://'+NODE.get('subscription_address',NODE['address'])+path
-    page_url=base_url+'/open'
-    url=base_url+'?format=text'
-    safe=html.escape(url,quote=True)
-    safe_page=html.escape(page_url,quote=True)
+    safe=html.escape(base_url,quote=True)
     name=html.escape(title.split(' • ',1)[-1])
     styles='''
 *{box-sizing:border-box}
@@ -104,6 +101,23 @@ summary::marker{color:#78efbc}
 details{border-top:1px solid #303030;margin-top:18px;padding-top:14px}
 summary{cursor:pointer;font-weight:600;font-size:15px}
 details p{margin:12px 0}
+.slots,.slots-note{margin-top:16px;border-top:1px solid #303030;padding-top:14px}
+.slots dl{display:grid;grid-template-columns:repeat(3,1fr);margin:10px 0;gap:6px}
+.slots dl div{background:#121215;border-radius:12px;padding:10px;text-align:center}
+.slots dt,.slots p,.slots-note{font-size:13px;color:#bbb}
+.slots dd{margin:2px 0 0;font-weight:700;font-size:22px;font-variant-numeric:tabular-nums}
+.slots dl div:last-child dd{color:#78efbc}
+.slots details{margin:10px 0;border:0;padding:0}
+.slots p{margin:6px 0 0}
+.downloads{border-top:1px solid #303030;margin:14px 0 0;padding-top:16px}
+.downloads h2{font-size:16px}
+.downloads nav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:10px 0}
+.downloads a{margin:0;padding:12px 4px;gap:4px;justify-content:center;font-size:14px;background:#111317;border-color:#393c42;color:var(--accent)}
+.downloads a span{margin:0;font-size:18px;line-height:1}
+.downloads p{font-size:13px}
+.downloads a.play{margin-top:10px;color:#78efbc;border-color:#23523f;background:#061910}
+.downloads a.releases{display:inline;padding:0;border:0;background:none;color:#bbaaff;font-size:13px;font-weight:500;text-decoration:underline}
+.downloads p+p{margin-top:6px}
 footer{text-align:center;padding:16px 8px 0;font-size:13px}
 .fallback-url{width:100%;min-height:90px;word-break:break-all;margin-top:10px}
 @media(max-width:440px){header,section{padding:18px}body{padding:14px 10px}.brand{gap:7px}.brand span{font-size:12px}}
@@ -112,12 +126,19 @@ footer{text-align:center;padding:16px 8px 0;font-size:13px}
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer">
 <meta name="theme-color" content="#000000"><title>{html.escape(title)}</title><style>{styles}</style></head>
 <body><main><header><div class="brand"><svg aria-hidden="true" width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2"><circle cx="16" cy="16" r="10"/><ellipse cx="16" cy="16" rx="16" ry="5" transform="rotate(-32 16 16)"/><circle cx="26" cy="6" r="2" fill="currentColor"/></svg>DKBOX<span>Личная подписка</span></div>
-<h1>{name}</h1><div class="row"><span>Профилей · <strong>{int(count)}</strong></span><span>Обновляется раз в час*</span></div><p style="font-size:13px;margin-top:8px">* Если в приложении включено автообновление с этим интервалом.</p></header>
-<section><h2>Добавить подписку</h2><p>Выберите установленное приложение и подтвердите импорт.</p>
+<h1>{name}</h1><div class="row"><span>Профилей · <strong>{int(count)}</strong></span><span>Обновляется раз в час*</span></div><p style="font-size:13px;margin-top:8px">* Если в приложении включено автообновление с этим интервалом.</p><!--dkbox-device-overview--></header>
+<section><h2>Добавить подписку</h2><p>Нажмите кнопку приложения или скопируйте эту же ссылку и вставьте её в раздел «Подписки».</p>
 <a href="incy://import/{safe}"><b aria-hidden="true">I</b>Добавить в Incy<span aria-hidden="true">↗</span></a>
 <a href="happ://add/{safe}"><b aria-hidden="true">H</b>Добавить в Happ<span aria-hidden="true">↗</span></a>
 <button id="copy-page" data-copy-value="{html.escape(base_url,quote=True)}" data-copy-status="page-copy-status" type="button"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="7" y="7" width="11" height="11" rx="2"/><path d="M4 13H3Q2 13 2 11V4Q2 2 4 2H11Q13 2 13 4V5"/></svg>Скопировать ссылку</button>
 <small class="status" id="page-copy-status" role="status" aria-live="polite"></small>
+<div class="downloads"><h2>Установка на Android</h2>
+<a class="play" href="https://play.google.com/store/apps/details?id=llc.itdev.incy" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">Открыть Incy в Google Play<span aria-hidden="true">↗</span></a>
+<nav aria-label="Скачать APK с GitHub">
+<a href="https://github.com/INCY-DEV/incy-platforms/releases/download/latest/Incy.apk" rel="noopener noreferrer" referrerpolicy="no-referrer"><span aria-hidden="true">↓</span>Incy APK</a>
+<a href="https://github.com/ttrroyy/RawlineMobile/releases/download/rawline-1.2.6/RawlineMobile-1.2.6-universal.apk" rel="noopener noreferrer" referrerpolicy="no-referrer"><span aria-hidden="true">↓</span>Rawline APK</a>
+</nav><p>После загрузки APK с GitHub нажмите «Открыть» в браузере или уведомлении, затем «Установить».</p>
+<p>Rawline 1.2.6 · 473 МБ · <a class="releases" href="https://github.com/ttrroyy/RawlineMobile/releases/latest" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">Другие версии</a></p></div>
 <details><summary>NextGateway (NG)</summary>
 <p>Скопируйте ссылку и вставьте её в поле адреса подписки в NG. В заголовках укажите User-Agent <strong>v2rayNG</strong>. После добавления нажмите «Обновить», чтобы загрузить подключения.</p>
 <button id="copy-ng" data-copy-value="{html.escape(base_url,quote=True)}" data-copy-status="ng-status" type="button">Скопировать для NextGateway</button>
@@ -129,8 +150,7 @@ footer{text-align:center;padding:16px 8px 0;font-size:13px}
 <p>Incy и Rawline получают правила и обход приложений. Happ получает правила маршрутизации. В v2rayNG правила нужно настроить отдельно.</p>
 </details><details><summary>Как обновлять подписку</summary>
 <p>Включите автообновление в приложении. Рекомендуемый интервал — один час. Чтобы получить изменения сразу, обновите подписку вручную.</p>
-<p>Если браузер показывает список ключей, используйте ссылку для просмотра страницы.</p>
-<button data-copy-value="{safe_page}" data-copy-status="open-status" type="button">Скопировать ссылку на страницу</button><small class="status" id="open-status" role="status"></small></details></section>
+</details></section>
 <footer>Ссылка даёт доступ к вашим подключениям.<br>Не пересылайте её другим людям.</footer></main><script>{COPY_SCRIPT}</script></body></html>'''.encode()
 
 
@@ -313,14 +333,16 @@ def main():
             parts=urlsplit(self.path)
             page_only=parts.path.endswith('/open')
             subscription_path=parts.path[:-5] if page_only else parts.path
-            selected=clients; title=TITLE; user_id='owner'
+            selected=clients; profile_ids=list(catalog); title=TITLE; user_id='owner'
             if not hmac.compare_digest(subscription_path,state['path']):
                 registry_path=Path(os.environ.get('DKBOX_USER_REGISTRY','/var/lib/dkbox2/users/registry.json'))
                 if not registry_path.exists():
                     self.send_error(404);return
                 try:
                     from user_registry import resolve
-                    personal=resolve(json.loads(registry_path.read_text()),subscription_path,catalog)
+                    registry=json.loads(registry_path.read_text())
+                    personal=resolve(registry,subscription_path,catalog)
+                    if personal:profile_ids=list(next(u['assignments'] for u in registry['users'] if u['id']==personal['id']))
                 except (ValueError,KeyError,OSError,TypeError):
                     self.send_error(503,'User registry unavailable');return
                 if personal is None:
@@ -335,10 +357,11 @@ def main():
                 self.send_error(400,'Supported formats: text, base64, json');return
             full=formats[0]=='json'
             ua=self.headers.get('User-Agent','').lower()
-            if browser_request(ua,self.headers.get('Accept',''),'format' in query and not page_only,views[0] if views else None):
+            navigation=self.headers.get('Sec-Fetch-Mode')=='navigate' or self.headers.get('Sec-Fetch-Dest')=='document'
+            if browser_request(ua,self.headers.get('Accept',''),'format' in query and not page_only,views[0] if views else None,navigation=navigation):
                 body=import_page(title,subscription_path,len(selected))
                 self.send_response(200)
-                for k,v in {'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store','Vary':'Accept, User-Agent','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Content-Security-Policy':"default-src 'none'; script-src 'sha256-"+COPY_SCRIPT_HASH+"'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",'Content-Length':str(len(body))}.items():self.send_header(k,v)
+                for k,v in {'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store','Vary':'Accept, User-Agent, Sec-Fetch-Mode, Sec-Fetch-Dest','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Content-Security-Policy':"default-src 'none'; script-src 'sha256-"+COPY_SCRIPT_HASH+"'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",'Content-Length':str(len(body))}.items():self.send_header(k,v)
                 self.end_headers()
                 if not head:self.wfile.write(body)
                 return
@@ -351,12 +374,23 @@ def main():
             # config. Other clients retain their text/Base64 contract.
             managed=(bool(key) or override is not None) and ('incy' in ua or full) and formats[0]!='base64'
             if managed:full=True
-            body=json.dumps([client_dns_render(full_config(item),key if managed else None,override if managed else None) for item in selected],ensure_ascii=False).encode() if full else ('\n'.join(vless(item) for item in selected)+'\n').encode()
+            from app_bypass import read_policy,USERS
+            from route_policy import render
+            try:
+                policy=read_policy(USERS)
+            except (ValueError,OSError):
+                self.send_error(503,'Policy unavailable');return
+            body=json.dumps([render(client_dns_render(full_config(item),key if managed else None,override if managed else None),policy,subscription_path,pid,NODE['own_zones']) for pid,item in zip(profile_ids,selected,strict=True)],ensure_ascii=False).encode() if full else ('\n'.join(vless(item) for item in selected)+'\n').encode()
             if formats[0]=='base64':body=base64.b64encode(body)
+            from app_bypass import effective
+            try:
+                selected_packages=effective(packages,subscription_path,policy)
+            except (OSError,ValueError,TypeError,AttributeError):
+                self.send_error(503,'Application policy unavailable');return
+            response_headers=headers(selected_packages,full,'incy' in ua, 'incy' in ua or 'happ' in ua or 'rawline' in ua,title=title)
             self.send_response(200)
-            self.send_header('Vary','Accept, User-Agent')
+            self.send_header('Vary','Accept, User-Agent, Sec-Fetch-Mode, Sec-Fetch-Dest')
             self.send_header('Content-Type','application/json; charset=utf-8' if full else 'text/plain; charset=utf-8')
-            response_headers=headers(packages,full,'incy' in ua, 'incy' in ua or 'happ' in ua or 'rawline' in ua,title=title)
             # Keep routing metadata for custom geo files and app policy. Incy
             # preserves a non-empty dns.servers list from the full JSON.
             for k,v in response_headers.items():self.send_header(k,v)

@@ -305,12 +305,30 @@ def warp_action(request):
     warp_chain_model.require_healthy(selected)
     path=Path(__file__).with_name('manage-warp-profiles.py')
     spec=importlib.util.spec_from_file_location('stage_profile_manager',path);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
-    raw,before,candidate,catalog=module.prepare(profile,selected['traffic'],request.get('expected'),selected['family'])
-    if request['action']=='warp-plan':return {'ok':True,'choice':selected,'expected':module.revision(raw,catalog),'changed':before!=candidate}
+    import warp_reserve
+    reserved=warp_reserve.enabled(config,profile)
+    if reserved:
+        if selected['traffic']!='youtube':raise ValueError('Сначала отключите резерв YouTube')
+        raw=(native.CONFIG/'server.json').read_bytes()
+        before=json.loads(raw)
+        if before!=config:raise ValueError('Настройки изменились, повторите просмотр')
+        candidate=warp_reserve.entry_family(before,catalog,profile,selected['family'])
+        revision=tx.digest(json.dumps([module.revision(raw,catalog),profile,selected],sort_keys=True).encode())
+        if request['action']=='warp-set' and request.get('expected')!=revision:raise ValueError('Повторите предпросмотр WARP')
+        import warp_health
+        def verify_comments():
+            if not warp_health.regional_probe(warp_profiles.slots.PORTS[selected['family']])['ok']:
+                raise ValueError('Видео или комментарии YouTube не прошли проверку')
+        verify_comments()
+    else:
+        raw,before,candidate,catalog=module.prepare(profile,selected['traffic'],request.get('expected'),selected['family'])
+        revision=module.revision(raw,catalog)
+    if request['action']=='warp-plan':return {'ok':True,'choice':selected,'expected':revision,'changed':before!=candidate}
     if candidate==before:return {'ok':True,'applied':True,'changed':False}
     result=tx.apply('xray',candidate,tx.digest(raw))
     try:
         warp_chain_model.require_healthy(selected)
+        if reserved:verify_comments()
     except BaseException:
         current=(native.CONFIG/'server.json').read_bytes()
         if json.loads(current)!=candidate:

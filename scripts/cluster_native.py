@@ -239,7 +239,13 @@ def apply(root,ident,certificate,node,import_archive):
         if existing is not None and sha(existing)==row['before']:
             old=safe(backup,row['path'])
             if not old.exists():atomic(old,existing)
-        if existing!=data:atomic(p,data)
+        if row['path'] in ('var/lib/dkbox2/users/app-bypass.json','opt/dkbox2/config/android-bypass-packages.json'):
+            from app_bypass import publisher_stat
+            from native_transaction import atomic as publish
+            p.parent.mkdir(parents=True,exist_ok=True,mode=0o750)
+            # Receiver-local group, also repair a replay of a root-only import.
+            publish(p,data,publisher_stat(p))
+        elif existing!=data:atomic(p,data)
     if not (backup/'management.json').exists():atomic(backup/'management.json',role_path.read_bytes())
     role.update(primary=certificate['next']['primary'],role='primary' if node==certificate['next']['primary'] else 'secondary')
     atomic(role_path,json.dumps(role,sort_keys=True).encode())

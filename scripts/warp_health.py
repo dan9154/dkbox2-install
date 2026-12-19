@@ -130,8 +130,11 @@ def regional_probe(port, *, ephemeral=False, remote=False):
             else 'redirect' if data.get('http') in (301,302,303,307,308)
             else 'comments_failed' if data.get('status')=='OK' and data.get('comments') is not True
             else 'region_probe_failed')
-    return dict(ok=ok,http_code=code,region=data.get('gl'),checked_at=time.time(),reason=reason,
+    result=dict(ok=ok,http_code=code,region=data.get('gl'),checked_at=time.time(),reason=reason,
                 page_ms=data.get('ms'),comments_ms=data.get('comments_ms'))
+    if reason=='login_required' and data.get('bot_check'):
+        result['bot_check']=True
+    return result
 
 
 def comments_token(tree):
@@ -177,6 +180,16 @@ def diagnose(port, video, *, remote=False):
         gl=re.search(r'"GL"\s*:\s*"([A-Z]{2})"',page)
         play=re.search(r'"playabilityStatus":\{"status":"([A-Z_]{1,32})"',page)
         report.update(gl=gl[1] if gl else None,status=play[1] if play else None)
+        if report['status']=='LOGIN_REQUIRED':
+            # Keep only the classification. Do not retain free text from YouTube.
+            try:
+                status=json.JSONDecoder().raw_decode(page[page.index('{',play.start()):])[0]
+                message=str(status.get('reason','')).casefold()
+                if 'sign in' in message and 'not a bot' in message:
+                    report['bot_check']=True
+            except (ValueError,AttributeError,RecursionError):
+                pass
+            return report
         version=re.search(r'"INNERTUBE_CLIENT_VERSION":"([A-Za-z0-9._-]{1,60})"',page)
         data=re.search(r'var ytInitialData\s*=\s*',page)
         report.update(version=bool(version),initial=bool(data))
