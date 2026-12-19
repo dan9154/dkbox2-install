@@ -297,7 +297,19 @@ def exit_picker(ui,node,options,targets,values):
     if not mode:return
     ui.print('Выбран режим · '+labels[mode])
     ui.print('Показан протокол между нодами. Последующие изменения на '+name+' могут повлиять на выход.')
-    return choose(ui,'Канал до '+name,groups[mode])
+    tag=choose(ui,'Канал до '+name,groups[mode])
+    if tag:
+        base='Устройство → '+ui.console.node_label(node)
+        if 'через WARP' in targets[tag]:base+=' → WARP входа'
+        base+=' → '+name
+        if mode=='split':
+            ui.print('▶ YouTube · '+base+' → WARP '+name+' → интернет')
+            ui.print('🌐 Остальное · '+base+' → интернет')
+        else:
+            ending={'warp':'WARP '+name+' → интернет','direct':'интернет',
+                    'unknown':'выход не подтверждён'}[mode]
+            ui.print('🗺 '+base+' → '+ending)
+    return tag
 
 
 def server(ui,node,edit=None,selected=None,pinned=None):
@@ -321,15 +333,20 @@ def server(ui,node,edit=None,selected=None,pinned=None):
     if target is None:
         return
     ui.print(choices[profile]+' · '+targets[target])
+    local=str(ui.console.node_label(node))
+    path='Устройство → '+local+' → '
+    if target=='direct':ui.print('🗺 '+path+'интернет без WARP')
+    elif target=='block':ui.print('🗺 '+path+'блокировка')
+    elif target.startswith('dkbox-warp-slot-'):ui.print('🗺 '+path+'WARP '+local+' → интернет')
+    elif target not in (options.get('links') or {}).get('items',{}):
+        ui.print('🗺 '+path+'межнодовый канал → выход не подтверждён')
+    ui.print('Для запросов, попавших в VPN. При обходе на устройстве нода их не увидит.')
     policy=options.get('ru_policy',{})
     if target!='block':
         for action,message in [('direct','выход с этой ноды без WARP и каскада'),('block','блокировка на этой ноде')]:
             subjects=[name for key,name in [('domain','домены'),('ip','IP')] if policy.get(key)==action]
             if subjects:
                 ui.print('🇷🇺 '+ ' и '.join(subjects)+' РФ → '+message+'. Это правило выше нового. Служебные исключения сохраняются.')
-    if target not in ('direct','block') and not targets[target].startswith('WARP этой ноды'):
-        ui.print(f'🔗 Устройство → {ui.console.node_label(node)} → выбранный сервер.')
-        ui.print('Дальше его правила определяют выход в интернет, WARP или блокировку. Другой трафик идёт как раньше.')
     if values['domains'][0].startswith(('geosite:','geoip:')):
         ui.print('Категория · '+reference(values['domains'][0])+' · база выбранной ноды. Перед применением проверьте приоритет и резерв.')
         if reference(values['domains'][0])=='geosite:youtube':
@@ -384,6 +401,12 @@ def explain(ui,node):
         for row in data['rules']:
             ui.print('№ '+str(row['number'])+' · '+ui.route_label(row['target'],node)+
                      (' · возможно' if row['uncertain'] else ' · при отсутствии более раннего совпадения'))
+        if data['rules']:
+            first=data['rules'][0]
+            if first['uncertain']:
+                ui.print('⚠ До первого точного совпадения есть условные правила. Фактический выход сверяйте по журналу.')
+            else:
+                ui.print('✅ Первым совпало правило № '+str(first['number'])+' → '+ui.route_label(first['target'],node)+'. Правила ниже уже не применяются.')
         if not data['count']:ui.print('Подходящие правила не найдены. Проверьте выход по умолчанию.')
         if data['count']>len(data['rules']):ui.print('Показаны первые 12 из '+str(data['count']))
         if any(r['uncertain'] for r in data['rules']):
@@ -503,7 +526,7 @@ def client(ui,selected=None):
             if not dest:
                 continue
             if dest=='proxy':
-                ui.print('📱 Явное правило VPN выше обычного обхода РФ на телефоне. На сервере сохраняются выход через российскую ноду и блокировки на зарубежных нодах.')
+                ui.print('📱 Защита РФ выше правила VPN. Для распознанных доменов и IP РФ остаётся сеть устройства. YouTube сохраняет отдельный маршрут.')
             elif dest=='direct':
                 ui.print('📱 Через Wi-Fi или мобильную сеть устройства. Правила нод на этот запрос не действуют.')
             if values['domains'][0].startswith(('geosite:','geoip:')):
@@ -516,6 +539,17 @@ def client(ui,selected=None):
         plan=ui.read_payload('client-route-plan',params)
         if plan is None:
             continue
+        for note in plan.get('advice',[]):ui.print('⚠ '+note)
+        for changed in plan.get('after',[]):
+            if not changed['enabled']:continue
+            rule=changed['rule']
+            dest=rule['outboundTag']
+            if dest=='direct':ui.print('🗺 Устройство → Wi-Fi или мобильная сеть → интернет')
+            elif dest=='block':ui.print('🗺 Устройство → блокировка до VPN')
+            else:
+                via=names.get(changed['profile'],'выбранный на устройстве профиль')
+                ui.print('🗺 Устройство → VPN → '+via+' → правила нод')
+                ui.print('Для проверки выхода откройте пункт 10 на входной ноде. Приложения в обход VPN сюда не попадут.')
         for key,title in [('before','Было'),('after','Будет')]:
             for item in plan[key]:
                 ui.print(title+' · '+label(item))

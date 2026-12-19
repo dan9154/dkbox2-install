@@ -75,6 +75,7 @@ def profiles(config,*,prepare=False):
 
 def candidate(current,action,identifier,domains=None,target=None,own_zones=None,port='',network='',profile='',*,slots=()):
     from route_policy import addresses,filters,overlaps
+    from route_geo import Contents
     if not re.fullmatch('[a-z][a-z0-9-]{0,40}',identifier):raise ValueError('Invalid rule ID')
     tag=PREFIX+identifier
     result=copy.deepcopy(current);rules=result['routing']['rules']
@@ -133,9 +134,10 @@ def candidate(current,action,identifier,domains=None,target=None,own_zones=None,
             boundary=max(boundary,pos+1)
     index=found[0] if found else boundary
     if index<boundary:raise ValueError('Старое правило выше системных правил. Удалите и создайте заново.')
+    db=Contents()
     for i,r in enumerate(rules):
-        if i not in found and r.get('ruleTag','').startswith(PREFIX) and overlaps(r,row):
-            raise ValueError('Пересечение с правилом № '+str(i+1))
+        if i not in found and r.get('ruleTag','').startswith(PREFIX) and overlaps(r,row,db):
+            raise ValueError('Пересечение с правилом № '+str(i+1)+'. Измените его в пункте 1 или разделите условия')
     if found:rules[index]=row
     else:rules.insert(index,row)
     return result
@@ -196,7 +198,9 @@ def main():
         def row(conf):
             return next((r for r in inventory(conf) if r['id']==PREFIX+a.id),None)
         from route_geo import preview
-        print(json.dumps(dict(before=row(c),after=row(updated),revision=tx.digest(raw),category=preview(a.domains))))
+        from route_policy import precedence
+        notes=precedence(updated,PREFIX+a.id) if a.action!='remove' else []
+        print(json.dumps(dict(before=row(c),after=row(updated),revision=tx.digest(raw),category=preview(a.domains),advice=notes)))
         return
     print(json.dumps(tx.apply('xray',updated,tx.digest(raw))))
 

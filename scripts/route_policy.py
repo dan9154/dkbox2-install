@@ -69,26 +69,127 @@ def filters(port,network):
     return {k:v for k,v in [('port',port),('network',network)] if v}
 
 
-def overlaps(a,b):
-    if a.get('network') and b.get('network') and a['network']!=b['network']:
+def relation(a,b,db):
+    """Return (intersection, first covers all of second, indeterminate)."""
+    from route_geo import domain_relation,ip_relation
+    def networks(r):
+        return set((r.get('network') or 'tcp,udp').split(','))
+    if networks(a).isdisjoint(networks(b)):
+        return False,False,False
+    full=networks(a)>=networks(b)
+    for k in ('user','inboundTag'):
+        if a.get(k) and b.get(k) and set(a[k]).isdisjoint(b[k]):
+            return False,False,False
+        if a.get(k) and (not b.get(k) or not set(a[k]).issuperset(b[k])):
+            full=False
+    ap=list(intervals(str(a.get('port') or '')))
+    bp=list(intervals(str(b.get('port') or '')))
+    if not any(x<=v and u<=y for x,y in ap for u,v in bp):
+        return False,False,False
+    full &= all(any(x<=u and y>=v for x,y in ap) for u,v in bp)
+    for k,fn in [('domain',domain_relation),('ip',ip_relation)]:
+        if not (a.get(k) and b.get(k)):continue
+        if set(b[k]).issubset(a[k]):return True,full,False
+        hit,covers,unknown=fn(db.expand(a[k]),db.expand(b[k]))
+        return hit,full and covers,unknown
+    return False,False,False
+
+
+def overlaps(a,b,db=None):
+    from route_geo import Contents
+    try:
+        hit,_,unknown=relation(a,b,db or Contents())
+    except ValueError:
+        if db is not None:raise
         return False
-    if a.get('user') and b.get('user') and set(a['user']).isdisjoint(b['user']):
-        return False
-    if not any(x<=v and u<=y for x,y in intervals(a.get('port','')) for u,v in intervals(b.get('port',''))):
-        return False
-    for x in a.get('domain',[]):
-        for y in b.get('domain',[]):
-            if x==y:
-                return True
-            if x.startswith('geosite:') or y.startswith('geosite:'):
-                continue
-            left,right=x.partition(':')[2],y.partition(':')[2]
-            if (left==right or y.startswith('domain:') and left.endswith('.'+right)
-                    or x.startswith('domain:') and right.endswith('.'+left)):
-                return True
-    return any(x==y or (not x.startswith('geoip:') and not y.startswith('geoip:')
-               and ipaddress.ip_network(x).overlaps(ipaddress.ip_network(y)))
-               for x in a.get('ip',[]) for y in b.get('ip',[]))
+    if not hit and unknown and db is not None:
+        raise ValueError('Пересечение шаблонов не исключено. Уточните адреса или разделите порты')
+    return hit
+
+
+def client_advice(changed,rows,db):
+    rule=changed['rule']
+    notes=[]
+    if rule['outboundTag']=='proxy':
+        prot=domestic()
+        for guard in prot:
+            if not (rule.get('domain') and guard.get('domain') or rule.get('ip') and guard.get('ip')):continue
+            if 'geosite:youtube' in rule.get('domain',[]):continue
+            if any(d.removeprefix('full:').removeprefix('domain:').endswith(('.ru','.xn--p1ai')) for d in rule.get('domain',[])):
+                raise ValueError('Домен РФ защищён. Исключите его из правила ВПН')
+            hit,full,unknown=relation(guard,rule,db)
+            if full:
+                raise ValueError('Назначение защищено обходом РФ. Выберите другой адрес')
+            if hit or unknown:
+                notes.append('Часть адресов может попасть под обход РФ. Для совпадений приоритет у сети устройства.')
+        notes.append('Перед VPN проверяются домены и IP РФ. Для YouTube сохранено исключение по доменам.')
+    for other in rows:
+        if other is changed or not other['enabled']:continue
+        if other['owner']!=changed['owner'] and 'all' not in (other['owner'],changed['owner']):continue
+        if other['profile'] and changed['profile'] and other['profile']!=changed['profile']:continue
+        if bool(rule.get('ip'))!=bool(other['rule'].get('ip')):
+            notes.append('Есть правила для имён и IP. Пересечение по адресу зависит от ответа DNS на устройстве.')
+            continue
+        if other['owner']==changed['owner'] and other['profile']==changed['profile']:
+            if overlaps(rule,other['rule'],db):
+                raise ValueError('Пересечение с действующим правилом для того же назначения')
+            continue
+        def rank(r):return r['owner']=='all',not r['profile']
+        first,last=sorted((changed,other),key=rank)
+        hit,full,unknown=relation(first['rule'],last['rule'],db)
+        if hit:
+            scope=('Личное' if first['owner']!='all' else 'Общее')+(' для профиля' if first['profile'] else ' для всех профилей')
+            notes.append(scope+' выше по приоритету. При совпадении действует '+DEST[first['rule']['outboundTag']]+
+                         (' для всего набора адресов в этой области.' if full else ' для части адресов.'))
+        elif unknown:
+            notes.append('Пересечение категорий разных уровней не исключено. Личное правило выше общего.')
+    return list(dict.fromkeys(notes))[:8]
+
+
+def domestic():
+    # Keep the canonical local bypass lists, including operator additions.
+    from deployment_routing import routing_policy
+    defaults=routing_policy()
+    return [dict(type='field',outboundTag='direct',**{kind:list(dict.fromkeys(required+defaults[key]))})
+            for kind,key,required in [('domain','FOREIGN_DOMAINS',['domain:ru','domain:xn--p1ai','geosite:category-ru']),
+                                     ('ip','FOREIGN_IP',['geoip:ru'])]]
+
+
+def precedence(config,tag):
+    """Explain matches above a candidate without returning any account labels."""
+    import route_geo
+    rules=config['routing']['rules']
+    pos=next(i for i,row in enumerate(rules) if row.get('ruleTag')==tag)
+    proposed=rules[pos]
+    db=route_geo.Contents()
+    warnings=[]
+    # Distinguish the base rule numbers from lines projected at runtime.
+    for i,rule in enumerate(rules[:pos]):
+        if rule.get('inboundTag') or rule.get('protocol'):continue
+        if not (rule.get('domain') and proposed.get('domain') or rule.get('ip') and proposed.get('ip')):continue
+        try:hit,full,unknown=relation(rule,proposed,db)
+        except (ValueError,OSError):
+            warnings.append('Не удалось проверить все геокатегории перед правилом. Проверьте базы.')
+            continue
+        if hit:
+            dest={'block':'блокировка','direct':'интернет этой ноды'}.get(rule.get('outboundTag'),'другой маршрут')
+            if full and not set(rule)-{'type','domain','ip','user','ruleTag','outboundTag','network','port'}:
+                warnings.append(f'Правило № {i+1} полностью перекрывает новое. Сработает {dest}.')
+                break
+            warnings.append(f'Часть запросов перехватит правило № {i+1} ({dest}). Оно стоит выше.')
+        elif unknown:
+            warnings.append(f'У правила № {i+1} есть шаблоны. Полное пересечение не проверено.')
+    if any(r.get('ruleTag','').startswith('dkbox-custom-') and bool(r.get('ip'))!=bool(proposed.get('ip'))
+           for r in rules if r is not proposed):
+        warnings.append('Есть свои правила для имён и IP. Совпадение по DNS зависит от адреса назначения.')
+    if proposed.get('domain'):
+        if any('geoip:ru' in r.get('ip',[]) for r in rules[:pos]):
+            from server_routing import YOUTUBE
+            if set(proposed['domain']).issubset(YOUTUBE) and config['routing'].get('domainStrategy')=='IPIfNonMatch':
+                warnings.append('В режиме IPOnDemand домены YouTube обрабатываются до проверки IP РФ.')
+            else:
+                warnings.append('Если IP назначения российский, приоритет у системного правила РФ. Для YouTube есть исключение.')
+    return list(dict.fromkeys(warnings))[:8]
 
 
 def trace(rows,query,port,network,*,categories=()):
@@ -151,8 +252,28 @@ def render(config,policy,path,profile,zones=()):
     index=next((i for i,r in enumerate(rules) if r.get('outboundTag') in ('direct','proxy')
                 and not r.get('inboundTag') and ('domain' in r or 'ip' in r)),len(rules))
     added=[r['rule'] for r in rows]
-    if zones and any(value.startswith(('geosite:','geoip:')) for rule in added
-                     for value in rule.get('domain',[])+rule.get('ip',[])):
+    proxy=next((i for i,r in enumerate(added) if r['outboundTag']=='proxy'),None)
+    if proxy is not None:
+        # A domain proxy match in IPIfNonMatch otherwise skips the GeoIP guard.
+        from server_routing import YOUTUBE
+        guards=domestic()
+        youtube=[dict(type='field',domain=list(YOUTUBE),outboundTag='proxy')] if any(
+            r.get('outboundTag')=='proxy' and 'geosite:youtube' in r.get('domain',[]) for r in rules) else []
+        # Keep explicit direct/deny decisions ahead of the generic video exception.
+        if youtube:
+            bases=tuple(x[7:] for x in YOUTUBE if x.startswith('domain:'))
+            def video(value):
+                name=value.partition(':')[2]
+                return value in YOUTUBE or (value.startswith(('domain:','full:')) and
+                    any(name==base or name.endswith('.'+base) for base in bases))
+            for r in reversed(added[proxy:]):
+                selected=[v for v in r.get('domain',[]) if video(v)]
+                if selected:
+                    youtube.insert(0,dict(r,domain=selected))
+        added[proxy:proxy]=[guards[0],*youtube,guards[1]]
+        config['routing']['domainStrategy']='IPOnDemand'
+    if zones and (proxy is not None or any(value.startswith(('geosite:','geoip:')) for rule in added
+                     for value in rule.get('domain',[])+rule.get('ip',[]))):
         # A category may acquire one of our service hosts on its next update.
         added.insert(0,dict(type='field',domain=['domain:'+z for z in zones],outboundTag='direct'))
     rules[index:index]=added
@@ -204,12 +325,12 @@ def client_edit(policy,paths,catalog,zones,params):
         raise ValueError('Правило не найдено')
     if len(after)>128:
         raise ValueError('Допустимо до 128 правил')
-    if op in ('add','edit','toggle'):
-        changed=after[0 if op=='add' else idx]
-        if changed['enabled']:
-            for other in after:
-                if other is not changed and other['enabled'] and other['owner']==owner and other['profile']==changed['profile'] and overlaps(changed['rule'],other['rule']):
-                    raise ValueError('Пересечение с действующим правилом для того же назначения')
+    from route_geo import Contents
+    db=Contents()
+    advice=[]
+    for changed in after:
+        if changed['enabled'] and changed not in rows:
+            advice.extend(client_advice(changed,after,db))
     candidate=dict(policy)
     candidate[KEY]=dict(rows=after,previous=rows,scope=owner)
     previous={r['id']:r for r in rows}
@@ -217,7 +338,7 @@ def client_edit(policy,paths,catalog,zones,params):
     def delta(a,b):
         return [{k:v for k,v in r.items() if k!='owner'} for ident,r in a.items() if b.get(ident)!=r]
     from route_geo import preview
-    return dict(category=preview(params.get('domains')),count=len(after),subscriptions=len(paths) if scope=='all' else 1,
+    return dict(advice=advice[:8],category=preview(params.get('domains')),count=len(after),subscriptions=len(paths) if scope=='all' else 1,
                 before=delta(previous,current),after=delta(current,previous)),candidate
 
 
@@ -249,6 +370,10 @@ def check_candidate(policy):
     import tempfile
     import native_transaction as tx
     active=[r['rule'] for r in policy[KEY]['rows'] if r['enabled']]
+    if any(r['outboundTag']=='proxy' for r in active):
+        from server_routing import YOUTUBE
+        guards=domestic()
+        active=[guards[0],dict(type='field',domain=list(YOUTUBE),outboundTag='proxy'),guards[1]]+active
     config={'routing':{'rules':active},'outbounds':[
         dict(protocol='freedom',tag='direct'),dict(protocol='blackhole',tag='block'),
         dict(protocol='freedom',tag='proxy')]}

@@ -225,6 +225,99 @@ def command(params):
     return ['python3',str(Path(__file__).resolve()),json.dumps(params)],False
 
 
+
+
+
+class Contents:
+    """One bounded lookup context per preview. Never run external regexes."""
+    def __init__(self):
+        self.cache={}
+        self.remaining=250000
+
+    def entries(self,ref):
+        if ref not in self.cache:
+            kind,name=selector(ref)
+            try:
+                self.cache[ref]=self._read(kind,name)
+            except (OSError,ValueError,IndexError,UnicodeError) as exc:
+                raise ValueError('Не удалось проверить состав категории. Обновите геобазы') from exc
+        return self.cache[ref]
+
+    def _read(self,kind,name):
+        with (ROOT/(kind+'.dat')).open('rb') as f,mmap.mmap(f.fileno(),0,access=mmap.ACCESS_READ) as data:
+            for code,start,end in index(data):
+                if code!=name:continue
+                items=[]
+                for tag,a,b in spans(data,start,end):
+                    if tag==24 and a:
+                        raise ValueError('Обратная категория')
+                    if tag!=18:continue
+                    self.remaining-=1
+                    if self.remaining<0:
+                        raise ValueError('Слишком много записей')
+                    items.append(record(kind,data[a:b]).lower())
+                if items:return items
+        raise ValueError('Нет категории')
+
+    def expand(self,items):
+        for v in items:
+            if v.startswith(('geosite:','geoip:')):
+                yield from self.entries(v)
+            else:
+                yield v.lower()
+
+
+def domain_relation(left,right):
+    """Intersection and coverage of suffix trees and individual names."""
+    def group(items):
+        exact,trees,words=set(),set(),set()
+        unknown=False
+        for item in items:
+            kind,_,value=item.partition(':')
+            if kind=='domain':trees.add(value)
+            elif kind=='full':exact.add(value)
+            elif kind=='keyword':words.add(value)
+            else:unknown=True
+        return exact,trees,words,unknown
+    a,b,w,u=group(left)
+    c,d,z,v=group(right)
+    def inside(name,trees):
+        while name:
+            if name in trees:return True
+            name=name.partition('.')[2]
+        return False
+    def covered(name,trees,words):
+        return inside(name,trees) or any(t in name for t in words)
+    # Large keyword lists and regexes are indeterminate, never guessed.
+    if len(w)*(len(c)+len(d))+len(z)*(len(a)+len(b))>200000:
+        u=True
+        w=z=set()
+    yes=any(x in a or covered(x,b,w) for x in c) or any(covered(x,b,w) for x in d)
+    if not yes:
+        yes=any(covered(x,d,z) for x in a) or any(covered(x,d,z) for x in b)
+    covers=not v and not z and bool(c or d) and all(x in a or covered(x,b,w) for x in c) and all(covered(x,b,w) for x in d)
+    return yes,covers,u or v or bool((w and (d or z)) or (z and b))
+
+
+def ip_relation(left,right):
+    def ranges(items):
+        result=[]
+        for start,end in sorted((int(n.network_address)+(n.version<<128),int(n.broadcast_address)+(n.version<<128))
+                                for n in (ipaddress.ip_network(x,strict=False) for x in items)):
+            if result and start<=result[-1][1]+1:
+                result[-1]=(result[-1][0],max(result[-1][1],end))
+            else:result.append((start,end))
+        return result
+    a,b=ranges(left),ranges(right)
+    yes,full,i=False,bool(b),0
+    for start,end in b:
+        while i<len(a) and a[i][1]<start:i+=1
+        if i==len(a):return yes,False,False
+        yes |= a[i][0]<=end
+        full &= a[i][0]<=start and end<=a[i][1]
+    return yes,full,False
+
+
 if __name__=='__main__':
     import sys
     params=json.loads(sys.argv[1])

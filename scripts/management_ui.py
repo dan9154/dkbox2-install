@@ -229,6 +229,7 @@ def show(result,action=None):
             print(summary(category))
     if action in ('routing-add','routing-edit','routing-remove') and result.get('token'):
         print('🧭 Серверное правило · проверка Xray пройдена')
+        for note in result['detail'].get('advice',[]):print('⚠ '+note)
         for field,label in (('before','Было'),('after','Будет')):
             row=result['detail'].get(field)
             if row:
@@ -241,6 +242,7 @@ def show(result,action=None):
         print('⚠ Применение перезапустит Xray этой ноды. При ошибке запуска восстановится прежняя конфигурация.')
         return
     if action=='client-route-apply' and result.get('token'):
+        for note in result.get('detail',{}).get('advice',[]):print('⚠ '+note)
         print('Синтаксис правил проверен Xray. Изменения вступят в силу после обновления JSON-подписки. Перезапуска нет.')
         return
     if action=='app-bypass-apply' and result.get('token'):
@@ -778,7 +780,7 @@ def peer_nodes(path=Path('/etc/dkbox2/peers/ssh_config')):
 def central_menu():
     while True:
         nodes=peer_nodes()
-        selected=select_items('🌍 Ноды · управление с главной',[{'id':n,'label':console.node_label(n)} for n in nodes],actions={'A':'Зарегистрировать ноду','D':'Вывод ноды и восстановление'})
+        selected=select_items('🌍 Ноды · управление через координатор',[{'id':n,'label':console.node_label(n)} for n in nodes],actions={'A':'Зарегистрировать ноду','D':'Вывод ноды и восстановление'})
         if selected is None:return
         if selected=='@D':
             from node_retirement_menu import view
@@ -1617,7 +1619,7 @@ def routing_menu(node=None):
         menu('0. Назад · M. Главное меню')
         print('🖥 Выход с '+console.node_label(node)+' · VPN до этой ноды, затем в интернет без следующей ступени.')
         print('🔗 Через другую ноду · она сама выбирает выход по своим правилам.')
-        print('Серверное правило перезапустит Xray. Обновлять подписку не нужно.')
+        print('Серверное правило перезапустит Xray. Если клиент обходит VPN, до сервера запрос не дойдёт.')
         print('Правила устройства и обход приложений требуют обновления подписки.')
         c=prompt()
         if c=='0':return
