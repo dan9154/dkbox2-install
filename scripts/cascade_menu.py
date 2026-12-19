@@ -550,6 +550,8 @@ def youtube(ui,identifier,node):
  rows=[r for r in (status or {}).get('cascades',[]) if r['profile_id']==identifier]
  if not status or not status.get('supported') or len(rows)!=1:
   ui.print('Для этого каскада индивидуальный маршрут YouTube сейчас недоступен. Общие правила не изменены.');return
+ if rows[0].get('warp_locked'):
+  ui.print('Маршрут пересекается с WARP. Выберите «Настроить WARP и резервы» в этом каскаде.');return
  row=rows[0];labels={'ru':'выход в интернет с '+ui.console.node_label(node),'relay':'передать следующей ноде','inherit':'по общему правилу'}
  ui.print('Сейчас: '+labels[row['override']]+' · по правилам: '+labels[row['effective']])
  mode=ui.select_items('Маршрут YouTube только этого каскада',[{'id':k,'label':v} for k,v in labels.items()])

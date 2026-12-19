@@ -275,6 +275,9 @@ def show(result,action=None):
             if mode is None:
                 print('❌ Не удалось определить текущий маршрут YouTube. Проверьте серверные правила.');return
             print('YouTube в каскадах: '+mode)
+            locked=sum(bool(r.get('warp_locked')) for r in status.get('cascades',[]))
+            if locked:print('Отдельно управляются через WARP или пересекаются с его правилами:',locked)
+            if status.get('global_locked'):print('Общее переключение ограничено правилами WARP. Выберите отдельный каскад в пункте 7.')
             print('Каскадных маршрутов: '+str(status.get('cascade_route_count','неизвестно')))
             exceptions=sum(r.get('override')!='inherit' for r in status.get('cascades',[]))
             if exceptions:print('Индивидуально настроено: '+str(exceptions)+'; список — пункт 7.')
@@ -1656,6 +1659,14 @@ def routing_menu(node=None):
             if identifier is not None:rpc('routing-remove',{'id':identifier},node,True)
         elif c=='5':rpc('youtube-status',node=node)
         elif c=='6':
+            status=read_payload('youtube-status',node=node)
+            if not status or not status.get('supported'):
+                print('Общий маршрут YouTube доступен только на российской входной ноде с подтверждёнными каскадами.')
+                continue
+            if status.get('global_locked'):
+                print('Общее правило пересекается с WARP. Выберите отдельный каскад в пункте 7.')
+                continue
+            print('Более приоритетные правила WARP и отдельные настройки каскадов сохраняются.')
             print('Входная нода · '+console.node_label(node)+'. Действует только на каскады с учётом исключений.')
             mode=prompt('1 — выход с '+console.node_label(node)+' · 2 — передать следующей ноде · 0 — назад: ')
             if mode not in ('1','2'):continue
@@ -1670,9 +1681,12 @@ def routing_menu(node=None):
             names={p['id']:p['title'] for p in (catalog or {}).get('profiles',[])} if isinstance(catalog,dict) else {}
             modes={'ru':'выход с '+console.node_label(node),'relay':'передать следующей ноде','inherit':'по общему правилу'}
             rows=status['cascades']
-            selected=select_items('YouTube · выбрать каскад',[{'id':r['id'],'label':names.get(r['profile_id'],r['id'])+' · '+modes[r['override']]} for r in rows])
+            selected=select_items('YouTube · выбрать каскад',[{'id':r['id'],'label':names.get(r['profile_id'],r['id'])+' · '+('☁ настройки WARP' if r.get('warp_locked') else modes[r['override']])} for r in rows])
             if selected is None:continue
             row=next(r for r in rows if r['id']==selected)
+            if row.get('warp_locked'):
+                print('Здесь действует отдельное правило WARP. Откройте «Каскады» → нужный каскад → «Настроить WARP и резервы».')
+                continue
             print('Сейчас: '+modes[row['override']]+' · по правилам: '+modes[row['effective']]+'.')
             mode=select_items('Куда направлять YouTube только в этом каскаде',[
                 {'id':'inherit','label':'↩ Как в общем режиме'},
