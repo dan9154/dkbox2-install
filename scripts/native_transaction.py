@@ -102,6 +102,10 @@ def recover_due():
     return results
 
 
+class RevisionConflict(ValueError):
+    """The target changed before this transaction could publish anything."""
+
+
 def apply(kind,candidate,expected_hash):
     if kind not in TARGETS:raise ValueError('Unsupported configuration kind')
     import fcntl
@@ -112,7 +116,7 @@ def apply(kind,candidate,expected_hash):
         ensure_idle()
         if pending():raise ValueError('A configuration operation needs recovery before another change')
         target=Path(TARGETS[kind][0]);original=target.read_bytes()
-        if digest(original)!=expected_hash:raise ValueError('Configuration changed; repeat preview')
+        if digest(original)!=expected_hash:raise RevisionConflict('Configuration changed; repeat preview')
         if json.loads(original)==candidate:return {'changed':False,'verified':True}
         identifier=uuid.uuid4().hex;folder=BASE/identifier;folder.mkdir(mode=0o700)
         data=(json.dumps(candidate,ensure_ascii=False,indent=2)+'\n').encode()

@@ -18,8 +18,8 @@ def scope(ui,values):
     if not domains:
         return values
     mode=choose(ui,'Охват · '+', '.join(domains[:2]),{
-        'exact':'Только выбранные имена',
-        'tree':'Включая все их поддомены'})
+        'exact':'Только '+domains[0] if len(domains)==1 else 'Только указанные имена',
+        'tree':'Домен и все его поддомены' if len(domains)==1 else 'Все имена и их поддомены'})
     if mode:
         return [('full:'+x if x in domains and mode=='exact' else x) for x in values]
 
@@ -64,17 +64,17 @@ def activity(ui,node,query=None):
         if data.get('error'):
             ui.print(data['error'])
             return
-        title='Рядом с '+focus if focus else 'Назначения Xray · '+(query or 'все')
+        title='Одновременно с '+focus if focus else 'Журнал ноды · '+(query or 'все')
         intro=data['source']+' · '+str(minutes)+' мин · подключений '+str(data['total'])
         if data['limited']:
             intro+=' · выборка ограничена 2000 записями или 2 МиБ файла'
         if focus:
-            intro+='\nТа же метка Xray, ±20 секунд. Совпадение по времени не доказывает связь с приложением.'
+            intro+='\nТо же подключение, ±20 секунд. Совпадение по времени не доказывает связь с приложением.'
         if not data['items']:
             if not data['total']:
                 ui.print(intro+'\nНет доступных записей для этого поиска. Журналирование не менялось.')
                 return
-            ui.print(intro+'\n'+('Нет совпадений по метке и времени.' if focus else 'Подходящих подключений нет.'))
+            ui.print(intro+'\n'+('Нет совпадений для этого подключения за выбранное время.' if focus else 'Подходящих подключений нет.'))
             if focus:
                 focus=None
                 ui.prompt('Enter — вернуться к результатам: ')
@@ -206,10 +206,10 @@ def categories(ui,node):
             continue
         row=next(r for r in state['rows'] if r['id']==key)
         values=row['values']
-        actions={'route':'Создать правило из текущего состава','show':'Все адреса','add':'Добавить адреса',
+        actions={'route':'➕ Создать правило из этих адресов','show':'📋 Все адреса','add':'📥 Добавить адреса',
                  'remove':'Убрать адреса','rename':'Переименовать','delete':'Удалить категорию'}
         pick=ui.select_items(row['name'],[dict(id=k,label=v) for k,v in actions.items()],
-                  intro='\n'.join(map(show_value,values[:4]))+'\nПравила используют копию адресов и не меняются при правке категории.')
+                  intro='\n'.join(map(show_value,values[:4]))+'\nИзменения категории не меняют уже созданные правила.')
         if pick=='route':
             import route_menu
             route_menu.assign(ui,node,values,allow_save=False)

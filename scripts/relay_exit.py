@@ -50,6 +50,51 @@ def public(token,state):
 def apply(candidate,original):return tx.apply('xray',candidate,tx.digest(original))
 
 
+def domain_prepare(request):
+    import tempfile
+    token=model.operation(request['operation'])
+    entry=connections.identifier(request['entry'])
+    node=load_node(required=True)
+    if entry==node['node'] or path(token).exists():raise ValueError('Некорректная нода или операция')
+    original=CONFIG.read_bytes()
+    config=json.loads(original)
+    catalog=connections.load_catalog(CONFIG.parent)
+    source=next((s['id'] for s in connections.sources(config,catalog,node)
+                 if s['transport']=='xhttp' and not s.get('mlkem')),None)
+    if not source:raise ValueError('Для отдельного канала требуется локальный XHTTP TLS')
+    revision=tx.digest(original)
+    if request['action']=='domain-prepare' and request['expected']!=revision:
+        raise ValueError('Настройки выхода изменились')
+    updated,offer=model.allocate(config,catalog,node,source,token)
+    mode=request.get('mode','ru')
+    if mode not in model.DOMAIN_MODES:raise ValueError('Неизвестный режим канала')
+    if request.get('youtube'):
+        import warp_slots
+        if mode!='warp' or request['youtube'] is not True:raise ValueError('Некорректная проверка')
+        if not warp_slots.status('auto').get('healthy'):return dict(ok=True,unavailable=True)
+    try:model.attach_domain(updated,offer,mode)
+    except ValueError as exc:
+        if 'проверки WARP' in str(exc) or 'нужен WARP' in str(exc):return dict(ok=True,unavailable=True)
+        raise
+    with tempfile.TemporaryDirectory() as tmp:
+        file=Path(tmp)/'candidate.json'
+        file.write_text(json.dumps(updated))
+        tx.validate('xray',file)
+        if updated['routing'].get('domainStrategy')=='IPIfNonMatch' and updated.get('dns',{}).get('tag')=='server-dns':
+            from server_routing import render
+            runtime=Path(tmp)/'runtime.json'
+            render(file,runtime)
+            tx.validate('xray',runtime)
+    if request['action']=='domain-plan':
+        return dict(ok=True,offer=offer,revision=revision,mode=mode)
+    state=dict(state='preparing',entry=entry,source=source,ipv6=None,domain_relay=True,domain_mode=mode,
+               deadline=time.time()+600,offer=offer)
+    if mode=='warp' and len(updated['outbounds'])>len(config['outbounds']):
+        state['added_slot']=tx.digest(json.dumps(updated,sort_keys=True).encode())
+    activate(token,state,updated,original)
+    return dict(ok=True,offer=offer,mode=mode)
+
+
 def prepare(request):
     token=model.operation(request['operation']);entry=connections.identifier(request['entry'])
     if path(token).exists():
@@ -64,8 +109,12 @@ def prepare(request):
     original=CONFIG.read_bytes();config=json.loads(original)
     updated,offer=model.allocate(config,connections.load_catalog(CONFIG.parent),node,request['source'],token)
     offer['ipv6']=ipv6
-    path(token).mkdir(mode=0o700)
     state={'state':'preparing','entry':entry,'source':request['source'],'ipv6':ipv6,'deadline':time.time()+600,'offer':offer}
+    return activate(token,state,updated,original)
+
+
+def activate(token,state,updated,original):
+    path(token).mkdir(mode=0o700)
     save(token,state)
     try:
         result=apply(updated,original)
@@ -84,6 +133,12 @@ def verify(state):
     offer=state['offer'];config=json.loads(CONFIG.read_bytes())
     matches=[(i['tag'],c) for i in config['inbounds'] for c in i.get('settings',{}).get('clients',[]) if c.get('id')==offer['client']['id'] or c.get('email')==offer['client']['email']]
     if matches!=[(offer['inbound'],offer['client'])]:raise ValueError('Dedicated relay identity is missing or changed')
+    if state.get('domain_relay'):
+        mode=state.get('domain_mode','ru')
+        row=model.domain_rule(offer['operation'],mode)
+        owned=[r for r in config['routing']['rules'] if offer['client']['email'] in r.get('user',[])]
+        if owned!=([row] if row else []):raise ValueError('Маршрут канала изменился')
+        if mode in model.REGION_GROUPS:model.region_group(config,key=model.REGION_GROUPS[mode])
     if state.get('forward'):
         from warp_chain_model import owned
         if owned(config,offer['operation'])!=state['forward']['owned']:raise ValueError('Политика ступени отсутствует или изменена')
@@ -156,6 +211,18 @@ def withdraw(token):
             config=warp_region.change(config,'stage-'+token,'auto',stage=True)
             config=detach(config,token,state['forward']['owned'])
             config=prune_created_slot(config,state['forward'])
+    if state.get('domain_relay'):
+        rules=config['routing']['rules']
+        mode=state.get('domain_mode','ru')
+        row=model.domain_rule(token,mode)
+        if row and row in rules:
+            if mode=='warp' and state.get('added_slot')==tx.digest(json.dumps(config,sort_keys=True).encode()):
+                import warp_slot_model
+                config['outbounds'].remove(warp_slot_model.outbound('auto'))
+            rules.remove(row)
+            if mode in model.REGION_GROUPS:model.region_group(config,key=model.REGION_GROUPS[mode])
+        elif row and any(r.get('ruleTag')==row['ruleTag'] for r in rules):
+            raise ValueError('Маршрут канала изменён')
     updated=model.withdraw(config,state['offer'])
     state['state']='withdrawing';save(token,state)
     apply(updated,original)
@@ -352,6 +419,10 @@ def handle(request):
     expected['warp-reserved-plan']={'action','operation','choice','family'}
     expected['warp-reserved-set']={'action','operation','choice','family','expected'}
     expected['clone']={'action','operation','entry','uuid'}
+    expected['domain-plan']={'action','entry','operation'}
+    if 'mode' in request:expected['domain-plan'].add('mode')
+    if 'youtube' in request:expected['domain-plan'].add('youtube')
+    expected['domain-prepare']=expected['domain-plan']|{'expected'}
     expected['clone-plan']={'action','uuid'}
     if action=='configure' and 'youtube_region' in request:
         if request['youtube_region']!='RU' or request['next'] is not None or request['choice'].get('traffic')!='youtube':
@@ -363,6 +434,9 @@ def handle(request):
         if action=='inventory':return inventory()
         if action=='clone-plan':return clone_source(request['uuid'])
         token=model.operation(request['operation'])
+        if action in ('domain-plan','domain-prepare'):return domain_prepare(request)
+        if action not in ('status','withdraw','accept','offer') and path(token).exists() and read(token).get('domain_relay'):
+            raise ValueError('Этот канал выделен для доменных правил')
         if action=='prepare':return prepare(request)
         if action=='clone':return clone(request)
         if action=='configure':return configure(request)
@@ -378,7 +452,7 @@ def handle(request):
             candidate=warp_region.prepare(config,'stage-'+token,value,stage=True)
             if action=='region-plan':
                 with tempfile.TemporaryDirectory() as name:
-                    path=Path(name)/'candidate.json';path.write_text(json.dumps(candidate));tx.validate('xray',path)
+                    candidate_file=Path(name)/'candidate.json';candidate_file.write_text(json.dumps(candidate));tx.validate('xray',candidate_file)
                 return dict(ok=True,changed=config!=candidate,expected=expected)
             if config==candidate:return dict(ok=True,changed=False)
             return dict(ok=True,transaction=apply(candidate,raw))

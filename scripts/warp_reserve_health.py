@@ -23,6 +23,28 @@ def test_hold(row,version,now):
   return value
  except (OSError,ValueError,TypeError):return None
 
+RULE_REGION='dkbox-warp-profile-custom-ru-reserve'
+WEB_REGION='dkbox-warp-profile-custom-web-ru-reserve'
+WEB_AUTO='dkbox-warp-profile-custom-web-auto-reserve'
+WEB_GROUPS=(WEB_REGION,WEB_AUTO)
+
+
+def web_sample(port,checks):
+ # A validated HTTPS response with warp=on/plus establishes the tunnel.
+ # A country hint is optional and independent of playback and API status.
+ import warp_slots,re
+ family={19640:'ipv4-only',19660:'ipv6-only',19680:'auto'}[port]
+ try:ok=warp_slots.probe(family)
+ except (OSError,ValueError,subprocess.SubprocessError):ok=False
+ now=time.time()
+ sample=dict(ok=ok,checked_at=now,reason='warp_https' if ok else 'warp_unconfirmed')
+ observed=checks.get('region:'+str(port),{})
+ if (ok and warp_health.fresh_api(observed,now)
+     and re.fullmatch('[A-Z]{2}',str(observed.get('region','')))):
+  sample.update(region=observed['region'],region_at=observed['checked_at'])
+ return sample
+
+
 def regional_groups(config,rows,root=Path('/var/lib/dkbox2/relay-exit')):
  # Cross-node groups are bound to an exact generated profile and terminal
  # groups to a committed lease. Ordinary YouTube groups retain their policy.
@@ -37,6 +59,13 @@ def regional_groups(config,rows,root=Path('/var/lib/dkbox2/relay-exit')):
     row.update(region='entry',country='RU')
  for row in rows:
   custom=re.fullmatch(r'dkbox-warp-profile-[a-f0-9]{24}-geo-(?:youtube|all)-([A-Z]{2})-reserve',row['tag'])
+  if row['tag']==WEB_AUTO:
+   # Same failover hysteresis, without an application or country requirement.
+   row.update(region='transport',country=None)
+   continue
+  if row['tag'] in (RULE_REGION,WEB_REGION):
+   row.update(region='local',country='RU')
+   continue
   if custom:
    row.update(region='local',country=custom[1])
    continue
@@ -115,7 +144,7 @@ def region_choice(previous,primary,fallback,remote,now,country='RU'):
  if not good:
   result['status']='both_unhealthy'
   return result
- want=bool(max(good,key=lambda i:(pair[i].get('region')==country,i==int(remote))))
+ want=bool(max(good,key=lambda i:(bool(country) and pair[i].get('region')==country,i==int(remote))))
  if want==active:return result
  if active not in good:
   result.update(forced=want,status='reserve' if want else 'primary')
@@ -306,6 +335,7 @@ def observations(config,rows,old,now):
      targets['region:'+key]=targets[key]
  except (OSError,ValueError):pass
  for r in rows:
+  if r.get('tag')==WEB_AUTO:continue
   if not r.get('region') and youtube_only(config,r.get('tag')):
    r['check_player']=True
   if not (r.get('region') or r.get('check_player')):continue
@@ -366,6 +396,7 @@ def observations(config,rows,old,now):
   # Refresh once per target, even when several groups share the same slot.
   refresh=set()
   for row in rows:
+   if row.get('tag') in WEB_GROUPS:continue
    detailed=row.get('region') or row.get('check_player')
    current,other=str(row['port']),row['fallback_key']
    if row.get('recovering'):current,other=other,current
@@ -391,6 +422,11 @@ def observations(config,rows,old,now):
   for k in excess:
    samples[k]=dict(ok=False,reason='deferred',checked_at=0)
   samples.update(pool.map(lambda key:check((key,targets[key]),True),refresh-set(excess)))
+  if any(r.get('tag') in WEB_GROUPS for r in rows):
+   for port in (19640,19660):
+    k='web:'+str(port)
+    prior=old.get(k,{})
+    samples[k]=prior if 0<=now-prior.get('checked_at',0)<30 else web_sample(port,samples)
   return samples
 
 def decision(previous,ok):
@@ -464,10 +500,15 @@ def tick():
  state['transitions']=old.get('transitions',[])[-96:] if previous else []
  for r in rows:
   prefix='region:' if r.get('region') or r.get('check_player') else ''
-  primary=api_checks[prefix+str(r['port'])];fallback=api_checks[prefix+r['fallback_key']]
-  if prefix:
+  if r['tag'] in WEB_GROUPS:
+   primary=api_checks['web:'+str(r['port'])]
+   fallback=api_checks['web:'+r['fallback_key']]
+  elif prefix:
    primary=local_sample(api_checks,str(r['port']),time.time())
    fallback=local_sample(api_checks,r['fallback_key'],time.time())
+  else:
+   primary=api_checks[str(r['port'])]
+   fallback=api_checks[r['fallback_key']]
   if r.get('check_player') and any(x.get('http_code')==429 or not warp_health.fresh_api(x,time.time()) for x in (primary,fallback)):
    state['groups'][r['tag']]=dict(previous.get(r['tag'],{}),status='waiting',applied=False)
    continue
@@ -480,7 +521,13 @@ def tick():
    value,target=warp_region_pool.checked_choice(last.get('automatic',last),r,primary,fallback,api_checks,time.time())
   else:
    value,target=selection(previous.get(r['tag'],{}),primary,fallback,r,version,time.time())
-  value['youtube']=primary;value['fallback_youtube']=fallback
+  if r['tag'] in WEB_GROUPS:
+   value.update(web=primary,fallback_web=fallback)
+   if 'selected_port' not in value:
+    chosen=fallback if value['forced'] else primary
+    value['selected_region']=chosen.get('region') if chosen.get('ok') else None
+  else:
+   value['youtube']=primary;value['fallback_youtube']=fallback
   # Reissue the exact owned override each cycle: API resets after a core restart.
   if CONFIG.read_bytes()!=raw:raise ValueError('Configuration changed during probe')
   args=[XRAY,'api','bo','--server='+endpoint,'-b',r['tag']]

@@ -122,3 +122,145 @@ def detach(config,meta):
         result['observatory']['subjectSelector']=[s for s in selectors if s not in tags]
         if not result['observatory']['subjectSelector'] and owned.get('observer_created'):result.pop('observatory')
     return result
+
+
+# Shared by the local rule editor and isolated inbound relays.
+import json
+import subprocess
+import native_transaction as tx
+from warp_reserve_health import RULE_REGION,WEB_REGION,WEB_AUTO
+
+DOMAIN_MODES=('ru','web','auto','warp','direct','node')
+REGION_GROUPS={'ru':RULE_REGION,'web':WEB_REGION,'auto':WEB_AUTO}
+
+
+def domain_rule(token,mode='ru'):
+    import warp_slot_model
+    token=operation(token)
+    if mode not in DOMAIN_MODES:raise ValueError('Неизвестный выход')
+    if mode=='node':return None
+    rule=dict(type='field',ruleTag='dkbox-domain-relay-'+token,
+              user=['relay-'+token+'@dkbox'],network='tcp,udp')
+    if mode in REGION_GROUPS:rule['balancerTag']=REGION_GROUPS[mode]
+    else:rule['outboundTag']='direct' if mode=='direct' else warp_slot_model.outbound('auto')['tag']
+    return rule
+
+
+def domain_owned(rule):
+    m=re.fullmatch('dkbox-domain-relay-([0-9a-f]{32})',rule.get('ruleTag',''))
+    return bool(m and any(rule==domain_rule(m[1],mode) for mode in REGION_GROUPS))
+
+
+def attach_domain(config,offer,mode='ru'):
+    import warp_profiles,warp_slot_model,warp_slots
+    token=offer['operation']
+    row=domain_rule(token,mode)
+    if row is None:return
+    rules=config['routing']['rules']
+    if any(r.get('ruleTag')==row['ruleTag'] for r in rules):raise ValueError('Канал уже существует')
+    if mode in REGION_GROUPS and not region_ready(config):
+        raise ValueError('На выходной ноде нужен WARP с монитором резерва')
+    # Preserve the same guard boundary as a managed cascade.
+    scope='stage-'+token
+    warp_profiles.candidate(config,{scope:{'uuid':offer['client']['id']}},scope,'all','ipv4-only')
+    if mode=='direct':
+        if [o.get('protocol') for o in config['outbounds'] if o['tag']=='direct']!=['freedom']:
+            raise ValueError('Не подтверждён прямой выход ноды')
+    if mode=='warp':
+        slot=warp_slot_model.outbound('auto')
+        if not warp_slots.probe('auto'):raise ValueError('Нет успешной проверки WARP AUTO')
+        found=[o for o in config['outbounds'] if o['tag']==slot['tag']]
+        if found and found!=[slot]:raise ValueError('Конфликт выхода WARP AUTO')
+        if not found:
+            if any(slot['tag'].startswith(s) for b in config['routing'].get('balancers',[]) for s in b['selector']):
+                raise ValueError('Выход входит в существующую группу')
+            config['outbounds'].append(slot)
+    rules.insert(warp_profiles.boundary(rules),row)
+    if mode in REGION_GROUPS:
+        first=region_first() if mode=='ru' else web_first(prefer_ru=mode=='web')
+        region_group(config,True,first,key=REGION_GROUPS[mode])
+
+
+def web_first(*,prefer_ru=True):
+    import warp_reserve_health as health
+    try:checks=json.loads(health.STATE.read_bytes()).get('api_checks',{})
+    except (OSError,ValueError):checks={}
+    choices=[]
+    for port in (19640,19660):
+        sample=health.web_sample(port,checks)
+        if sample['ok']:choices.append((prefer_ru and sample.get('region')=='RU',-port))
+    if not choices:raise ValueError('Нет успешной проверки WARP по HTTPS')
+    return -max(choices)[1]
+
+
+def region_ready(config):
+    import warp_reserve_health as health,warp_slots
+    try:
+        health.api(config)
+        tx.run(['systemctl','is-active','--quiet','dkbox2-warp-reserve-health.timer'])
+        return all(warp_slots.status(f).get('installed') for f in ('ipv4-only','ipv6-only'))
+    except (OSError,KeyError,ValueError,RuntimeError,TypeError,subprocess.SubprocessError):
+        return False
+
+
+def region_first():
+    # A new node can have two installed listeners and no scheduled regional
+    # probes yet. Only probe on an explicit preview/apply, never on menu open.
+    import warp_reserve_health as health,warp_health,time
+    inventory=health.regional_inventory()
+    if inventory.get('regional_ready') or inventory.get('regional_extra_ready'):
+        return 19660 if inventory.get('regional_preferred')=='ipv6-only' else 19640
+    try:samples=json.loads(health.STATE.read_bytes()).get('api_checks',{})
+    except (OSError,ValueError):samples={}
+    now=time.time()
+    choices=[]
+    for port in (19640,19660):
+        sample=health.local_sample(samples,str(port),now)
+        if not warp_health.fresh_api(sample,now):
+            try:sample=warp_health.regional_probe(port)
+            except (OSError,ValueError,subprocess.SubprocessError):continue
+        if sample.get('ok') and warp_health.fresh_api(sample):
+            choices.append((sample.get('region')=='RU',-port))
+    if not choices:raise ValueError('Нет свежей успешной проверки WARP. Правило не изменено.')
+    return -max(choices)[1]
+
+
+def region_group(config,create=False,first=19640,*,key=RULE_REGION):
+    # This one pool belongs only to custom rules. Do not bind a domain to
+    # another subscription's selector or change a node-wide WARP default.
+    import warp_region,warp_region_pool as pool
+    if key not in REGION_GROUPS.values():raise ValueError('Неизвестная группа WARP')
+    routing=config['routing']
+    groups=routing.get('balancers',[])
+    members=[o for o in config['outbounds'] if o['tag'].startswith(key)]
+    own=[b for b in groups if b['tag']==key]
+    users=[r for r in routing['rules'] if r.get('balancerTag')==key]
+    if (any(not r.get('ruleTag','').startswith('dkbox-custom-') and not domain_owned(r) for r in users)
+        or any(r.get('outboundTag','').startswith(key) for r in routing['rules'])
+        or any(b.get('fallbackTag','').startswith(key) or any(
+               key.startswith(s) or s.startswith(key) for s in b.get('selector',[]))
+               for b in groups if b['tag']!=key)
+        or any(any(str(t).startswith(key) for t in (o.get('proxySettings',{}).get('tag'),
+               o.get('streamSettings',{}).get('sockopt',{}).get('dialerProxy'))) for o in config['outbounds'])):
+        raise ValueError('Группа WARP используется вне правил. Изменение отменено.')
+    if own:
+        primary=next((o for o in members if o['tag']==key+'-primary'),{})
+        import warp_reserve_health as health
+        first=health.local_port(primary)
+        if first not in (19640,19660):raise ValueError('Основной выход WARP изменён')
+    _,bal,pair=warp_region.parts(key,[],False,first)
+    if not own:
+        if members or not create or len(users)!=1:raise ValueError('Конфликт регионального выхода WARP')
+        config['outbounds'].extend(pair)
+        routing.setdefault('balancers',[]).append(bal)
+        if key!=WEB_AUTO:pool.attach(config,key)
+        if key==RULE_REGION:pool.seed(config,key,'RU')
+        return
+    extra=list(pool.attached(config,key).values())
+    if (len(own)!=1 or len(members)!=len(pair)+len(extra) or any(o not in members for o in pair)
+            or (own[0]!=bal and not pool.starting_port(config,own[0]))):
+        raise ValueError('Региональная группа изменена вне управления')
+    if not users:
+        groups.remove(own[0])
+        if not groups:routing.pop('balancers')
+        for member in members:config['outbounds'].remove(member)

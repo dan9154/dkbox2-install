@@ -103,19 +103,23 @@ def peers():
         return {}
 
 
+def transport_label(out):
+    stream=out.get('streamSettings',{})
+    network=stream.get('network','raw')
+    transport={'raw':'RAW','tcp':'RAW','grpc':'gRPC','xhttp':'XHTTP','splithttp':'XHTTP','ws':'WS'}.get(network,'VLESS')
+    security={'tls':' TLS','reality':' REALITY'}.get(stream.get('security'),'')
+    return transport+security
+
+
 def link_label(out,nodes):
     import dual_links
     addr=dual_links.endpoint(out)
     peer=nodes.get(addr)
     if not peer:
         return 'Между нодами'+(' · IPv'+str(addr.version) if addr else '')+' · '+out['tag']
-    stream=out.get('streamSettings',{})
-    network=stream.get('network','raw')
-    transport={'raw':'RAW','tcp':'RAW','grpc':'gRPC','xhttp':'XHTTP','splithttp':'XHTTP','ws':'WS'}.get(network,'VLESS')
-    security={'tls':' TLS','reality':' REALITY'}.get(stream.get('security'),'')
-    dial=stream.get('sockopt',{}).get('dialerProxy','')
+    dial=out.get('streamSettings',{}).get('sockopt',{}).get('dialerProxy','')
     via=' через WARP' if dial.startswith(('dkbox-warp-slot-','dkbox-interhop-tls-')) or dial=='dkbox-warp-local' else ''
-    return '→ '+peer.upper()+via+' · '+transport+security+' · IPv'+str(addr.version)+' · '+out['tag']
+    return '→ '+peer.upper()+via+' · '+transport_label(out)+' · IPv'+str(addr.version)+' · '+out['tag']
 
 
 def proof(identifier,params):
@@ -161,9 +165,64 @@ def link_proof(identifier,peer,nonce):
     return hmac.digest(uuid.UUID(identifier).bytes,('egress|'+peer+'|'+nonce).encode(),'sha256').hex()
 
 
+def channel_info(source,runtime,nodes,peer):
+    """Report only the verified configuration, never the active IP of a flow."""
+    import dual_links
+    from warp_slot_model import BRIDGE_TAG,PORTS
+    from warp_link_bridge import PORT
+    addr=dual_links.endpoint(source)
+    if not addr:return {}
+    tag=source['tag']
+    stream=source.get('streamSettings',{})
+    dial=stream.get('sockopt',{}).get('dialerProxy')
+    result={'family':addr.version,'via':'unknown' if dial or source.get('proxySettings') else 'direct'}
+    if not runtime:return result
+    outs=runtime['outs']
+    live=outs.get(tag,{})
+    def same_channel(out):
+        return (dual_links.endpoint(out)==addr and out.get('streamSettings',{})==stream and
+                source.get('settings')==out.get('settings'))
+    if live.get('protocol')=='loopback' and result['via']=='direct':
+        entry=live.get('settings',{}).get('inboundTag')
+        group=runtime['returns'].get(entry)
+        bal=runtime['groups'].get(group,{})
+        selectors=bal.get('selector',[])
+        if not group or not group.startswith(dual_links.PREFIX) or len(selectors)!=1:return result
+        main=outs.get(selectors[0],{})
+        spare=outs.get(bal.get('fallbackTag'),{})
+        other=dual_links.endpoint(spare)
+        if (same_channel(main) and other and nodes.get(other)==peer and other.version!=addr.version
+                and spare.get('streamSettings',{})==stream
+                and spare['settings']['vnext'][0].get('users')==source['settings']['vnext'][0].get('users')):
+            result['fallback']=other.version
+    elif dial and same_channel(live):
+        proxy=outs.get(dial,{})
+        servers=proxy.get('settings',{}).get('servers',[])
+        if (proxy.get('protocol')=='socks' and len(servers)==1
+                and servers[0].get('address')=='127.0.0.1'):
+            port=servers[0].get('port')
+            if dial==BRIDGE_TAG and port==PORT:result['via']='warp-auto'
+            elif port in PORTS.values() and dial.startswith('dkbox-warp-'):
+                result['via']='warp'
+    return result
+
+
+def runtime_links():
+    try:
+        config=read_config(MAIN)[0]
+        routing=config['routing']
+        return dict(outs={o['tag']:o for o in config['outbounds']},
+                    returns={r['inboundTag'][0]:r['balancerTag'] for r in routing['rules']
+                             if r.get('balancerTag') and len(r.get('inboundTag',[]))==1},
+                    groups={b['tag']:b for b in routing.get('balancers',[])})
+    except (ValueError,TypeError,KeyError,OSError,subprocess.SubprocessError):
+        return None
+
+
 def links(config,targets):
     import dual_links
     nodes=peers()
+    runtime=runtime_links() if nodes else None
     nonce=secrets.token_hex(16)
     items={}
     for out in config['outbounds']:
@@ -174,8 +233,12 @@ def links(config,targets):
         if len(users)!=1:continue
         try:check=link_proof(users[0]['id'],peer,nonce)
         except (ValueError,TypeError,KeyError,AttributeError):continue
-        items[out['tag']]=dict(peer=peer,check=check)
-    return dict(nonce=nonce,items=items)
+        info=channel_info(out,runtime,nodes,peer)
+        info['transport']=transport_label(out)
+        items[out['tag']]=dict(peer=peer,check=check,**info)
+    from relay_management import peers as registered
+    eligible=sorted({peer for ip,peer in nodes.items() if ip.version==4} & set(registered()))
+    return dict(nonce=nonce,items=items,regional_peers=eligible)
 
 
 def exit_kind(config,rule):
@@ -200,11 +263,60 @@ def exit_kind(config,rule):
     return 'warp' if all(classify(o)=='warp' for o in selected) else 'unknown'
 
 
-def exit_policy(config,email,entry):
+def youtube_revision():
+    # Compare categories without sending a private rule or domain to a peer.
+    from route_geo import Contents
+    try:items=Contents().entries('geosite:youtube')
+    except (OSError,ValueError):return None
+    return hashlib.sha256(json.dumps(sorted(items)).encode()).hexdigest()
+
+
+def regional_exits(config):
+    # Match the managed source to the loaded group, including its listeners.
+    # A regional node default, a country sample or a tag alone is not a policy.
+    import warp_reserve_health as health
+    try:
+        raw=health.CONFIG.read_bytes()
+        source=json.loads(raw)
+        rows=health.groups(source)
+        health.regional_groups(source,rows)
+        def owned(cfg,key):
+            groups=[g for g in cfg['routing'].get('balancers',[]) if g['tag']==key]
+            outs={o['tag']:o for o in cfg['outbounds'] if o['tag'].startswith(key+'-')}
+            return groups,outs
+        result={}
+        for row in rows:
+            if row.get('region')!='local' or row.get('country','RU')!='RU':continue
+            key=row['tag']
+            if owned(source,key)!=owned(config,key):continue
+            result[key]={'preferred':'RU'}
+        if not result:return {}
+        try:
+            journal=json.loads(health.STATE.read_bytes())
+            now=time.time()
+            if (journal.get('version')!=hashlib.sha256(raw).hexdigest()
+                    or not 0<=now-journal['checked_at']<180):return result
+            for key,info in result.items():
+                sample=journal['groups'].get(key,{})
+                country=sample.get('selected_region')
+                if sample.get('applied') and isinstance(country,str) and re.fullmatch('[A-Z]{2}',country):
+                    info.update(observed=country,checked_at=int(journal['checked_at']))
+        except (OSError,KeyError,ValueError,TypeError,AttributeError):pass
+        return result
+    except (OSError,ValueError,TypeError,AttributeError,KeyError,IndexError):return {}
+
+
+def exit_policy(config,email,entry,regional=None):
     from warp_profiles import YOUTUBE
     # Describe the explicit policy on this relay only. Never infer the public
     # exit from an outbound name, an unrelated global default or a live probe.
     yt=other=None
+    preferences={}
+    def classify(rule,kind):
+        exit_mode=exit_kind(config,rule)
+        info=(regional or {}).get(rule.get('balancerTag'))
+        if info and exit_mode=='warp':preferences[kind]=info
+        return exit_mode
     for r in config['routing']['rules']:
         if not r.get('user') or email not in r['user']:continue
         if r.get('inboundTag') and entry not in r['inboundTag']:continue
@@ -216,16 +328,20 @@ def exit_policy(config,email,entry):
             break
         if r.get('domain'):
             if set(r['domain'])==set(YOUTUBE):
-                if yt is None:yt=exit_kind(config,r)
+                if yt is None:yt=classify(r,'youtube')
             else:
                 other='unknown'
                 if yt is None:yt='unknown'
                 break
         else:
-            other=exit_kind(config,r)
-            if yt is None:yt=other
+            other=classify(r,'other')
+            if yt is None:
+                yt=other
+                if 'other' in preferences:preferences['youtube']=preferences['other']
             break
-    return dict(youtube=yt or 'unknown',other=other or 'unknown')
+    state=dict(youtube=yt or 'unknown',other=other or 'unknown')
+    if preferences:state['regions']=preferences
+    return state
 
 
 def egress(config,params):
@@ -242,7 +358,17 @@ def egress(config,params):
             try:key=link_proof(c['id'],peer,params['nonce'])
             except (KeyError,ValueError,TypeError,AttributeError):continue
             if key in checks:matches.setdefault(key,[]).append((c.get('email'),inbound.get('tag')))
-    return {key:exit_policy(config,*rows[0]) for key,rows in matches.items()
+    regional=regional_exits(config) if config['routing'].get('balancers') else {}
+    def policy(email,entry):
+        state=exit_policy(config,email,entry,regional)
+        # Only a verified, unique account can be classified as using
+        # shared rules. Absence of a response is never a default route.
+        rules=config['routing']['rules']
+        if rules and not any(email in (r.get('user') or []) and
+                             (not r.get('inboundTag') or entry in r['inboundTag']) for r in rules):
+            state['policy']='node'
+        return state
+    return {key:policy(*rows[0]) for key,rows in matches.items()
             if len(rows)==1 and all(rows[0]) and labels[rows[0][0]]==1}
 
 
@@ -356,7 +482,7 @@ def run(params,profiles,inventory):
             current,path=process(MAIN)
             if current!=pid or path.stat().st_mtime!=stamp:
                 raise ValueError('Конфигурация изменилась')
-            return dict(policies=policies)
+            return dict(policies=policies,youtube_revision=youtube_revision())
         if params['op']=='next':params=dict(params,unit=MAIN,profile='')
         unit=params['unit']
         config,pid,stamp=read_config(unit)

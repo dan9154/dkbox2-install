@@ -233,13 +233,16 @@ def show(result,action=None):
         for field,label in (('before','Было'),('after','Будет')):
             row=result['detail'].get(field)
             if row:
-                direction=route_label(row['destination'],result.get('display_node'))
+                direction=row.get('channel') or route_label(row['destination'],result.get('display_node'))
                 print(label+' · № '+str(row['index']+1)+' · '+direction)
-                print((row.get('network') or 'TCP и UDP')+' · '+str(row.get('port') or 'все порты')+' · '+('учётных записей Xray '+str(row['users']) if row.get('users') else 'вся нода'))
+                print((row.get('network') or 'TCP и UDP')+' · '+str(row.get('port') or 'все порты')+' · '+('учётных записей Xray '+str(row['users']) if row.get('users') else 'все подключения Xray'))
                 from route_menu import item_label
                 print(', '.join(map(item_label,row['domain'] or row['ip'])))
             elif field=='after':print('Правило будет удалено.')
-        print('⚠ Применение перезапустит Xray этой ноды. При ошибке запуска восстановится прежняя конфигурация.')
+        if result['detail'].get('restart_peer'):
+            print('⚠ Будет создан отдельный канал. Xray перезапустится сначала на '+result['detail']['restart_peer'].upper()+', затем на входной ноде. Возможен краткий обрыв.')
+            print('Канал сохранится для следующих правил даже после удаления последнего правила.')
+        else:print('⚠ Применение перезапустит Xray этой ноды. При ошибке запуска восстановится прежняя конфигурация.')
         return
     if action=='client-route-apply' and result.get('token'):
         for note in result.get('detail',{}).get('advice',[]):print('⚠ '+note)
@@ -276,13 +279,13 @@ def show(result,action=None):
             mode={'ru':'выход в интернет с '+exit_node(result.get('display_node')),'relay':'передать следующей ноде'}.get(status.get('mode'))
             if mode is None:
                 print('❌ Не удалось определить текущий маршрут YouTube. Проверьте серверные правила.');return
-            print('YouTube в каскадах: '+mode)
+            print('Общий маршрут YouTube · '+mode)
             locked=sum(bool(r.get('warp_locked')) for r in status.get('cascades',[]))
             if locked:print('Отдельно управляются через WARP или пересекаются с его правилами:',locked)
-            if status.get('global_locked'):print('Общее переключение ограничено правилами WARP. Выберите отдельный каскад в пункте 7.')
+            if status.get('global_locked'):print('Общее переключение ограничено правилами WARP. Откройте «YouTube в каскадах» → «Один каскад».')
             print('Каскадных маршрутов: '+str(status.get('cascade_route_count','неизвестно')))
             exceptions=sum(r.get('override')!='inherit' for r in status.get('cascades',[]))
-            if exceptions:print('Индивидуально настроено: '+str(exceptions)+'; список — пункт 7.')
+            if exceptions:print('Индивидуально настроено: '+str(exceptions)+' · см. «Один каскад».')
             print('Прямые подключения сохраняют свой выход. Остальные правила и исключения не менялись.');return
     if action=='youtube-plan' and isinstance(result,dict) and result.get('ok'):
         try:plan=json.loads(result['output'])
@@ -450,7 +453,9 @@ def rpc(action,params=None,node=None,mutation=False,display=True):
                 if queued:jobs.cancel(queued['id'])
                 send({'action':'operation-cancel','token':preview['token']})
                 raise
-            print('✅ В очереди. Результат — в разделе «Центральные задания».');return
+            print('✅ В очереди. Результат — в разделе «Центральные задания».')
+            if action in ('routing-add','routing-edit'):return {'queued':True}
+            return
         request.update(phase='apply',token=preview['token'])
     result=send(request)
     if display:show(dict(result,display_node=node) if action in ('youtube-status','youtube-plan','youtube-cascade-plan') else result,action)
@@ -465,9 +470,9 @@ def read_payload(action,params=None,node=None):
         print('❌ Ответ службы не соответствует ожидаемому формату. Операция не продолжена.');return None
 
 
-def select_items(heading,items,multiple=False,selected=(),actions=None,intro=None):
+def select_items(heading,items,multiple=False,selected=(),actions=None,intro=None,*,local_search=True):
     from menu_selection import select
-    return select(sys.modules[__name__],heading,items,multiple,selected,actions,intro)
+    return select(sys.modules[__name__],heading,items,multiple,selected,actions,intro,local_search=local_search)
 
 
 
@@ -790,7 +795,7 @@ def central_menu():
         node=selected
         while True:
             title('🌐 Нода · '+console.node_label(node),section='central_menu',node=node)
-            menu('ПОДКЛЮЧЕНИЯ И ЗАЩИТА\n1. 👥 Пользователи и подписки · главная\n2. Подключения VLESS\n3. Маршрутизация\n4. Guard · защита\n5. Настройки DNS\n\nСЕРВИСЫ\n6. Lampac · модули и доступ\n8. Отдельный TorrServer\n9. Telegram-прокси\n\nОБСЛУЖИВАНИЕ\n10. 🖥 Система и диагностика\n11. Диагностика ноды\n12. Обслуживание и геобазы\n13. Резервные копии\n14. История операций\n15. Полное меню ноды\n16. ☁ WARP\n17. 📦 Установить сервисы\n0. Назад · M. Главное меню')
+            menu('ПОДКЛЮЧЕНИЯ И ЗАЩИТА\n1. 👥 Пользователи и подписки · главная\n2. Подключения VLESS\n3. 🧭 Маршруты и обход VPN\n4. Guard · защита\n5. Настройки DNS\n\nСЕРВИСЫ\n6. Lampac · модули и доступ\n8. Отдельный TorrServer\n9. Telegram-прокси\n\nОБСЛУЖИВАНИЕ\n10. 🖥 Система и диагностика\n11. Диагностика ноды\n12. Обслуживание и геобазы\n13. Резервные копии\n14. История операций\n15. Полное меню ноды\n16. ☁ WARP\n17. 📦 Установить сервисы\n0. Назад · M. Главное меню')
             c=prompt()
             if c=='0':break
             if c=='1':users_menu()
@@ -1526,7 +1531,7 @@ def bypass_menu(user=None):
         cfg=cluster_menu.settings()
         primary=cluster_menu.local(cfg,'status')['state']['primary']
         if primary!=cfg['node']:
-            print('Общий список хранится на '+primary.upper()+'. Откройте там «Маршруты» → 8.')
+            print('Общий список хранится на '+primary.upper()+'. Откройте там «Маршруты и обход VPN» → «Приложения без VPN».')
             if prompt('1 — открыть консоль '+primary.upper()+' · 0 — назад: ')=='1':
                 cluster_menu.open_console(cfg)
             return
@@ -1538,15 +1543,26 @@ def bypass_menu(user=None):
         state=read_payload('app-bypass-list',{'scope':scope})
         if state is None:return
         print('Приложений:',len(state['packages']),' · добавлено:',len(state['added']),' · исключено:',len(state['removed']))
-        print('📱 Обход · устройство → Wi-Fi или мобильная сеть. VPN и каскад не используются.')
-        print('Изменения вступят в силу после обновления подписки в совместимом Android-клиенте.')
-        print('Список передаётся Incy, Happ и Rawline. В v2rayNG настройте обход вручную.')
-        print('Личные исключения сохраняются до замены ссылки.' if user else 'Личные исключения имеют приоритет.')
-        menu('1. 🔎 Список и поиск\n2. ➕ Найти в трёх магазинах и добавить\n3. ➖ Убрать из обхода\n4. ↩ Сбросить изменения этого списка')
-        if state['undo']: menu('5. ⏪ Отменить последнее изменение')
+        print('Wi-Fi или мобильная сеть без VPN.\nПосле обновления подписки на Android.')
+        menu('1. 🔎 Список и поиск\n2. ➕ Найти и добавить приложение\n3. ➖ Вернуть под правила клиента\n4. ↩ Сбросить изменения списка')
+        if state['undo']:menu('5. ⏪ Отменить последнее изменение')
+        menu('6. 💡 Что изменится и для кого?')
+        if not user:menu('7. 👤 Настроить для одного человека')
         menu('0. Назад · M. Главное меню')
         c=prompt()
         if c=='0':return
+        if c=='6':
+            print('Обход действует для всего приложения. Оно не попадёт ни на ноду, ни в каскад.')
+            print('Можно искать по названию, ссылке магазина или имени пакета Android.')
+            print('Список получают Incy, Happ и Rawline. В v2rayNG настройте обход вручную.')
+            print('Личные исключения имеют приоритет. Удаление из обхода возвращает приложение под обычные правила клиента.')
+            prompt('Enter — назад ')
+            continue
+        if c=='7' and not user:
+            people=read_payload('users-list') or []
+            selected=select_items('👤 Личный обход VPN',[dict(id=u['id'],label=u['name']) for u in people])
+            if selected:bypass_menu(next(u for u in people if u['id']==selected))
+            continue
         package=''
         if c in ('1','3'):
             if not state['packages']:
@@ -1600,8 +1616,10 @@ def exit_node(node):
 
 
 def route_label(target,node=None):
+    if target=='dkbox-warp-profile-custom-web-auto-reserve':return '☁ WARP '+exit_node(node)+' · AUTO по доступности HTTPS'
+    if target in ('dkbox-warp-profile-custom-ru-reserve','dkbox-warp-profile-custom-web-ru-reserve'):return '☁ WARP '+exit_node(node)+' · предпочтительно RU'
     if target=='direct':return '🖥 Выход в интернет с '+exit_node(node)
-    if target=='block':return '⛔ Блокировка на '+console.node_label(node)
+    if target=='block':return '⛔️ Блокировка на '+console.node_label(node)
     if str(target).startswith('dkbox-warp-slot-'):
         return '☁ WARP на '+exit_node(node)+' · '+target.removeprefix('dkbox-warp-slot-').upper()
     return str(target)
@@ -1609,95 +1627,93 @@ def route_label(target,node=None):
 
 @menu_section
 def routing_menu(node=None):
+    import route_menu
+    from report_cards import routing
+    ui=sys.modules[__name__]
     while True:
-        title('🔀 Маршрутизация · '+console.node_label(node),section='routing_menu',node=node)
-        menu('1. Серверные правила и действия\n2. 🔎 Сервис, домен, IP или категория\n3. Быстро добавить адрес для всей ноды\n4. Удалить своё правило\n5. YouTube в каскадах: текущий маршрут\n6. Общий маршрут YouTube\n7. YouTube для одного каскада')
-        if not node:menu('8. 📱 Приложения в обход VPN · общий список')
-        menu('9. 🧭 Правило ноды или профиля · порты, каскад, WARP\n10. 🔎 Проверить маршрут · правила и журнал Xray')
-        if not node:menu('11. 📱 Правила устройства · общие и личные')
-        menu('12. 📋 Журнал подключений Xray\n13. 🗂 Мои категории сервисов\n14. 🌐 Найти сайт по названию')
-        menu('0. Назад · M. Главное меню')
-        print('🖥 Выход с '+console.node_label(node)+' · VPN до этой ноды, затем в интернет без следующей ступени.')
-        print('🔗 Через другую ноду · она сама выбирает выход по своим правилам.')
-        print('Серверное правило перезапустит Xray. Если клиент обходит VPN, до сервера запрос не дойдёт.')
-        print('Правила устройства и обход приложений требуют обновления подписки.')
+        title('🧭 Маршруты и обход VPN · '+console.node_label(node),section='routing_menu',node=node)
+        if node:print('Здесь только нода. Для подписок откройте раздел из главного меню.')
+        menu('15. ➕️ Создать правило\n16. 🖥 Мои правила на ноде')
+        if not node:menu('11. 📱 Правила на устройствах')
+        menu('10. 🔎 Проверить путь до сайта или IP\n17. 🗂 Сайты, категории и журнал\n18. ▶️ YouTube в каскадах')
+        if not node:menu('8. 📲 Приложения без VPN')
+        menu('1. 📋 Все правила Xray по порядку\n0. Назад · M. Главное меню')
         c=prompt()
         if c=='0':return
-        if c=='8' and not node:bypass_menu();continue
-        if c in ('12','13','14'):
-            import route_menu,route_library
-            if c=='13':route_library.categories(sys.modules[__name__],node)
-            else:
-                selected=route_library.activity(sys.modules[__name__],node) if c=='12' else route_library.sites(sys.modules[__name__])
-                if selected:route_menu.assign(sys.modules[__name__],node,selected)
-            continue
-        if c in ('9','10') or (c=='11' and not node):
-            import route_menu
-            try:
-                if c=='11':route_menu.client(sys.modules[__name__])
-                elif c=='9':route_menu.server(sys.modules[__name__],node)
-                else:route_menu.explain(sys.modules[__name__],node)
-            except ValueError as exc:print('⚠ '+str(exc))
-            continue
-        if c=='2':
-            import route_menu
-            try:route_menu.search(sys.modules[__name__],node)
-            except ValueError as exc:print('⚠ '+str(exc))
-        elif c=='1':
-            from report_cards import routing
-            routing(sys.modules[__name__],node)
-        elif c=='3':
-            print('Правило сохраняет системные ограничения и исключения собственных доменов.')
-            domains=prompt('Домены с поддоменами или IP и сети CIDR через пробел (0 — назад): ').replace(',', ' ').split()
-            if not domains or domains==['0']:continue
-            target=select_items('Куда направлять трафик',[{'id':'direct','label':route_label('direct',node)}, {'id':'block','label':'⛔ Заблокировать на этой ноде'}])
-            if target is None:continue
-            import secrets
-            rpc('routing-add',{'id':'rule-'+secrets.token_hex(6),'domains':domains,'target':target},node,True)
-        elif c=='4':
-            data=read_payload('routing-list',{'search':''},node)
-            if data is None:continue
-            identifier=select_items('Свои правила',[{'id':r['id'].removeprefix('dkbox-custom-'),'label':', '.join(r['domain'] or r['ip'])+' → '+route_label(r['destination'],node)} for r in data if r['custom']])
-            if identifier is not None:rpc('routing-remove',{'id':identifier},node,True)
-        elif c=='5':rpc('youtube-status',node=node)
-        elif c=='6':
-            status=read_payload('youtube-status',node=node)
-            if not status or not status.get('supported'):
-                print('Общий маршрут YouTube доступен только на российской входной ноде с подтверждёнными каскадами.')
-                continue
-            if status.get('global_locked'):
-                print('Общее правило пересекается с WARP. Выберите отдельный каскад в пункте 7.')
-                continue
-            print('Более приоритетные правила WARP и отдельные настройки каскадов сохраняются.')
-            print('Входная нода · '+console.node_label(node)+'. Действует только на каскады с учётом исключений.')
-            mode=prompt('1 — выход с '+console.node_label(node)+' · 2 — передать следующей ноде · 0 — назад: ')
-            if mode not in ('1','2'):continue
-            params={'mode':'ru' if mode=='1' else 'relay'}
-            result=rpc('youtube-plan',params,node)
-            if result and result.get('ok'):rpc('youtube-set',params,node,True)
-        elif c=='7':
-            status=read_payload('youtube-status',node=node)
-            if not status or not status.get('supported'):
-                print('Индивидуальные маршруты доступны на входной RU после проверки её правил.');continue
-            catalog=read_payload('users-catalog',node=node)
-            names={p['id']:p['title'] for p in (catalog or {}).get('profiles',[])} if isinstance(catalog,dict) else {}
-            modes={'ru':'выход с '+console.node_label(node),'relay':'передать следующей ноде','inherit':'по общему правилу'}
-            rows=status['cascades']
-            selected=select_items('YouTube · выбрать каскад',[{'id':r['id'],'label':names.get(r['profile_id'],r['id'])+' · '+('☁ настройки WARP' if r.get('warp_locked') else modes[r['override']])} for r in rows])
-            if selected is None:continue
-            row=next(r for r in rows if r['id']==selected)
-            if row.get('warp_locked'):
-                print('Здесь действует отдельное правило WARP. Откройте «Каскады» → нужный каскад → «Настроить WARP и резервы».')
-                continue
-            print('Сейчас: '+modes[row['override']]+' · по правилам: '+modes[row['effective']]+'.')
-            mode=select_items('Куда направлять YouTube только в этом каскаде',[
-                {'id':'inherit','label':'↩ Как в общем режиме'},
-                {'id':'ru','label':'Выход с '+console.node_label(node)},
-                {'id':'relay','label':'➡ Передать следующей ноде'}])
-            if mode is None:continue
-            params={'cascade':selected,'mode':mode}
-            plan=rpc('youtube-cascade-plan',params,node)
-            if plan and plan.get('ok'):rpc('youtube-cascade-set',params,node,True)
+        if c=='15':route_menu.create(ui,node)
+        elif c in ('16','1'):routing(ui,node,own=c=='16')
+        elif c=='17':routing_sources(ui,node)
+        elif c=='18':youtube_routes(node)
+        elif c=='8' and not node:bypass_menu()
+        elif c=='11' and not node:route_menu.client(ui)
+        elif c=='10':route_menu.explain(ui,node)
+
+
+def routing_sources(ui,node):
+    import route_menu,route_library
+    while True:
+        title('🗂 Адреса для правила · '+console.node_label(node))
+        menu('2. 🔎 Домен, IP, GeoSite или GeoIP\n12. 📋 Найти в журнале ноды\n13. 🗂 Мои категории сервисов\n14. 🌐 Найти сайт по названию\n0. Назад · M. Главное меню')
+        c=prompt()
+        if c=='0':return
+        if c=='2':route_menu.search(ui,node)
+        elif c=='13':route_library.categories(ui,node)
+        elif c in ('12','14'):
+            selected=route_library.activity(ui,node) if c=='12' else route_library.sites(ui)
+            if selected:route_menu.assign(ui,node,selected)
+
+
+def youtube_routes(node):
+    while True:
+        title('▶️ YouTube в каскадах · '+console.node_label(node))
+        print('Индивидуальный маршрут важнее общего.\nДля каскадов с отдельным правилом WARP откройте настройки этого каскада.')
+        menu('5. 🔎 Посмотреть настройки\n7. 🔗 Один каскад\n6. 🌍 Общий маршрут для остальных\n0. Назад · M. Главное меню')
+        c=prompt()
+        if c=='0':return
+        youtube_action(c,node)
+
+
+def youtube_action(c,node):
+    if c=='5':rpc('youtube-status',node=node)
+    elif c=='6':
+        status=read_payload('youtube-status',node=node)
+        if not status or not status.get('supported'):
+            print('Общий маршрут YouTube доступен только на российской входной ноде с подтверждёнными каскадами.')
+            return
+        if status.get('global_locked'):
+            print('Общее правило пересекается с WARP. Выберите «Один каскад».')
+            return
+        print('Более приоритетные правила WARP и отдельные настройки каскадов сохраняются.')
+        print('Входная нода · '+console.node_label(node)+'. Прямые подключения сохранят свой маршрут.')
+        mode=prompt('1 — выход с '+console.node_label(node)+' · 2 — передать следующей ноде · 0 — назад: ')
+        if mode not in ('1','2'):return
+        params={'mode':'ru' if mode=='1' else 'relay'}
+        result=rpc('youtube-plan',params,node)
+        if result and result.get('ok'):rpc('youtube-set',params,node,True)
+    elif c=='7':
+        status=read_payload('youtube-status',node=node)
+        if not status or not status.get('supported'):
+            print('Индивидуальные маршруты доступны на входной RU после проверки её правил.');return
+        catalog=read_payload('users-catalog',node=node)
+        names={p['id']:p['title'] for p in (catalog or {}).get('profiles',[])} if isinstance(catalog,dict) else {}
+        modes={'ru':'выход с '+console.node_label(node),'relay':'передать следующей ноде','inherit':'по общему правилу'}
+        rows=status['cascades']
+        from route_menu import profile_picker
+        selected=profile_picker(sys.modules[__name__],{r['id']:names.get(r['profile_id'],r['id'])+' · '+('☁ WARP' if r.get('warp_locked') else modes[r['override']]) for r in rows},'YouTube · выбрать каскад',False)
+        if selected is None:return
+        row=next(r for r in rows if r['id']==selected)
+        if row.get('warp_locked'):
+            print('Здесь действует отдельное правило WARP. Откройте «Каскады» → нужный каскад → «Настроить WARP и резервы».')
+            return
+        current=modes[row['override']]+' · итог по настройкам — '+modes[row['effective']]
+        mode=select_items('Куда направлять YouTube только в этом каскаде',[
+            {'id':'inherit','label':'↩ Как в общем режиме'},
+            {'id':'ru','label':'Выход с '+console.node_label(node)},
+            {'id':'relay','label':'➡ Передать следующей ноде'}],intro=names.get(row['profile_id'],selected)+'\nСейчас · '+current)
+        if mode is None:return
+        params={'cascade':selected,'mode':mode}
+        plan=rpc('youtube-cascade-plan',params,node)
+        if plan and plan.get('ok'):rpc('youtube-cascade-set',params,node,True)
 
 
 @menu_section
@@ -2094,7 +2110,7 @@ def main(dns_menu,xray_menu):
         if Path('/etc/dkbox2-mtproto/registry.json').is_file():actions.append(('✈ Telegram MTProto',mtproto_menu))
         actions.append(('📺 Lampac',lampac_menu))
         if Path('/etc/dkbox2-torrserver/registry.json').is_file():actions.append(('🎬 Отдельный TorrServer',standalone_ts_menu))
-        actions += [('☁ WARP',warp_menu),('🧭 Правила маршрутизации этой ноды',routing_menu),('🌐 DNS • состояние и проверки',dns_home_menu),('🛡️ DKBOX Guard',guard_menu),
+        actions += [('☁ WARP',warp_menu),('🧭 Маршруты и обход VPN',routing_menu),('🌐 DNS • состояние и проверки',dns_home_menu),('🛡️ DKBOX Guard',guard_menu),
             ('📊 Состояние и службы ноды',system_menu),('🩺 Проверить ноду',lambda:rpc('node-health')),
             ('💾 Резервные копии и восстановление',backup_menu),('🛠 Обслуживание служб',maintenance_menu),
             ('⬆ Обновление всего DKBOX',lambda:runtime_update_view(sys.modules[__name__])),

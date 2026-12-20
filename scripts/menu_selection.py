@@ -3,7 +3,7 @@
 Selection is an in-memory draft. Leaving a screen never submits it.
 """
 
-def select(ui, heading, items, multiple=False, selected=(), actions=None, intro=None):
+def select(ui, heading, items, multiple=False, selected=(), actions=None, intro=None, *, local_search=True):
     if not items and not actions:
         ui.print('Нет доступных записей для выбора.')
         return None
@@ -27,7 +27,7 @@ def select(ui, heading, items, multiple=False, selected=(), actions=None, intro=
         choices.extend(('action',key,label) for key,label in (actions or {}).items())
         if page+1<pages:choices.append(('next',None,'▶ Следующая страница'))
         if page:choices.append(('prev',None,'◀ Предыдущая страница'))
-        if len(items)>size or query:choices.append(('search',None,'🔎 Найти запись'))
+        if local_search and (len(items)>size or query):choices.append(('search',None,'🔎 Найти запись'))
         if query:choices.append(('reset',None,'↩ Показать все записи'))
         if multiple and selected:choices.append(('clear',None,'➖ Снять весь выбор'))
         for index,(_,_,label) in enumerate(choices,1):ui.menu(str(index)+'. '+label)
