@@ -2012,7 +2012,6 @@ def user_card_menu(identifier):
                 policy=dns.get('overrides',{}).get('owner' if owner else user['id'],dns.get('default'))
                 print('DNS: '+(('свои ноды' if policy['mode']=='own' else 'публичные источники')+' · '+' → '.join(policy['providers']) if policy else 'базовый режим подписки'))
             else:print('DNS: состояние не получено')
-            print('Лимиты: механизм контроля ещё не перенесён.')
         import user_services_menu
         for line in user_services_menu.summary(sys.modules[__name__],identifier):print(line)
         print('')
@@ -2031,12 +2030,26 @@ def user_card_menu(identifier):
         if not owner: menu('10. ⏸ Все услуги: приостановить или вернуть')
         if shared:menu('11. 🔗 Подписка '+shared.split('.')[0].capitalize()+' · показать ссылку')
         if (owner or user['profiles']) and not frozen:menu('12. 📱 Приложения в обход VPN')
+        if (owner or (user['profiles'] and user['enabled'])) and not frozen:menu('13. 📊 Лимиты, устройства и трафик')
+        if shared and not owner and not frozen:
+            menu('14. 🔐 Заменить ссылку и все VPN-ключи')
+            if user['enabled'] and user['profiles']:
+                menu('15. 🔢 ПИН для самостоятельной замены ключей')
         menu('0. Назад · M. Главное меню')
         c=prompt()
         if c=='0':return
         if c=='1':user_services_menu.access(sys.modules[__name__],user,shared=shared)
         elif c=='12' and (owner or user['profiles']) and not frozen:bypass_menu(user)
+        elif c=='13' and (owner or (user['profiles'] and user['enabled'])) and not frozen:
+            import usage_view
+            usage_view.menu(sys.modules[__name__],user)
         elif c=='11' and shared:show_shared_subscription(identifier,shared)
+        elif c=='14' and shared and not owner and not frozen:
+            import subscription_reissue
+            subscription_reissue.menu(sys.modules[__name__],user,shared)
+        elif c=='15' and shared and not owner and not frozen and user['enabled'] and user['profiles']:
+            import reissue_pin
+            reissue_pin.menu(sys.modules[__name__],user)
         elif c=='2':
             catalog=read_payload('users-catalog')
             if catalog is None:continue

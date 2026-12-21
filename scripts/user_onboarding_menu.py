@@ -119,24 +119,30 @@ def create(ui):
             expires=('9999-12-31T23:59:59+00:00' if duration=='unlimited' else (datetime.now(timezone.utc)+timedelta(days=int(duration))).isoformat())
         services=[{'kind':kind,'node':node,'expires':expires if kind=='lampac' else None}
                   for kind in wanted for node in selections[kind]]
+    limits=None
     if 'vpn' in kinds:
         catalog=ui.read_payload('users-catalog')
         if catalog is None:return
         profiles=assignment_menu.edit(ui,name,catalog['profiles'],[])
         if not profiles:return
+        import device_limits
+        limits=device_limits.editor(ui)
+        if limits is None:return
     spec={'id':provision.identifier(name),'name':name,'profiles':profiles,'services':services}
-    state=ui.console.waiting_call(lambda:provision.prepare(spec),'Проверяю план создания')
+    state=ui.console.waiting_call(lambda:provision.prepare(spec,limits) if limits and any(limits.values()) else provision.prepare(spec),'Проверяю план создания')
     confirmed=False
     try:
         ui.title('✅ Проверить и создать • '+name)
         ui.print('VPN: '+(str(len(profiles))+' подключений; включится после проверки' if profiles else 'не выдаётся'))
+        if limits:
+            for line in device_limits.summary(limits):ui.print(line)
         for index,service in enumerate(services):
             ui.print(('Lampac' if service['kind']=='lampac' else 'TorrServer')+' • '+ui.console.node_label(service['node']))
             if service['kind']=='torrserver':ui.print('  Логин: '+provision.service_account(state,index))
             if service['kind']=='lampac':ui.print('  Срок: '+('без ограничения' if service['expires'].startswith('9999') else service['expires'][:10]))
         if state['dns_nodes']:ui.print('DNS и правила подписки: действующая политика, личный ключ выдастся автоматически.')
         if services:ui.print('Личные коды и пароли будут созданы и привязаны автоматически. Сервисам потребуется короткий перезапуск.')
-        if profiles:ui.print('Применение VPN-доступа перезапустит Xray на главной ноде.')
+        if profiles:ui.print('VPN добавится без перезапуска Xray. Если вход не готов, создание остановится.')
         confirmed=ui.confirm_operation('Создать пользователя и выдать выбранное')
     finally:
         if not confirmed:provision.cancel(state['operation'])
@@ -152,7 +158,11 @@ def create(ui):
             ui.print('⚠ Нода не подтвердила восстановление. Операция сохранена; при следующем входе в создание будет доступна проверка. Новые доступы повторно не создаются.')
         return
     from user_services_menu import access
-    access(ui,{'id':spec['id'],'name':name,'enabled':bool(profiles),'profiles':profiles})
+    created={'id':spec['id'],'name':name,'enabled':bool(profiles),'profiles':profiles}
+    access(ui,created)
+    if profiles:
+        from reissue_pin import after_creation
+        after_creation(ui,created)
     ui.print('✅ '+name+': выбранные доступы созданы и проверены.')
     ui.prompt('Enter — открыть карточку пользователя: ')
     return spec['id']

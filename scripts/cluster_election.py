@@ -501,6 +501,10 @@ def step(c,p,boot,now):
         p.finish(done)
         return 'timers-restored'
     if frozen or marker.exists():return 'planned-transfer'
+    from device_limits import edit_marker,recover_edit
+    if edit_marker(c).exists() or edit_marker(c).is_symlink():
+        if log['vote'] or log.get('installing'):return 'limits-blocked'
+        return recover_edit(c,s)
     views=gather(c,s['members'],dict(op='status'))
     if node not in views:return 'local-unavailable'
     if log['vote'] and not p.pending() and retire_superseded_vote(c,s,views):
@@ -605,6 +609,8 @@ def healthy_round(c):
     if (frozen or not log.get('armed') or log['vote'] or log['missing']
             or log['holds'] or log.get('installing')):return False
     if (Path(c['database']).parent/'native-handover.pending').exists():return False
+    from device_limits import edit_marker
+    if edit_marker(c).exists() or edit_marker(c).is_symlink():return False
     owner=s['primary']
     if owner==c['node']:
         # Detect a returned former coordinator and orphaned remote holds.

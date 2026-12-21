@@ -27,6 +27,10 @@ def access(coordinator=False, exclusive=False):
         # A transfer may have left a pending marker just before we locked.
         # Only the exclusive recovery path can proceed in that situation.
         if not exclusive and (pending.exists() or pending.is_symlink()):raise ValueError('Перенос управления ещё не завершён; запись временно закрыта')
+        if coordinator and not exclusive:
+            from device_limits import edit_marker
+            if edit_marker(c).exists() or edit_marker(c).is_symlink():
+                raise ValueError('Идёт сверка прерванного изменения лимитов. Дождитесь подтверждения всех нод.')
         state=cluster_menu.local(c,'status')
         if not exclusive and state['frozen']:raise ValueError('Перенос главной роли: изменения приостановлены')
         if coordinator and state['state']['primary']!=c['node']:raise ValueError('Общие изменения выполняются через текущую главную ноду')

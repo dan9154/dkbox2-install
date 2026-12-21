@@ -163,9 +163,13 @@ def prepare_services(user,services):
         state={'operation':operation,'created':time.time(),'state':'prepared','spec':spec,'existing_user':existing,'dns_nodes':[],'steps':[],'service_accounts':logins}
         save(state);return state
 
-def prepare(spec):
+def prepare(spec,limits=None):
     with locked():
         if pending():raise ValueError('Сначала завершите восстановление предыдущего создания')
+        if limits:
+            import device_limits as dl
+            if not spec['profiles']:raise ValueError('VPN required')
+            dl.request(dl.settings(),'0'*64,limits['devices'],dl.network(limits,spec))
         dns=preflight(spec);operation=secrets.token_hex(16)
         logins={}
         for index,service in enumerate(spec['services']):
@@ -174,6 +178,7 @@ def prepare(spec):
                 logins[str(index)]=friendly_login(spec['name'],used)
         folder(operation).mkdir(mode=0o700)
         state={'operation':operation,'created':time.time(),'state':'prepared','spec':spec,'dns_nodes':dns,'steps':[],'service_accounts':logins}
+        if limits:state['limits']=limits
         save(state);return state
 
 def cancel(operation):
@@ -244,6 +249,12 @@ def apply(operation):
                 step(state,'assign','users-assign',{'id':spec['id'],'profiles':spec['profiles']})
                 if state['dns_nodes']:
                     step(state,'dns','subscriber-dns-issue',{'user':spec['id'],'nodes':state['dns_nodes']})
+                if state.get('limits'):
+                    from device_limits import provision_new
+                    def persist(plan):
+                        state['limit_transaction']=plan
+                        save(state)
+                    provision_new(spec,state['limits'],persist)
                 step(state,'enable','users-enable',{'id':spec['id']})
             verify(state);state['state']='committed';state['finished']=time.time();save(state)
             return state
@@ -324,6 +335,9 @@ def rollback(operation):
                         if linked:undo(state,'link-'+str(index),'user-services-unlink',{'user':spec['id'],'node':node,'kind':kind,'revision':current['revision']})
                     undo(state,'user','users-delete',{'id':spec['id']})
                 if any(u['id']==spec['id'] for u in read('users-list')):raise Uncertain('Удаление новой записи не подтверждено')
+            if state.get('limit_transaction'):
+                from device_limits import undo_new
+                undo_new(state['limit_transaction'])
             state['state']='rolled_back';state['finished']=time.time();save(state);return state
         except BaseException:
             state['state']='recovery_required';save(state);raise

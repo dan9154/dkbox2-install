@@ -1,0 +1,21 @@
+[Unit]
+Description=DKBOX concurrent IPv4 observations and account-scoped decisions
+After=dkbox-xray.service network-online.target
+ConditionPathExists=/etc/dkbox2/ip-seats.json
+
+[Service]
+User=root
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+UMask=0077
+Environment=PYTHONDONTWRITEBYTECODE=1
+RuntimeDirectory=dkbox2-ip-seats
+RuntimeDirectoryMode=0700
+ExecStart=/usr/bin/python3 /opt/dkbox2/scripts/ingress_seats.py run
+ExecStopPost=/usr/bin/python3 /opt/dkbox2/scripts/ingress_seats.py clear
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -91,15 +91,19 @@ def restore(identifier):
         raise RuntimeError('Damaged user backup; restoration refused')
     run('/usr/local/lib/dkbox-xray/xray','run','-test','-c',str(folder/'server.before'))
     # Keep the new record hidden while the previous credentials are restored.
+    if state.get('enrollment'):
+        from live_enrollment import sync
+        from live_rekey import LiveUsers
+        sync(LiveUsers(),state['enrollment'],reverse=True)
     tx.atomic(SERVER,original_server,SERVER.stat())
-    activate()
+    if not state.get('enrollment'):activate()
     if state['before']['registry'] is None:REGISTRY.unlink(missing_ok=True)
     else:registry_write(original_registry,state['group'])
     if snapshot()!=state['before']:raise RuntimeError('User rollback checksum mismatch')
     state['state']='rolled_back';tx.atomic(folder/'state.json',json.dumps(state).encode());return state
 
 
-def publish(old,new,configured,user_id,group,expected_server,transaction_id=None):
+def publish(old,new,configured,user_id,group,expected_server,transaction_id=None,*,enrollment=None):
     import fcntl
     if transaction_id is not None and (not isinstance(transaction_id,str) or not re.fullmatch('[a-f0-9]{32}',transaction_id)):raise ValueError('Invalid transaction ID')
     BASE.mkdir(parents=True,exist_ok=True,mode=0o700);tx.BASE.mkdir(parents=True,exist_ok=True,mode=0o700)
@@ -125,17 +129,27 @@ def publish(old,new,configured,user_id,group,expected_server,transaction_id=None
             if target['id'] in affected:target['enabled']=False
         hidden_data=json.dumps(hidden,ensure_ascii=False).encode()
         state={'state':'prepared','group':group,'before':before,'after':{'server':tx.digest(candidate),'registry':tx.digest(data)},'hidden':{'registry':tx.digest(hidden_data)}}
+        if enrollment:
+            from live_enrollment import sync
+            from live_rekey import LiveUsers
+            live=LiveUsers()
+            sync(live,enrollment,prepare=True)
+            state['enrollment']=enrollment
         tx.atomic(folder/'state.json',json.dumps(state).encode());unit='dkbox2-users-'+folder.name
         run('systemd-run','--unit='+unit,'--on-active=3m','/usr/bin/python3',str(Path(__file__).resolve()),folder.name)
         try:
-            registry_write(hidden_data,group);tx.atomic(SERVER,candidate,SERVER.stat());activate();registry_write(data,group)
+            registry_write(hidden_data,group)
+            if enrollment:sync(live,enrollment)
+            tx.atomic(SERVER,candidate,SERVER.stat())
+            if not enrollment:activate()
+            registry_write(data,group)
             if snapshot()!=state['after']:raise RuntimeError('User apply checksum mismatch')
             state['state']='committed';tx.atomic(folder/'state.json',json.dumps(state).encode())
             run('systemctl','stop',unit+'.timer')
         except BaseException:
             if state['state']!='committed':restore(folder.name)
             raise
-        return {'transaction':folder.name,'xray_restarted':True}
+        return {'transaction':folder.name,'xray_restarted':not bool(enrollment)}
 
 
 if __name__=='__main__':

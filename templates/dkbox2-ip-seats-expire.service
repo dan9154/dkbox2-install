@@ -1,0 +1,12 @@
+[Unit]
+Description=Remove expired DKBOX address decisions
+
+[Service]
+User=root
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+UMask=0077
+Environment=PYTHONDONTWRITEBYTECODE=1
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/dkbox2/scripts/ingress_seats.py expire

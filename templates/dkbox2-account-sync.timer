@@ -1,0 +1,11 @@
+[Unit]
+Description=DKBOX refresh account copies
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=5min
+RandomizedDelaySec=45s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

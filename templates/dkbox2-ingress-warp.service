@@ -1,0 +1,15 @@
+[Unit]
+Description=DKBOX WARP tests read verified Xray counters
+ConditionPathExists=/var/lib/dkbox2-ingress-observation/warp-tests.json
+ConditionPathExists=/var/lib/dkbox2-ingress-observation/ingress_recorder.py
+After=dkbox-warp-tests.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB /var/lib/dkbox2-ingress-observation/ingress_recorder.py --warp-tests
+UMask=0077
+Nice=15
+CPUWeight=10
+IOWeight=10
+NoNewPrivileges=yes
+TimeoutStartSec=30

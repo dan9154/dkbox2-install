@@ -1,0 +1,10 @@
+[Unit]
+Description=Guard the lifetime of DKBOX address decisions
+
+[Timer]
+OnActiveSec=15s
+OnUnitInactiveSec=15s
+AccuracySec=2s
+
+[Install]
+WantedBy=timers.target

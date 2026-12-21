@@ -1,3 +1,4 @@
+limit_req_zone $server_name zone=dkbox_reissue:64k rate=2r/s;
 # Base64 of the planet and a non-breaking space occupies two full triples.
 map $upstream_http_profile_title $dkbox_shared_title {
     default $upstream_http_profile_title;
@@ -82,6 +83,30 @@ server {
         proxy_read_timeout 30s;
         sub_filter_once off;
         sub_filter 'https://@@ORIGIN@@/sub/' 'https://@@SUBSCRIPTION_HOST@@/';
+    }
+    location = /_dkbox/key {
+        access_log off;
+        error_log /dev/null crit;
+        if ($request_method != POST) { return 405; }
+        if ($args != "") { return 400; }
+        if ($http_origin != "https://@@SUBSCRIPTION_HOST@@") { return 403; }
+        if ($http_sec_fetch_site != "same-origin") { return 403; }
+        if ($http_x_dkbox_action != "reissue") { return 403; }
+        if ($content_type != "application/json") { return 415; }
+        limit_req zone=dkbox_reissue burst=5 nodelay;
+        limit_req_status 429;
+        client_max_body_size 512;
+        client_body_buffer_size 1k;
+        client_body_timeout 5s;
+        proxy_pass_request_headers off;
+        proxy_set_header Origin $http_origin;
+        proxy_set_header Sec-Fetch-Site $http_sec_fetch_site;
+        proxy_set_header X-DKBOX-Action $http_x_dkbox_action;
+        proxy_set_header Content-Type $content_type;
+        proxy_connect_timeout 3s;
+        proxy_read_timeout 100s;
+        proxy_next_upstream off;
+        proxy_pass http://unix:/run/dkbox2-reissue.sock:/_dkbox/key;
     }
     location = /_dkbox/replica-health {
         proxy_pass http://127.0.0.1:2098;

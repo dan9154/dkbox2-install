@@ -14,8 +14,8 @@ from cluster_handover import Journal,resume,abort
 import cluster_native as native
 
 METHODS={'status','preflight','freeze','export_native','stage_native','decision','decide','adopt','apply_native','ready','activate','finish','cancel','resume_driver'}
-USER_METHODS={'user_inventory','user_prepare','user_apply','user_rollback','user_commit'}
-METHODS |= USER_METHODS
+USER_METHODS={'user_rekey_policy','user_inventory','user_prepare','user_apply','user_rollback','user_commit'}
+METHODS |= USER_METHODS | {'self_reissue'}
 
 
 def describe_error(error):
@@ -86,10 +86,14 @@ def dispatch(c,sender,request):
     if not isinstance(args,list) or not isinstance(kwargs,dict):raise ValueError('Invalid arguments')
     p=local_participant(c,sender);state=menu.local(c,'status')['state']
     if sender not in state['members']:raise ValueError('Unknown peer')
+    if method=='self_reissue':
+        from reissue_gateway import coordinate
+        if kwargs or len(args)!=2:raise ValueError('Invalid self-service request')
+        return coordinate(c,sender,*args)
     if method in USER_METHODS:
         from cluster_users import Entry
         from cluster_fence import access
-        if kwargs or len(args)!=({'user_inventory':0,'user_prepare':3}.get(method,2)):raise ValueError('Invalid user RPC arguments')
+        if kwargs or len(args)!=({'user_inventory':0,'user_prepare':3,'user_rekey_policy':4}.get(method,2)):raise ValueError('Invalid user RPC arguments')
         if method=='user_inventory':return Entry().user_inventory()
         with access():
             live=menu.local(c,'status')['state']
@@ -99,6 +103,9 @@ def dispatch(c,sender,request):
                 with tx(c) as (_,s,record,frozen,_bundle):
                     if frozen or record['vote'] or live!=s or not record['holds']:
                         raise ValueError('Не подтверждено право записи')
+            if method=='user_rekey_policy':
+                from subscription_reissue import peer
+                return peer(c,args[0],args[2],args[3])
             return getattr(Entry(),method)(*args)
     if method=='resume_driver':
         if kwargs or len(args)!=2 or not isinstance(args[0],str) or not re.fullmatch('[a-f0-9]{32}',args[0]) or type(args[1]) is not bool:raise ValueError('Invalid resume request')
@@ -180,6 +187,24 @@ def run(c,target=None,ident=None,cancel=False):
     except Exception as error:raise ValueError(describe_error(error)) from None
 
 
+def rekey_error(error):
+    # Return only fixed descriptions. Database paths and request values are private.
+    import sqlite3
+    if isinstance(error,sqlite3.Error):return 'Не удалось прочитать состояние реплики.'
+    if isinstance(error,subprocess.TimeoutExpired):return 'Истекло время проверки реплики.'
+    if isinstance(error,OSError):return 'Не удалось открыть файлы проверки.'
+    return {
+        'Не подтверждено право записи':'Нет действующей блокировки записи на этой ноде.',
+        'Stale user coordinator':'Изменился координатор или срок его полномочий.',
+        'Replica has not acknowledged the expected subscription':'Реплика ещё не подтвердила ссылку.',
+        'Registration policy changed':'Изменились ограничения подписок.',
+        'Different policy generation':'Различаются версии ограничений.',
+        'Conflicting rotation':'Обнаружено параллельное изменение ключей.',
+        'Операция кластера не выполнена; состояние не подтверждено':'Не удалось прочитать состояние кластера.',
+        'Есть выполняющаяся операция или открытый раздел управления; вернитесь в главное меню':'Нода занята другой операцией управления.',
+    }.get(str(error),'Нода не подтвердила замену ключей.')
+
+
 def serve(sender):
     raw=sys.stdin.buffer.read(200*1024*1024+1)
     if len(raw)>200*1024*1024:raise ValueError('Payload limit')
@@ -189,4 +214,8 @@ def serve(sender):
     except Exception as error:
         user_request=isinstance(request,dict) and request.get('method') in USER_METHODS
         reply={'error':'Операция пользователей не подтверждена; журнал и восстановление — пункт 10 управления схемой.' if user_request else describe_error(error)}
+        if isinstance(request,dict) and request.get('method')=='self_reissue':
+            reply={'error':'Не удалось проверить замену ключей.'}
+        if user_request and request.get('method')=='user_rekey_policy':
+            reply={'error':rekey_error(error)}
     print(json.dumps(reply))

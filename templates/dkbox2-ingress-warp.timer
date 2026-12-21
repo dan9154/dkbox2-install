@@ -1,0 +1,10 @@
+[Unit]
+Description=DKBOX WARP tests verified ingress sampling after boot
+
+[Timer]
+OnBootSec=130s
+OnUnitActiveSec=5min
+AccuracySec=3s
+
+[Install]
+WantedBy=timers.target

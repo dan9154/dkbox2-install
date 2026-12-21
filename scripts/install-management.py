@@ -108,6 +108,26 @@ def main():
             shutil.copyfile(ROOT/'templates'/name,Path('/etc/systemd/system')/name)
         subprocess.run(['systemctl','daemon-reload'],check=True)
         subprocess.run(['systemctl','enable','--now','dkbox2-torrserver-recovery.timer'],check=True)
+    for unit in ('dkbox2-account-sync','dkbox2-ingress-sample','dkbox2-ingress-warp','dkbox2-ingress-aux'):
+        for ext in ('.service','.timer'):
+            shutil.copyfile(ROOT/'templates'/(unit+ext),Path('/etc/systemd/system')/(unit+ext))
+    subprocess.run(['systemctl','daemon-reload'],check=True)
+    subprocess.run(['systemctl','enable','--now','dkbox2-account-sync.timer'],check=True)
+    if Path('/var/lib/dkbox2-ingress-observation/approved.json').is_file():
+        subprocess.run(['systemctl','enable','dkbox2-ingress-sample.timer'],check=True)
+        if Path('/var/lib/dkbox2-ingress-observation/warp-tests.json').is_file():
+            subprocess.run(['systemctl','enable','--now','dkbox2-ingress-warp.timer'],check=True)
+        if Path('/var/lib/dkbox2-ingress-observation/auxiliary.json').is_file():
+            subprocess.run(['systemctl','enable','--now','dkbox2-ingress-aux.timer'],check=True)
+    # Workers stay idle until a verified subscription policy and cluster exist.
+    for unit in ('dkbox2-ip-seats.service','dkbox2-ip-seats-expire.service','dkbox2-ip-seats-expire.timer'):
+        shutil.copyfile(ROOT/'templates'/unit,Path('/etc/systemd/system')/unit)
+    roster=target/'ip-seats.json'
+    if not roster.exists():
+        from device_limits import replace
+        replace(roster,'cluster')
+    subprocess.run(['systemctl','daemon-reload'],check=True)
+    subprocess.run(['systemctl','enable','--now','dkbox2-ip-seats-expire.timer','dkbox2-ip-seats.service'],check=True)
     subprocess.run(['/usr/bin/python3',str(ROOT/'scripts/install-background-budget.py'),'--apply'],check=True)
     subprocess.run(['/usr/bin/python3',str(ROOT/'scripts/install-runtime-updater.py')],check=True)
     print(json.dumps({'management':settings,'guardInstalled':result['installed'],'guardPolicy':'preserved; query dkbox-guard enforcement for actual state'}))

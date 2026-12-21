@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
-RELEASE_VERSION='0.1.4-rc.7'
+RELEASE_VERSION='0.1.4-rc.8'
 REPOSITORY='dan9154/dkbox2-install'
 VERIFIER_SHA256='ee14be396e7691abe0fb4430cc00f78a220efc8482f6ba55778308655e996938'
 VERIFY_ONLY=0

@@ -1,0 +1,15 @@
+[Unit]
+Description=DKBOX auxiliary read verified Xray counters
+ConditionPathExists=/var/lib/dkbox2-ingress-observation/auxiliary.json
+ConditionPathExists=/opt/dkbox2/scripts/ingress_aux.py
+After=dkbox-xray.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB /opt/dkbox2/scripts/ingress_aux.py
+UMask=0077
+Nice=15
+CPUWeight=10
+IOWeight=10
+NoNewPrivileges=yes
+TimeoutStartSec=30

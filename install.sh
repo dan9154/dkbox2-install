@@ -2,7 +2,7 @@
 set -euo pipefail
 umask 077
 
-RELEASE_VERSION='0.1.4-rc.7'
+RELEASE_VERSION='0.1.4-rc.8'
 REPOSITORY='dan9154/dkbox2-install'
 VERIFIER_SHA256='ee14be396e7691abe0fb4430cc00f78a220efc8482f6ba55778308655e996938'
 VERIFY_ONLY=0
@@ -62,7 +62,7 @@ done
 temp_dir=$(mktemp -d /var/tmp/dkbox2-download.XXXXXX)
 trap 'rm -rf -- "$temp_dir"' EXIT
 download() {
-  curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error \
+  curl --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --location --silent --show-error \
     --retry 3 --connect-timeout 15 --max-time 300 "$1" --output "$2"
 }
 base="https://github.com/${REPOSITORY}/releases/download/v${RELEASE_VERSION}"
@@ -85,6 +85,20 @@ result=stage(p/'dkbox2.tar.gz',p/'release.json',p/'release.sig',p/'release.pub',
 if result['version']!=sys.argv[2]:raise ValueError('Unexpected release version')
 print('Подпись и состав проверены: '+str(result['files'])+' файлов.')
 PY
+adapter=dkbox-cluster-linux-amd64
+if [[ -f "$temp_dir/tree/config/cluster-release.defaults.json" && "$(uname -m)" == x86_64 ]]; then
+  download "${base}/$adapter" "$temp_dir/$adapter"
+  python3 -I - "$temp_dir" "$adapter" <<'PY'
+import hashlib,json,pathlib,sys
+root=pathlib.Path(sys.argv[1])
+asset=root/sys.argv[2]
+expected=json.loads((root/'tree/config/cluster-release.defaults.json').read_bytes())
+if (asset.name!=expected['asset'] or asset.stat().st_size!=expected['size']
+        or hashlib.sha256(asset.read_bytes()).hexdigest()!=expected['sha256']):
+    raise SystemExit('Модуль подписок не совпадает с подписанным выпуском. Установка отменена.')
+print('Модуль подписок Linux amd64 проверен.')
+PY
+fi
 if [[ "$VERIFY_ONLY" == 1 ]]; then
   printf 'Проверка завершена. Установка и службы не изменялись.\n'
   exit 0
@@ -97,6 +111,9 @@ printf 'Нужно минимум 2 ГиБ RAM+swap и 4 ГиБ свободно
 # The installer runs independently of SSH. Keep its verified distribution after
 # this bootstrap's EXIT trap removes the download directory.
 install -d -m 0700 /var/lib/dkbox2/setup/distribution
+if [[ -f "$temp_dir/$adapter" ]]; then
+  install -m 0700 "$temp_dir/$adapter" "/var/lib/dkbox2/setup/distribution/$adapter"
+fi
 for artifact in dkbox2.tar.gz release.json release.sig; do
   install -m 0600 "$temp_dir/$artifact" "/var/lib/dkbox2/setup/distribution/$artifact"
 done

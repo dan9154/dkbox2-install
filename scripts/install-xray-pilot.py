@@ -39,6 +39,8 @@ def main():
         raise SystemExit('Existing pilot files: refuse overwrite')
     with socket.socket() as s:
         s.bind(('0.0.0.0', 443))
+    with socket.socket() as stats_socket:
+        stats_socket.bind(('127.0.0.1', 10095))
     target_host, port = a.target.rsplit(':', 1)
     if target_host != '127.0.0.1' or int(port) == 443:
         raise SystemExit('Mask target must be local 127.0.0.1 on a dedicated TLS port')
@@ -77,6 +79,12 @@ def main():
             'routing': {'domainStrategy': 'IPIfNonMatch', 'rules': [
                 {'type': 'field', 'ip': ['0.0.0.0/8','10.0.0.0/8','100.64.0.0/10','127.0.0.0/8','169.254.0.0/16','172.16.0.0/12','192.168.0.0/16','224.0.0.0/4','::1/128','fc00::/7','fe80::/10'], 'outboundTag': 'block'},
                 {'type': 'field', 'network': 'tcp', 'port': '25,465,587', 'outboundTag': 'block'}]}}
+        from ingress_meter import prepare
+        config = prepare(config)
+        # Fresh local endpoint only. Never change a running VPS from this path.
+        if config['api']['listen']!='127.0.0.1:10095':
+            raise ValueError('Expected local management listener')
+        config['api']['services'].extend(['HandlerService','RoutingService'])
         cfg = pathlib.Path(tmp)/'server.json'
         cfg.write_text(json.dumps(config, indent=2))
         run(str(candidate), 'run', '-test', '-config', str(cfg))
@@ -97,7 +105,10 @@ Wants=network-online.target nginx.service lampac.service
 DynamicUser=yes
 LoadCredential=server.json:/etc/dkbox-xray/server.json
 ExecStartPre=/usr/local/lib/dkbox-xray/xray run -test -config %d/server.json
-ExecStart=/usr/local/lib/dkbox-xray/xray run -config %d/server.json
+RuntimeDirectory=%N-pairs
+RuntimeDirectoryMode=0700
+ExecStartPre=/usr/bin/cp %d/server.json %t/%N-pairs/config.json
+ExecStart=/usr/local/lib/dkbox-xray/xray run -config %t/%N-pairs/config.json
 Restart=on-failure
 RestartSec=3
 AmbientCapabilities=CAP_NET_BIND_SERVICE

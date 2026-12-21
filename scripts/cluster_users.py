@@ -111,12 +111,20 @@ def drive(journal,ident,peers,read_registry,write_registry):
     state,plan=journal.read(ident)
     if set(peers)!=set(plan['nodes']):raise ValueError('Exact entry set required')
     if state in TERMINAL:return {'transaction':ident,'state':state,'entries':len(peers)}
+    def rotate(phase):
+        if 'rotation' in plan:
+            from subscription_reissue import advance
+            advance(ident,plan,phase)
     current=read_registry()
     if current not in (plan['before'],plan['after']):raise ValueError('Registry changed outside operation')
     try:
         if state=='preparing':
             for n,p in peers.items():p.user_prepare(ident,plan['epoch'],plan['nodes'][n])
             journal.state(ident,'applying');state='applying'
+        if state=='applying':
+            if current==plan['after']:
+                journal.state(ident,'committing');state='committing'
+            else:rotate('stage')
         if state=='applying':
             for p in peers.values():
                 if p.user_apply(ident,plan['epoch'])!='applied':raise ValueError('Entry did not confirm credentials')
@@ -133,10 +141,12 @@ def drive(journal,ident,peers,read_registry,write_registry):
         for p in peers.values():
             if p.user_rollback(ident,plan['epoch'])!='rolled_back':raise ValueError('Rollback not confirmed')
         if read_registry()!=plan['before']:raise ValueError('Rollback registry mismatch')
+        rotate('prior')
         journal.state(ident,'rolled_back')
         return {'transaction':ident,'state':'rolled_back','entries':len(peers)}
     if state=='committing':
         if read_registry()!=plan['after']:raise ValueError('Committed registry mismatch')
+        rotate('final')
         for p in peers.values():
             if p.user_commit(ident,plan['epoch'])!='committed':raise ValueError('Commit not confirmed')
         journal.state(ident,'committed')
@@ -144,7 +154,8 @@ def drive(journal,ident,peers,read_registry,write_registry):
 
 
 class Entry:
-    def __init__(self,root=Path('/'),validate=None,activate=None):
+    def __init__(self,root=Path('/'),validate=None,activate=None,live=None):
+        self.live=live
         self.root=Path(root);self.base=self.root/ENTRY.relative_to('/');self.server=self.root/'etc/dkbox-xray/server.json'
         self.validate=validate or self.check;self.activate=activate or self.restart
     def check(self,path):
@@ -169,7 +180,7 @@ class Entry:
         return {'node':node['node'],'address':node['address'],'protocol':1}
     def user_prepare(self,ident,epoch,request):
         token(ident)
-        if type(epoch) is not int or epoch<1 or set(request)!={'pairs','catalog'} or len(encoded(request))>4*1024*1024:raise ValueError('Invalid user plan')
+        if type(epoch) is not int or epoch<1 or set(request) not in ({'pairs','catalog'},{'pairs','catalog','online_only'}) or len(encoded(request))>4*1024*1024:raise ValueError('Invalid user plan')
         with self.lock():
             receipt=self.folder(ident)/'state.json'
             if receipt.exists():
@@ -189,6 +200,9 @@ class Entry:
             if catalog!=request['catalog'] and ({k:explicit_profile_address(v,node) for k,v in catalog.items()} !=
                 {k:explicit_profile_address(v,node) for k,v in request['catalog'].items()}):raise ValueError('Entry templates changed')
             address=self.user_inventory()['address'];before=self.server.read_bytes();configured=json.loads(before)
+            import live_enrollment
+            rekey=False
+            enrollment=None
             seen=set()
             for pair in request['pairs']:
                 if set(pair)!={'before','after'}:raise ValueError('Invalid user delta')
@@ -202,14 +216,37 @@ class Entry:
                     value['assignments']={k:v for k,v in value['assignments'].items() if k in catalog}
                     return value
                 old=local(a);new=local(b)
+                if request.get('online_only') and self.root!=Path('/') and self.live is None:
+                    raise ValueError('Isolated entry needs its own API')
+                if live_enrollment.toggle(old,new) and (self.root==Path('/') or self.live is not None):
+                    if len(request['pairs'])!=1:
+                        raise ValueError('One activation per entry transaction')
+                    enrollment=live_enrollment.operation(old,new,catalog)
                 if any(c['address']!=address or not c.get('cascade') for c in catalog.values()):raise ValueError('Not a local entry template')
+                if a and b and a['path']!=b['path'] and a['assignments']!=b['assignments']:
+                    if not old['assignments'] and not new['assignments']:continue
+                    rekey=True
+                    configured=registry.rekey_entry(configured,old,new,catalog)
+                    continue
                 if canonical_config(registry.candidate(configured,old,catalog,address))!=canonical_config(configured):raise ValueError('Existing user credentials differ from expected state')
                 configured=registry.candidate(configured,new,catalog,address)
+            if 'online_only' in request and (request['online_only'] is not True or not enrollment):
+                raise ValueError('Expected one online user change')
             data=before if json.loads(before)==configured else encoded(configured)
             folder=self.folder(ident);folder.mkdir(parents=True,exist_ok=True,mode=0o700)
             atomic(folder/'before.json',before);atomic(folder/'after.json',data);self.validate(folder/'after.json')
-            self.save(ident,{'epoch':epoch,'request':request,'before':sha(before),'after':sha(data),'state':'prepared'})
+            hot=rekey and (self.root==Path('/') or self.live is not None)
+            if hot:
+                self.online().sync(json.loads(before),configured,prepare=True)
+            if enrollment:
+                live_enrollment.sync(self.online(),enrollment,prepare=True)
+            self.save(ident,{'epoch':epoch,'request':request,'before':sha(before),'after':sha(data),'state':'prepared','hot':hot,'enrollment':enrollment})
             return 'prepared'
+    def online(self):
+        if self.live is None:
+            from live_rekey import LiveUsers
+            self.live=LiveUsers()
+        return self.live
     def transition(self,ident,epoch,action):
         with self.lock():
             if not (self.folder(ident)/'state.json').exists():
@@ -241,7 +278,18 @@ class Entry:
             s['state']='restoring' if action=='rollback' else 'applying';self.save(ident,s)
             if s['before']!=s['after']:
                 import native_transaction as tx
-                tx.atomic(self.server,data,self.server.stat());self.activate()
+                if s.get('enrollment'):
+                    from live_enrollment import sync
+                    sync(self.online(),s['enrollment'],reverse=action=='rollback')
+                    tx.atomic(self.server,data,self.server.stat())
+                elif s.get('hot'):
+                    source='after' if target=='before' else 'before'
+                    previous=(self.folder(ident)/(source+'.json')).read_bytes()
+                    if sha(previous)!=s[source]:raise ValueError('Damaged user backup/candidate')
+                    self.online().sync(json.loads(previous),json.loads(data))
+                    tx.atomic(self.server,data,self.server.stat())
+                else:
+                    tx.atomic(self.server,data,self.server.stat());self.activate()
             if sha(self.server.read_bytes())!=s[target]:raise ValueError('Entry verification failed')
             s['state']='rolled_back' if action=='rollback' else 'applied';self.save(ident,s);return s['state']
     def user_apply(self,ident,epoch):return self.transition(ident,epoch,'apply')
@@ -280,7 +328,7 @@ def peers_for(c,names):
     return {n:LocalProxy(c,c['node']) if n==c['node'] else Remote(c,n) for n in names}
 
 
-def publish(old,new,catalog,group,transaction_id=None):
+def publish(old,new,catalog,group,transaction_id=None,*,authorize=None):
     """Called with the canonical users lock held; no secondary registry writes."""
     from cluster_menu import settings,local
     from cluster_fence import access
@@ -288,6 +336,7 @@ def publish(old,new,catalog,group,transaction_id=None):
     with access(coordinator=True):
         c=settings();state=local(c,'status')['state'];journal=Journal(DB)
         if pending():raise ValueError('Сначала восстановите операцию пользователей в управлении схемой')
+        if authorize is not None:authorize()
         pairs,addresses=changes(old,new,catalog);nodes={};found=set()
         from cluster_election import selected_entries
         for name,p in peers_for(c,selected_entries(c,state,addresses)).items():
@@ -299,10 +348,25 @@ def publish(old,new,catalog,group,transaction_id=None):
             found.add(address)
             keys={k for pair in pairs for u in pair.values() if u for k in u['assignments'] if catalog[k]['address']==address}
             nodes[name]={'pairs':pairs,'catalog':{k:catalog[k] for k in keys}}
+            from live_enrollment import toggle
+            if len(pairs)==1 and toggle(pairs[0]['before'],pairs[0]['after']):
+                # Older entry agents must refuse rather than restart the shared core.
+                nodes[name]['online_only']=True
         if found!=addresses:raise ValueError('Assigned entry not registered')
         management_token=os.environ.get('DKBOX_USER_MANAGEMENT_TOKEN') or None
         if management_token and not re.fullmatch('[a-f0-9]{48}',management_token):raise ValueError('Invalid management receipt')
         plan={'epoch':state['epoch'],'before':old,'after':new,'nodes':nodes,'group':group,'management_token':management_token}
+        if any(a and b and a['path']!=b['path'] and a['assignments']!=b['assignments']
+               for a,b in ((p['before'],p['after']) for p in pairs)):
+            if len(pairs)!=1:raise ValueError('Rotate one subscription at a time')
+            from subscription_reissue import prepare,render,advance
+            import account_sync,app_bypass
+            rotation=prepare(pairs[0]['before'],pairs[0]['after'],account_sync.policy(),
+                             app_bypass.read_policy(REGISTRY.parent),state['members'])
+            rotation['entry']=render(rotation,new,previous=pairs[0]['before'])
+            plan['rotation']=rotation
+            transaction_id=transaction_id or uuid.uuid4().hex
+            advance(transaction_id,plan,'check')
         ident=journal.create(plan,transaction_id)
         result=drive(journal,ident,peers_for(c,nodes),read_registry,lambda value:registry_write(encoded(value),group))
         if result['state']!='committed':raise ValueError('Изменение пользователя отменено; прежние доступы восстановлены')

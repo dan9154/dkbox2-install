@@ -5,6 +5,9 @@ binaries, service source trees, private node configurations and personal data
 are not included in this source-only installer package. The license of a
 separate service is not replaced by the license of this installer.
 
+The separately downloaded Linux amd64 cluster adapter uses Go and the modules
+listed in `licenses/dkbox-cluster-linux-amd64.txt`, with their notices.
+
 The license copies below preserve upstream wording and copyright notices.
 `upstream-licenses.json` records their immutable Git blob IDs and SHA-256.
 These are repository license snapshots; release-specific source and bundled

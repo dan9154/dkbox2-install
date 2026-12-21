@@ -1,0 +1,10 @@
+[Unit]
+Description=DKBOX verified ingress sampling after boot
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=5min
+AccuracySec=3s
+
+[Install]
+WantedBy=timers.target

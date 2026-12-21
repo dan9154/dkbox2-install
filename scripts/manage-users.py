@@ -60,7 +60,10 @@ def apply(old, new, user_id, catalog, address, group):
         if profile_id not in catalog or catalog[profile_id]['address'] != address or not catalog[profile_id].get('cascade'):
             raise ValueError('Only existing local-entry cascades can be assigned')
     from user_transaction import publish
-    return publish(old,new,configured,user_id,group,previous)
+    import live_enrollment
+    prior=next((u for u in old['users'] if u['id']==user_id),None)
+    change=live_enrollment.operation(prior,target,catalog)
+    return publish(old,new,configured,user_id,group,previous,enrollment=change)
 
 
 

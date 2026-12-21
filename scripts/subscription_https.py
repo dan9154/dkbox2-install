@@ -129,6 +129,8 @@ def install(node,credential_file,expected,root=Path('/'),command=run,verify=prob
                      '-d',node['subscription_address'],'--non-interactive','--agree-tos','--register-unsafely-without-email'])
         certcheck(node['subscription_address'],command)
         state('publishing')
+        from reissue_install import provision
+        undo_gateway=provision(root,command)
         try:
             atomic(front,candidate);front.chmod(0o644)
             command(['nginx','-t']);command(['systemctl','reload','nginx'])
@@ -152,6 +154,7 @@ def install(node,credential_file,expected,root=Path('/'),command=run,verify=prob
             if before is None:front.unlink(missing_ok=True)
             else:atomic(front,before);front.chmod(0o644)
             command(['nginx','-t']);command(['systemctl','reload','nginx'])
+            undo_gateway()
             state('rolled_back')
             raise
 

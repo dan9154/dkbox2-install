@@ -19,11 +19,14 @@ GEO=Path('/var/lib/dkbox2/geo/current')
 from node_config import load_node
 NODE=load_node()
 TITLE=f"DKBOX 2.0 \u2022 {NODE['owner']}"
-COPY_SCRIPT='''for (const copyButton of document.querySelectorAll('[data-copy-value]')) {
+COPY_SCRIPT='''(()=>{const a=document.getElementById("rawline-import"),copy=document.getElementById("copy-page");if(a&&copy){const url=copy.dataset.copyValue;if(url&&url.startsWith("https://")){a.href="rawline://addsub/"+btoa(url);a.hidden=false;}}})();
+for (const copyButton of document.querySelectorAll('[data-copy-value]')) {
 copyButton.addEventListener('click', async () => {
   const status = document.getElementById(copyButton.dataset.copyStatus);
   copyButton.disabled = true;
   status.textContent = '';
+  const previous = copyButton.nextElementSibling;
+  if (previous && previous.classList.contains('fallback-url')) previous.remove();
   let copied = false;
   try {
     await navigator.clipboard.writeText(copyButton.dataset.copyValue);
@@ -41,13 +44,57 @@ copyButton.addEventListener('click', async () => {
   if (!copied) {
     const field = document.createElement('textarea');
     field.value = copyButton.dataset.copyValue;
+    field.readOnly = true;
+    field.setAttribute('aria-label','Адрес подписки');
     field.className = 'fallback-url';
     copyButton.after(field);
     field.focus(); field.select();
   }
   status.textContent = copied ? 'Ссылка скопирована' : 'Ссылка выделена ниже — нажмите «Копировать».';
   copyButton.disabled = false;
-});}'''
+});}
+const $=s=>document.querySelector(s);
+const paths={
+layers:'M12 3 2 8l10 5 10-5z M2 12l10 5 10-5 M2 16l10 5 10-5',
+arrow:'M6 18 18 6 M6 6h12v12',right:'M9 5l7 7-7 7',
+info:'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0 M12 11v5 M12 7.5v.1',
+copy:'M10 8h9q2 0 2 2v9q0 2-2 2h-9q-2 0-2-2v-9q0-2 2-2z M4 16q-1 0-1-2V5q0-2 2-2h9q2 0 2 2',
+download:'M12 3v12 M7 10l5 5 5-5 M4 16v3q0 2 2 2h12q2 0 2-2v-3',
+}
+const icon=(name,cls='')=>'<svg class="icon '+cls+'" viewBox="0 0 24 24" aria-hidden="true"><path d="'+paths[name]+'"/></svg>';
+document.querySelectorAll('[data-i]').forEach(e=>e.outerHTML=icon(e.dataset.i,e.className));
+function paint(){
+ const c=$('#sky'),w=c.clientWidth,h=c.clientHeight;if(!w||!h)return;
+ const ctx=c.getContext('2d'),d=2;if(!ctx)return;
+ c.width=w*d;c.height=h*d;ctx.scale(d,d);
+ const small=w<620,r=small?Math.min(w*.15,70):Math.min(w*.127,125),x=w-r*(small?1.12:1.55),y=small?55:h*.49;
+ let seed=79;const random=()=>((seed=seed*16807%2147483647)/2147483647);
+ function haze(x,y,rad,color){let g=ctx.createRadialGradient(x,y,0,x,y,rad);g.addColorStop(0,color);g.addColorStop(1,'#00000000');ctx.fillStyle=g;ctx.fillRect(0,0,w,h)}
+ ctx.fillStyle='#0c0d19';ctx.fillRect(0,0,w,h);haze(x,y,r*3.1,'#5241bc');haze(x-r*.95,y-r*.95,r*1.7,'#22578f');
+ for(let i=0;i<650;i++){
+ let sx=w*random(),sy=h*random();ctx.fillStyle='rgba(220,225,255,'+random()*.8*(sx/w)+')';ctx.fillRect(sx,sy,random()*1.7,1)}
+ ctx.save();ctx.translate(x,y);ctx.rotate(-.43);
+ function orbit(rx,ry,a,b,color,width){ctx.beginPath();ctx.ellipse(0,0,r*rx,r*ry,0,a,b);ctx.strokeStyle=color;ctx.lineWidth=width;ctx.stroke()}
+ for(let i=0;i<9;i++)orbit(1.7+i*.155,.36+i*.048,Math.PI,Math.PI*2,'rgba(188,190,255,'+(.35-i*.03)+')',.85)
+ ctx.save();ctx.beginPath();ctx.arc(0,0,r,0,Math.PI*2);ctx.clip();
+ let glow=ctx.createRadialGradient(.5*r,.77*r,0,.49*r,.75*r,1.9*r);
+ ;[[0,'#090a22'],[.49,'#15133e'],[.7,'#443388'],[.89,'#9273ff'],[.96,'#96c9ff'],[1,'#d5feff']].forEach(([t,s])=>glow.addColorStop(t,s))
+ ctx.fillStyle=glow;ctx.fillRect(-r,-r,2*r,2*r)
+ for(let i=0;i<65;i++){ctx.beginPath();ctx.ellipse(0,r*(i/26-1.6),r*1.4,r*.65,0,0,Math.PI);ctx.strokeStyle='rgba(182,185,255,'+(.05+random()*.17)+')';ctx.lineWidth=.65;ctx.stroke()}
+ for(let i=0;i<8000;i++){const a=random()*2*r-r,b=random()*2*r-r;ctx.fillStyle='rgba(230,225,255,'+random()*.19+')';ctx.fillRect(a,b,.8,.8)}
+ ctx.restore()
+ ctx.shadowColor='#9b8cff';ctx.shadowBlur=12;
+ for(let i=0;i<9;i++)orbit(1.7+i*.155,.36+i*.048,0,Math.PI,'rgba(190,177,255,'+(.61-i*.064)+')',.85)
+ orbit(1.94,.45,0,Math.PI,'#c7c3ff',1.45);orbit(1.83,.396,.7,2.7,'#eeeeff',.85)
+ for(let [a,b,size] of [[-1.34,.32,3.8],[.71,.42,2.8],[-1.28,-.72,1.7],[.52,-1.23,1.8],[-1.94,-.35,1.3]]){
+ ctx.beginPath();ctx.arc(r*a,r*b,size,0,Math.PI*2);ctx.fillStyle='#e3faff';ctx.fill()}
+ ctx.restore()
+ let fade=ctx.createLinearGradient(0,0,w,0);fade.addColorStop(0,'#0e0e1bee');fade.addColorStop(.4,'#0d0e1b92');fade.addColorStop(.74,'#0d0e1b00')
+ ctx.fillStyle=fade;ctx.fillRect(0,0,w,h)
+ if(small){let g=ctx.createLinearGradient(0,65,0,h);g.addColorStop(0,'#10102000');g.addColorStop(.17,'#101020a8');g.addColorStop(1,'#101020ef');ctx.fillStyle=g;ctx.fillRect(0,0,w,h)}
+}
+if(window.ResizeObserver)new ResizeObserver(paint).observe($('#sky'));
+else paint();'''
 COPY_SCRIPT_HASH=base64.b64encode(hashlib.sha256(COPY_SCRIPT.encode()).digest()).decode()
 
 
@@ -58,7 +105,7 @@ def browser_request(ua, accept, explicit_format=False, view=None, *, navigation=
     if view=='page' or navigation: return True
     # An embedded browser may append its host app's name (Incy/Rawline/Happ)
     # to a browser UA. Its HTML navigation still needs the human page.
-    machine_clients=('incy','happ','rawline','v2ray','nextgateway','clash','sing-box','hiddify',
+    machine_clients=('incy','happ','rawline','v2ray','nextgateway','ngpanel/','podkop','mihomo','nekobox','nekoray','v2raytun','karing','streisand','shadowrocket','clash','sing-box','hiddify',
                      'curl','wget','python-requests','go-http-client')
     known=any(client in ua.lower() for client in machine_clients)
     if browser_ua and 'text/html' in accept.lower() and not (explicit_format and known): return True
@@ -73,34 +120,72 @@ def import_page(title, path, count):
     name=html.escape(title.split(' • ',1)[-1])
     styles='''
 *{box-sizing:border-box}
-:root{color-scheme:dark}
-body{margin:0;background:#000;color:#fff;font:16px/1.48 system-ui,sans-serif;min-height:100svh;display:grid;place-items:center;padding:24px 14px}
-main{width:min(100%,520px);min-width:0}
-header,section{padding:24px}
-header{background:#000;border:1px solid #303030;border-radius:24px 24px 0 0}
-.brand,a,button,.row{display:flex;align-items:center;gap:12px}
-.brand{font-weight:750;letter-spacing:.1em;font-size:14px;color:#fff}
-.brand span{margin-left:auto;font-size:13px;font-weight:500;letter-spacing:0;color:#bbb}
-h1{font-size:clamp(24px,6vw,32px);line-height:1.18;margin:22px 0 12px;overflow-wrap:anywhere}
-.row{flex-wrap:wrap;font-size:14px;color:#ccc;gap:5px 16px}
-section{background:#000;border:1px solid #303030;border-top:0;border-radius:0 0 24px 24px}
-h2{font-size:18px;margin:0 0 4px}
-p,footer{margin:0;color:#bbb;font-size:14px}
-a,button{width:100%;margin-top:12px;padding:13px 15px;border-radius:14px;cursor:pointer;text-decoration:none;font:inherit;font-weight:650;color:#fff;border:1px solid #454545;background:#080808;text-align:left}
-a:first-of-type{--accent:#5edefd;--tint:#09202a;margin-top:18px}
-a:last-of-type{--accent:#c0a0ff;--tint:#1d132f}
-a{background:linear-gradient(105deg,var(--tint),#090909);border-color:color-mix(in srgb,var(--accent) 42%,#111)}
-a b{width:34px;height:34px;text-align:center;line-height:34px;border-radius:11px;background:var(--accent);color:#090909;font-weight:850;font-size:19px}
-a span{margin-left:auto;font-size:22px;color:var(--accent)}
-button{justify-content:center;color:#78efbc;border-color:#23523f;background:#061910}
-a:hover,button:hover{filter:brightness(1.25)}
-summary::marker{color:#78efbc}
-:focus-visible{outline:3px solid #facc78;outline-offset:3px}
-.status{display:block;color:#86efd1;text-align:center}
-.status:not(:empty){margin-top:8px}
-details{border-top:1px solid #303030;margin-top:18px;padding-top:14px}
-summary{cursor:pointer;font-weight:600;font-size:15px}
-details p{margin:12px 0}
+:root{--ink:#f5f6ff;--muted:#a0a5b7;--line:#23252f;--violet:#baacff;--aqua:#63e7de;--good:#58dfb3;--warning:#ffbe80;--bad:#ff929b;font:15px/1.45 "Segoe UI",system-ui,sans-serif;color:var(--ink);background:black;font-variant-numeric:tabular-nums}
+body,h1,h2,h3,p,dl,dd{margin:0}body{padding:0 14px 22px}
+button,input{color:inherit;font:inherit}button{border:0;cursor:pointer;background:none;padding:0;touch-action:manipulation;transition:filter .15s,background-color .15s;min-height:44px}
+button:disabled{opacity:.42;cursor:default}
+button:not(:disabled):hover{filter:brightness(1.14)}
+button:not(:disabled):active{transform:translateY(1px)}
+button:focus-visible,input:focus-visible,summary:focus-visible{outline:2px solid #b6a7ff;outline-offset:3px}
+svg{display:block;flex-shrink:0}.icon{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
+.row,.split,.brand,.iconbox,.btn,.tap,.tag,.switch,.action,.logo,.meta{display:flex;align-items:center}
+.row{gap:9px}.split{justify-content:space-between;gap:8px}.wrap{max-width:980px;margin:auto}
+header{height:74px;padding:0 3px}.brand{gap:9px;font-weight:800;letter-spacing:1.1px;font-size:19px}
+.logo{width:34px;height:34px;justify-content:center}
+.tag{color:#b4b6c4;font-size:12px;gap:6px;border:1px solid #292932;border-radius:20px;padding:4px 11px;background:#0e0e14}
+.tag b{color:var(--violet);font-weight:600}.hero{position:relative;isolation:isolate;overflow:hidden;padding:32px;border-radius:23px;background:#0c0d19;border:1px solid #2d2b46}
+#sky{position:absolute;inset:0;z-index:-1;width:100%;height:100%}
+.hero h1{font-size:38px;letter-spacing:-1.3px;font-weight:670;line-height:1.16;margin:9px 0}
+.active{color:var(--good);display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--good);box-shadow:0 0 11px #36ffbf99}
+.meta{gap:8px;color:#c3c4db;font-size:14px}.meta .icon{width:16px;height:16px}
+.actions{display:grid;grid-template-columns:1fr 1fr 1.24fr;gap:10px;margin-top:27px;max-width:645px}
+.btn{border-radius:13px;background:#21222e;font-weight:600;justify-content:center;gap:9px;min-height:50px;padding:9px 15px;border:1px solid #323340;font-size:15px}
+.btn.primary{background:#b4a1ff;color:#141123;border-color:#c3b4ff}
+.btn.mint{background:#7be6d6;color:#0c2221;border-color:#8ef0e1}
+.btn.copy{background:#191a2bea;backdrop-filter:blur(15px);border-color:#ffffff21}
+.btn b{font-size:16px;display:grid;place-items:center;width:22px;height:22px;color:#c8bcff;background:#1a1539;border-radius:7px}
+.btn.mint b{background:#103433;color:#8ef6e6}
+.btn .arrow{margin-left:auto;width:16px;opacity:.73}
+.hero .more{font-size:13px;gap:7px;color:#c7c6e0;display:inline-flex;align-items:center;margin-bottom:-13px;margin-top:3px}
+.more .icon,.link .icon{width:16px;height:16px}
+.grid{display:grid;grid-template-columns:1.08fr 1fr;gap:16px;margin-top:16px}
+.card{background:#0e0f14;border:1px solid var(--line);border-radius:21px;padding:22px;min-width:0}
+h2{font-size:19px;letter-spacing:-.4px;font-weight:650}h3{font-size:16px;font-weight:620}
+.dim,small{color:var(--muted);font-size:13px}small{display:block}.link{color:var(--violet);display:flex;align-items:center;gap:4px;font-size:13px;font-weight:600}
+@media(max-width:740px){
+body{padding:0 12px 18px}header{height:61px;padding:0 4px}.brand{font-size:17px}.logo{width:30px;height:30px}.tag{font-size:11.5px}
+.hero{padding:21px 17px 13px;border-radius:20px}.hero h1{font-size:31px;letter-spacing:-.9px;margin:5px 0 6px}.meta{font-size:12.5px;gap:5px}.meta button{gap:4px;text-shadow:0 1px 5px #000,0 1px 3px #000}.meta button svg{width:14px}.meta{color:#eeedfc}
+.actions{margin-top:19px;grid-template-columns:1fr 1fr;gap:9px}
+.btn{font-size:14px;min-height:47px;padding:9px 13px}.btn.copy{grid-column:1/-1}
+.hero .more{width:100%;justify-content:center;margin:3px 0 -8px;min-height:40px}
+}
+@media(max-width:360px){body{padding-inline:8px}.card,.hero{padding-inline:13px}.switch button{padding:0 7px}.meta{font-size:12px}.btn{padding-inline:9px}.action{gap:9px}.tag{padding:4px 8px}}
+.actions .btn{white-space:nowrap;gap:7px}.actions{max-width:706px}
+@media(max-width:930px){.actions .btn:not(.copy){font-size:14px;padding-inline:9px}}
+@media(max-width:740px){.actions .btn:not(.copy){font-size:13px}.actions .arrow{display:none}.meta{width:max-content}}
+@media(max-width:370px){.actions .btn:not(.copy) b{display:none}.meta{font-size:11.5px;gap:3px}.meta .icon{width:13px}}
+.install{margin-top:16px;padding:13px 22px 4px}
+.install .split{height:36px}.install .link{min-width:51px;justify-content:end}
+.apks,.stores{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.apks{margin-top:12px}
+.install a{font-size:14px;text-decoration:none;display:flex;align-items:center;justify-content:center;min-height:44px;font-weight:600;touch-action:manipulation}
+.install a:focus-visible{outline:2px solid #baacff;outline-offset:2px}
+.install a:hover{filter:brightness(1.2)}
+.apk{flex-direction:column;border-radius:13px;border:1px solid;gap:3px;padding:10px 0}
+.apk.lilac{background:#211c34;color:#c5b6ff;border-color:#393050}
+.apk.green{background:#122725;color:#81e8d9;border-color:#21413d}
+.apk.blue{background:#142236;color:#94c4ff;border-color:#243957}
+.apk span{display:flex;align-items:center;gap:6px}
+.apk .icon{width:16px;height:16px;stroke-width:2}
+.apk small{color:#c3c6d5;font-weight:400;font-size:12px}
+.stores{grid-template-columns:1fr 1fr;position:relative}
+.stores a{font-size:13px;color:#c5c6e2}
+.stores a:hover{text-decoration:underline}
+.stores:after{content:"";position:absolute;top:15px;left:50%;height:14px;border-left:1px solid #343646}
+@media(min-width:741px){.install{display:grid;align-items:center;grid-template-columns:1fr 1.65fr;gap:0 20px;padding:16px 21px}.install .apks{grid-row:1/4;grid-column:2;margin:0}.install .stores{display:flex;gap:16px}.install .stores:after{content:none}.install .stores a{min-height:38px}.apk{padding:16px 0}.apk small{font-size:13px}}
+@media(max-width:740px){.install{margin-top:12px;padding:11px 16px 2px}.apks{gap:7px}.install .dim{font-size:13px}}
+@media(max-width:360px){.install{padding-inline:11px}.install h2{font-size:16px}.apks{gap:5px}.apk span{gap:3px}.apk .icon{width:14px}.apk small{font-size:11.5px}.stores a{font-size:12px}}
 .slots,.slots-note{margin-top:16px;border-top:1px solid #303030;padding-top:14px}
 .slots dl{display:grid;grid-template-columns:repeat(3,1fr);margin:10px 0;gap:6px}
 .slots dl div{background:#121215;border-radius:12px;padding:10px;text-align:center}
@@ -109,50 +194,69 @@ details p{margin:12px 0}
 .slots dl div:last-child dd{color:#78efbc}
 .slots details{margin:10px 0;border:0;padding:0}
 .slots p{margin:6px 0 0}
-.downloads{border-top:1px solid #303030;margin:14px 0 0;padding-top:16px}
-.downloads h2{font-size:16px}
-.downloads nav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:10px 0}
-.downloads a{margin:0;padding:12px 4px;gap:4px;justify-content:center;font-size:14px;background:#111317;border-color:#393c42;color:var(--accent)}
-.downloads a span{margin:0;font-size:18px;line-height:1}
-.downloads p{font-size:13px}
-.downloads a.play{margin-top:10px;color:#78efbc;border-color:#23523f;background:#061910}
-.downloads a.releases{display:inline;padding:0;border:0;background:none;color:#bbaaff;font-size:13px;font-weight:500;text-decoration:underline}
-.downloads p+p{margin-top:6px}
-footer{text-align:center;padding:16px 8px 0;font-size:13px}
-.fallback-url{width:100%;min-height:90px;word-break:break-all;margin-top:10px}
-@media(max-width:440px){header,section{padding:18px}body{padding:14px 10px}.brand{gap:7px}.brand span{font-size:12px}}
+body{margin:0;background:#000;color-scheme:dark;padding-bottom:24px}header{background:#000;padding-inline:3px}section{background:#000;min-width:0}
+.hero h1{max-width:70%;overflow-wrap:anywhere}
+a.btn{text-decoration:none}a.btn:hover{filter:brightness(1.09)}
+.meta{flex-wrap:wrap;max-width:100%}.meta span{white-space:nowrap}
+a:focus-visible{outline:2px solid var(--violet);outline-offset:3px}
+summary{cursor:pointer;color:var(--violet);font-weight:550;padding:12px 0}
+details p{font-size:14px;color:#c5c6db;line-height:1.55;margin-bottom:10px}
+details button{color:var(--aqua);font-weight:600}
+details+details{border-top:1px solid var(--line)}
+.hero summary{color:#ddd9fc;font-size:14px}
+.help{margin-top:14px;padding-block:6px}
+.status{color:var(--good);display:block;text-align:center}
+.status:not(:empty){padding:9px 0}
+.fallback-url{width:100%;min-height:84px;word-break:break-all;grid-column:1/-1}
+footer{text-align:center;color:var(--muted);font-size:13px;padding:20px 4px 0}
+.slots,.slots-note{padding:18px;border:1px solid var(--line);border-radius:20px;background:#0e0f14}
+.slots dl div{background:#191a26;min-width:0}.slots dt{overflow-wrap:anywhere}
+.slots dd{color:var(--violet)}.slots summary{padding-bottom:2px}
+@media(max-width:740px){.hero summary{text-align:center}.hero h1{max-width:66%}.hero details{padding-top:2px}}
+.actions{grid-template-columns:repeat(3,minmax(0,1fr))}.actions .btn.copy{grid-column:1/-1}.btn.rawline{background:#83c1ff;border-color:#99cdff;color:#081d37}.btn.rawline b{background:#102e51;color:#b1d8ff}.btn.rawline[hidden]{display:none}@media(max-width:740px){.actions{grid-template-columns:repeat(2,minmax(0,1fr))}.btn.rawline{grid-column:1/-1}.btn.rawline .arrow{display:none}}
+@media(max-width:370px){.install h2{font-size:16px}.slots{padding:12px}.slots dt{font-size:12px}}
 '''
-    return f'''<!doctype html><html lang="ru"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer">
-<meta name="theme-color" content="#000000"><title>{html.escape(title)}</title><style>{styles}</style></head>
-<body><main><header><div class="brand"><svg aria-hidden="true" width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2"><circle cx="16" cy="16" r="10"/><ellipse cx="16" cy="16" rx="16" ry="5" transform="rotate(-32 16 16)"/><circle cx="26" cy="6" r="2" fill="currentColor"/></svg>DKBOX<span>Личная подписка</span></div>
-<h1>{name}</h1><div class="row"><span>Профилей · <strong>{int(count)}</strong></span><span>Обновляется раз в час*</span></div><p style="font-size:13px;margin-top:8px">* Если в приложении включено автообновление с этим интервалом.</p><!--dkbox-device-overview--></header>
-<section><h2>Добавить подписку</h2><p>Нажмите кнопку приложения или скопируйте эту же ссылку и вставьте её в раздел «Подписки».</p>
-<a href="incy://import/{safe}"><b aria-hidden="true">I</b>Добавить в Incy<span aria-hidden="true">↗</span></a>
-<a href="happ://add/{safe}"><b aria-hidden="true">H</b>Добавить в Happ<span aria-hidden="true">↗</span></a>
-<button id="copy-page" data-copy-value="{html.escape(base_url,quote=True)}" data-copy-status="page-copy-status" type="button"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="7" y="7" width="11" height="11" rx="2"/><path d="M4 13H3Q2 13 2 11V4Q2 2 4 2H11Q13 2 13 4V5"/></svg>Скопировать ссылку</button>
+    return f'''<!doctype html>
+<html lang="ru"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark"><meta name="theme-color" content="#000000">
+<meta name="referrer" content="no-referrer"><title>{html.escape(title)}</title>
+<style>{styles}</style></head>
+<body><main class="wrap">
+<header class="split"><div class="brand"><div class="logo"><svg viewBox="0 0 36 36" width="100%" aria-hidden="true"><defs><linearGradient id="lg" x2="1" y2="1"><stop stop-color="#87f3e7"/><stop offset=".6" stop-color="#a691ff"/><stop offset="1" stop-color="#f8a9ff"/></linearGradient></defs><g stroke="url(#lg)" fill="none" stroke-width="2.4" transform="rotate(-32 18 18)"><circle cx="18" cy="18" r="11.5"/><ellipse cx="18" cy="18" rx="18" ry="5.2"/></g><circle cx="28" cy="5" r="2.6" fill="#87f3e7"/></svg></div>DKBOX</div>
+<div class="tag">Моя подписка</div></header>
+<div id="dash">
+<section class="hero"><canvas id="sky" aria-hidden="true"></canvas>
+<div class="active"><span class="dot"></span>Подписка активна</div>
+<h1>{name}</h1>
+<div class="meta"><i data-i="layers"></i><span>Профилей · <strong>{int(count)}</strong></span><span>· Обновляется раз в час*</span></div>
+<div class="actions">
+<a class="btn primary" href="incy://import/{safe}"><b aria-hidden="true">I</b>Добавить в Incy<i class="arrow" data-i="arrow"></i></a>
+<a class="btn mint" href="happ://add/{safe}"><b aria-hidden="true">H</b>Добавить в Happ<i class="arrow" data-i="arrow"></i></a>
+<a class="btn rawline" id="rawline-import" hidden><b aria-hidden="true">R</b>Добавить в Rawline<i class="arrow" data-i="arrow"></i></a>
+<button class="btn copy" id="copy-page" data-copy-value="{safe}" data-copy-status="page-copy-status" type="button"><i data-i="copy"></i>Скопировать ссылку</button>
+</div>
 <small class="status" id="page-copy-status" role="status" aria-live="polite"></small>
-<div class="downloads"><h2>Установка на Android</h2>
-<a class="play" href="https://play.google.com/store/apps/details?id=llc.itdev.incy" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">Открыть Incy в Google Play<span aria-hidden="true">↗</span></a>
-<nav aria-label="Скачать APK с GitHub">
-<a href="https://github.com/INCY-DEV/incy-platforms/releases/download/latest/Incy.apk" rel="noopener noreferrer" referrerpolicy="no-referrer"><span aria-hidden="true">↓</span>Incy APK</a>
-<a href="https://github.com/ttrroyy/RawlineMobile/releases/download/rawline-1.2.6/RawlineMobile-1.2.6-universal.apk" rel="noopener noreferrer" referrerpolicy="no-referrer"><span aria-hidden="true">↓</span>Rawline APK</a>
-</nav><p>После загрузки APK с GitHub нажмите «Открыть» в браузере или уведомлении, затем «Установить».</p>
-<p>Rawline 1.2.6 · 473 МБ · <a class="releases" href="https://github.com/ttrroyy/RawlineMobile/releases/latest" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">Другие версии</a></p></div>
-<details><summary>NextGateway (NG)</summary>
-<p>Скопируйте ссылку и вставьте её в поле адреса подписки в NG. В заголовках укажите User-Agent <strong>v2rayNG</strong>. После добавления нажмите «Обновить», чтобы загрузить подключения.</p>
-<button id="copy-ng" data-copy-value="{html.escape(base_url,quote=True)}" data-copy-status="ng-status" type="button">Скопировать для NextGateway</button>
-<small class="status" id="ng-status" role="status" aria-live="polite"></small>
-<p>NG получит список подключений. Маршрутизацию настройте в самом шлюзе.</p></details>
-<details><summary>Другое приложение или ручной импорт</summary>
-<p>Если кнопка не открывает приложение, скопируйте адрес ниже. В разделе «Подписки» нажмите «+», вставьте адрес и обновите список.</p>
-<button id="copy-link" data-copy-value="{safe}" data-copy-status="copy-status" type="button">Скопировать адрес для импорта</button><small class="status" id="copy-status" role="status" aria-live="polite"></small>
-<p>Incy и Rawline получают правила и обход приложений. Happ получает правила маршрутизации. В v2rayNG правила нужно настроить отдельно.</p>
-</details><details><summary>Как обновлять подписку</summary>
-<p>Включите автообновление в приложении. Рекомендуемый интервал — один час. Чтобы получить изменения сразу, обновите подписку вручную.</p>
+<details><summary>Как добавить в другое приложение или роутер?</summary>
+<p>Нажмите «Скопировать ссылку». В приложении откройте «Подписки», нажмите «+» и вставьте ссылку.</p>
 </details></section>
+<section class="card install" aria-labelledby="install-title">
+<div class="split"><h2 class="row title" id="install-title"><i data-i="download"></i>Установить приложение</h2></div>
+<p class="dim">Android · Загрузка APK с GitHub</p>
+<div class="apks"><a class="apk lilac" href="https://github.com/INCY-DEV/incy-platforms/releases/download/latest/Incy.apk" rel="noopener noreferrer" referrerpolicy="no-referrer" aria-label="Скачать Incy APK, 65 МБ, GitHub"><span><i data-i="download"></i>Incy</span><small>APK · 65 МБ</small></a>
+<a class="apk green" href="https://github.com/Happ-proxy/happ-android/releases/latest/download/Happ.apk" rel="noopener noreferrer" referrerpolicy="no-referrer" aria-label="Скачать Happ APK, 70 МБ, GitHub"><span><i data-i="download"></i>Happ</span><small>APK · 70 МБ</small></a>
+<a class="apk blue" href="https://github.com/ttrroyy/RawlineMobile/releases/download/rawline-1.2.6/RawlineMobile-1.2.6-universal.apk" rel="noopener noreferrer" referrerpolicy="no-referrer" aria-label="Скачать Rawline APK, 473 МБ, GitHub"><span><i data-i="download"></i>Rawline</span><small>APK · 473 МБ</small></a></div>
+<div class="stores"><a href="https://play.google.com/store/apps/details?id=llc.itdev.incy" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">Incy · Google Play</a><a href="https://apps.apple.com/us/app/happ-proxy-utility/id6504287215" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">Happ · App Store</a></div>
+</section>
+<!--dkbox-device-overview-->
+<section class="card help">
+<details><summary>Как установить приложение</summary>
+<p>На Android выберите APK своего приложения и после загрузки нажмите «Открыть» в уведомлении браузера. Подтвердите установку и вернитесь к кнопкам импорта выше.</p>
+<p>На iPhone установите Happ из App Store. На Android после установки Rawline нажмите «Добавить в Rawline».</p></details>
+<details><summary>Как обновляется подписка</summary>
+<p>* Раз в час, если в приложении включено автообновление с этим интервалом. Для немедленного обновления нажмите ↻ рядом с подпиской.</p></details>
+</section></div>
 <footer>Ссылка даёт доступ к вашим подключениям.<br>Не пересылайте её другим людям.</footer></main><script>{COPY_SCRIPT}</script></body></html>'''.encode()
-
 
 def profile_title(c):
     return ('☁️ ' if c.get('warp_enabled') is True else '') + _profile_title(c)

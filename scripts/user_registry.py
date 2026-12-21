@@ -59,6 +59,102 @@ def edit(document,action,user_id,name=None):
     return validate(result)
 
 
+def reissue(document, user_id, catalog, *, owner):
+    """Build a private candidate only. Publishing the registry alone is unsafe."""
+    if not owner or user_id in ('owner', owner):
+        raise ValueError('Нельзя перевыпустить ключи владельца')
+    updated = edit(document, 'rotate-link', user_id)
+    user = next(u for u in updated['users'] if u['id'] == user_id)
+    if not user['enabled'] or not user['assignments']:
+        raise ValueError('Нужна активная подписка с назначенными профилями')
+    if any(u['path'] == user['path'] for u in document['users']):
+        raise ValueError('Ссылка не обновлена')
+    used = {value for u in document['users'] for value in u['assignments'].values()}
+    templates = {c['uuid'] for c in catalog.values()}
+    if used & templates:
+        raise ValueError('Обнаружено совпадение с ключом шаблона')
+    for profile in user['assignments']:
+        if profile not in catalog or not catalog[profile].get('cascade'):
+            raise ValueError('Профиль не поддерживает управляемую замену ключей')
+        value = str(uuid.uuid4())
+        if value in used or value in templates:
+            raise ValueError('Повтор ключа при перевыпуске')
+        user['assignments'][profile] = value
+    return validate(updated)
+
+
+def reissue_policy(policy, previous, replacement):
+    """Stage both rules before publishing. Retire the old one only after convergence."""
+    if not all(re.fullmatch(r'/sub/[0-9a-f]{64}', path) for path in (previous, replacement)):
+        raise ValueError('Некорректный адрес подписки')
+    old = hashlib.sha256(previous.encode()).hexdigest()
+    new = hashlib.sha256(replacement.encode()).hexdigest()
+    return reissue_digests(policy,old,new,secrets.token_hex(32))
+
+
+def reissue_digests(policy,old,new,subject):
+    if not all(re.fullmatch('[a-f0-9]{64}',k) for k in (old,new,subject)):
+        raise ValueError('Bad rotation identity')
+    result=copy.deepcopy(policy)
+    links=result['links']
+    if new in links or old not in links:
+        raise ValueError('Политика ссылки изменилась или недоступна')
+    rule = links.pop(old)
+    subjects = {r['subject'] for r in links.values()}
+    if rule['subject'] in subjects:
+        raise ValueError('Сначала проверьте дополнительные ссылки этой подписки')
+    if subject in subjects or subject == rule['subject']:
+        raise ValueError('Повтор идентификатора регистрации')
+    # A new device roster must never start a second traffic account.
+    # Preserve the original storage key even across multiple replacements.
+    uid = rule['subject']
+    account = rule.get('billing_subject', uid)
+    if not re.fullmatch('[0-9a-f]{64}', account) or any(
+            r.get('billing_subject', r['subject']) == account for r in links.values()):
+        raise ValueError('Не удалось однозначно определить счёт трафика')
+    links[new] = dict(rule, subject=subject, billing_subject=account)
+    staged = copy.deepcopy(result)
+    staged['links'][old] = rule
+    if result.get('registrar')=='@cluster':
+        if uid not in result['baseline'] or subject in result['baseline']:
+            raise ValueError('Не удалось сверить места подписки')
+        staged['baseline'][subject] = []
+        result['baseline'].pop(uid)
+        result['baseline'][subject] = []
+        result.get('app_bindings',{}).pop(uid,None)
+    return staged, result
+
+
+def rekey_entry(config, before, after, catalog):
+    """Only UUIDs may change. Keep non-template personal routes and client fields."""
+    old, new = before['assignments'], after['assignments']
+    if (not before['enabled'] or not old or old.keys() != new.keys()
+            or dict(before, path=after['path'], assignments=new) != after
+            or before['path'] == after['path']):
+        raise ValueError('Неполный перевыпуск доступа')
+    result = copy.deepcopy(config)
+    groups = [i.get('settings', {}).get('clients', []) for i in result['inbounds']]
+    clients = [c for group in groups for c in group]
+    ids = {c.get('id') for c in clients}
+    if set(new.values()) & ids or len(set(new.values())) != len(new):
+        raise ValueError('Повтор ключа подключения')
+    prefix = 'user-'+hashlib.sha256(before['id'].encode()).hexdigest()[:24]+'-'
+    managed = [c for c in clients if c.get('email', '').startswith(prefix)]
+    if len(managed) != len(old):
+        raise ValueError('Набор подключений изменился')
+    for profile, value in old.items():
+        email = prefix+hashlib.sha256(profile.encode()).hexdigest()[:16]+'@dkbox'
+        matches = [c for c in clients if c.get('id') == value]
+        if len(matches) != 1 or matches[0].get('email') != email:
+            raise ValueError('Исходный ключ подключения изменился')
+        template = catalog[profile]['uuid']
+        if not any(matches[0] in group and any(c.get('id') == template for c in group)
+                   for group in groups):
+            raise ValueError('Вход профиля изменился')
+        matches[0]['id'] = new[profile]
+    return result
+
+
 def resolve(document, path, catalog):
     validate(document)
     user = next((u for u in document['users'] if hmac.compare_digest(u['path'], path)), None)

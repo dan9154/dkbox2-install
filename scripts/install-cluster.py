@@ -15,10 +15,20 @@ import urllib.request
 from cluster_native import atomic
 
 ROOT=Path(__file__).resolve().parents[1]
+DISTRIBUTION=Path('/var/lib/dkbox2/setup/distribution')
 
 
 def load_plan(path):
     p=json.loads(Path(path).read_text())
+    if p.get('binary')=='@release':
+        import platform
+        if 'binary_sha256' in p or platform.system()!='Linux' or platform.machine()!='x86_64':
+            raise ValueError('Для модуля из выпуска нужен Linux amd64 без ручной контрольной суммы')
+        asset=json.loads((ROOT/'config/cluster-release.defaults.json').read_bytes())
+        if asset['asset']!='dkbox-cluster-linux-amd64':
+            raise ValueError('Unexpected cluster asset')
+        p['binary']=str(DISTRIBUTION/asset['asset'])
+        p['binary_sha256']=asset['sha256']
     if set(p)!={'version','node','binary','binary_sha256','snapshot','ssh_config','health_key','max_age_seconds','offline_policy'} or p['version']!=1:raise ValueError('Invalid cluster installation plan')
     if not re.fullmatch('[a-z][a-z0-9-]{0,20}',p['node']):raise ValueError('Invalid node')
     if not re.fullmatch('[a-f0-9]{64}',p['binary_sha256']):raise ValueError('Binary checksum required')
@@ -64,6 +74,9 @@ def load_plan(path):
 
 
 def files(plan):
+    executable=Path(plan['binary']).read_bytes()
+    if hashlib.sha256(executable).hexdigest()!=plan['binary_sha256']:
+        raise ValueError('Cluster binary changed after verification')
     node=plan['node'];binary='/opt/dkbox2/bin/dkbox-cluster';db='/var/lib/dkbox2/cluster/state.db'
     config={'node':node,'binary':binary,'database':db,'ssh_config':'/etc/dkbox2/cluster/ssh_config'}
     unit='''[Unit]
@@ -72,7 +85,7 @@ After=network-online.target
 [Service]
 User=root
 UMask=0077
-ExecStart={binary} -db {db} -node {node} -max-age {age}s -offline-policy {offline} -health-key-file /etc/dkbox2/cluster-health.key serve
+ExecStart={binary} -db {db} -node {node} -max-age {age}s -offline-policy {offline} -health-key-file /etc/dkbox2/cluster-health.key -device-group serve
 Restart=on-failure
 RestartSec=3
 NoNewPrivileges=true
@@ -85,7 +98,7 @@ WantedBy=multi-user.target
     return {'etc/dkbox2/cluster-console.json':json.dumps(config).encode(),'etc/systemd/system/dkbox2-subscription-replica.service':unit.encode(),
             'etc/dkbox2/cluster/ssh_config':Path(plan['ssh_config']).read_bytes(),
             'etc/dkbox2/cluster-health.key':Path(plan['health_key']).read_bytes(),
-            'opt/dkbox2/bin/dkbox-cluster':Path(plan['binary']).read_bytes()}
+            'opt/dkbox2/bin/dkbox-cluster':executable}
 
 
 def install(plan,snapshot,root=Path('/'),run=subprocess.run,health=None):
@@ -105,6 +118,12 @@ def install(plan,snapshot,root=Path('/'),run=subprocess.run,health=None):
         if saved!={'state':expected_state,'bundle':snapshot['bundle']}:
             raise ValueError('Unfinished database differs from prepared snapshot; preserve and inspect')
     payload=files(plan)
+    voters=sorted(snapshot['state']['members'])
+    if len(voters)>7:raise ValueError('Device group supports up to seven voters')
+    policy=dict(new_cluster=True,registrar='@cluster',ssh_config='/etc/dkbox2/cluster/ssh_config',
+                voters=voters,baseline={},links={})
+    payload['etc/dkbox2/device-group.json']=json.dumps(policy,sort_keys=True).encode()
+    payload['opt/dkbox2/bin/dkbox-device-adapter']=payload['opt/dkbox2/bin/dkbox-cluster']
     if node.get('subscription_website') is not None:
         from cover_website import render
         payload['var/www/dkbox2-subscription/index.html']=render(node['subscription_website'])
@@ -126,6 +145,8 @@ def install(plan,snapshot,root=Path('/'),run=subprocess.run,health=None):
             (root/name).parent.chmod(0o755)
             (root/name).chmod(0o644)
     binary=root/'opt/dkbox2/bin/dkbox-cluster';binary.chmod(0o755)
+    (root/'opt/dkbox2/bin/dkbox-device-adapter').chmod(0o755)
+    (root/'etc/dkbox2/device-group.json').chmod(0o600)
     if not resume:run([str(binary),'-db',str(db),'-node',plan['node'],'init'],input=json.dumps(snapshot),text=True,capture_output=True,check=True,timeout=60)
     expected=run([str(binary),'-db',str(db),'-node',plan['node'],'status'],text=True,capture_output=True,check=True,timeout=30)
     expected=json.loads(expected.stdout)['state']

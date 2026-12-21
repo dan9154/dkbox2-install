@@ -23,7 +23,9 @@ USERS=Path('/var/lib/dkbox2/users')
 UNITS=Path('/etc/systemd/system')
 LAMPAC_LOCK=Path('/run/dkbox2-lampac.lock')
 GUARD_STATE=Path('/var/lib/dkbox-guard')
-DATABASES=(Path('/var/lib/dkbox2/management/operations.sqlite'),Path('/var/lib/dkbox2/management/jobs.sqlite'))
+DATABASES=(Path('/var/lib/dkbox2/management/operations.sqlite'),Path('/var/lib/dkbox2/management/jobs.sqlite'),
+           Path('/var/lib/dkbox2-ingress-observation/observed.db'),
+           Path('/var/lib/dkbox2-ingress-observation/history.db'))
 SOURCES=('/etc/dkbox-xray','/etc/dkbox2','/etc/dkbox2-dns','/etc/nginx','/etc/letsencrypt',
          '/etc/dkbox-guard','/etc/fail2ban','/etc/ssh','/root/.ssh/authorized_keys',
          '/opt/dkbox2/config/node.json','/var/lib/dkbox2/users',

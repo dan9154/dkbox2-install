@@ -41,6 +41,9 @@ def candidate(config, nginx):
         nginx = nginx.replace(h2, h2 + '\n    listen 127.0.0.1:10087 http2 proxy_protocol;\n' + trust)
     # No URLs, DNS keys or subscription tokens in the address audit.
     nginx = 'log_format dkbox_source "$remote_addr $realip_remote_addr $proxy_protocol_addr $status";\n' + nginx
+    if 'StatsService' in c.get('api',{}).get('services',[]):
+        from ingress_ip import paired_config
+        c,nginx=paired_config(c,nginx)
     return c, nginx
 
 

@@ -14,6 +14,37 @@ from cluster_menu import settings, local
 def main(purpose,sender):
     if os.geteuid()!=0 or purpose not in ('replica','console','handover') or not re.fullmatch('[a-z][a-z0-9-]{0,20}',sender):raise ValueError('Denied')
     original=os.environ.get('SSH_ORIGINAL_COMMAND')
+    if purpose=='handover' and original=='handover-ip-seats':
+        from ingress_seats import serve
+        serve(sender)
+        return 0
+    if purpose=='handover' and original=='handover-device-limit':
+        from device_limits import serve
+        serve(sender)
+        return 0
+    if purpose=='handover' and original=='handover-device-vote':
+        from cluster_election import probe
+        c=settings()
+        state,_,frozen=probe(c)
+        if (frozen or state['primary']!=sender or sender==c['node']
+                or c['node'] not in state['members'] or sys.stdin.isatty() or sys.stdout.isatty()):
+            raise ValueError('Denied')
+        # Up to 128 seats, each with a browser digest and three app digests.
+        data=sys.stdin.buffer.read(98305)
+        if not data or len(data)>98304:raise ValueError('Invalid ballot')
+        result=subprocess.run(['/opt/dkbox2/bin/dkbox-device-adapter','-db',c['database'],
+                               '-node',c['node'],'-sender',sender,'device-vote'],
+                              input=data,capture_output=True,timeout=4,check=True)
+        if len(result.stdout)>98304:raise ValueError('Invalid response')
+        sys.stdout.buffer.write(result.stdout)
+        return 0
+    if purpose=='handover' and original=='handover-account-snapshot':
+        from account_sync import serve
+        from cluster_election import probe
+        c=settings()
+        state,_,frozen=probe(c)
+        serve(c,sender,dict(state=state,frozen=frozen))
+        return 0
     dns_vote=purpose=='handover' and original=='handover-dns-vote'
     orbit_info=purpose=='handover' and original in ('handover-orbit-info','handover-orbit-roster')
     recovery=purpose=='handover' and original=='handover-orbit-recovery'

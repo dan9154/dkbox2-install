@@ -14,6 +14,16 @@ import sys
 ROOT=Path(__file__).resolve().parents[1]
 
 
+def check_orbit_adapter(binary):
+    # Check before running any installation stages. A legacy binary can serve
+    # snapshots but cannot accept a subscriber's registration release.
+    raw=subprocess.check_output([binary,'capabilities'],timeout=8)
+    caps=json.loads(raw)
+    if not isinstance(caps,dict) or any(type(caps.get(k)) is not int or caps[k]!=1
+                                        for k in ('quorum_repair','subscription_actions')):
+        raise ValueError('Модуль кластера не поддерживает восстановление или управление местами на странице подписки. Обновите бинарный файл и его контрольную сумму в плане.')
+
+
 def acceptance_command(telegram=False,standalone_ts=False):
     return 'python3 /opt/dkbox2/scripts/accept-native-install.py accept --external-tested'+(' --telegram-tested' if telegram else '')+(' --torrserver-tested' if standalone_ts else '')
 
@@ -159,9 +169,7 @@ def main():
         if not json.loads((a.config or ROOT/'config/node.json').read_text()).get('subscription_address'):
             raise ValueError('Orbit requires cluster HTTPS without legacy failover')
         if a.apply:
-            caps=subprocess.check_output([cluster['binary'],'capabilities'],timeout=8)
-            if json.loads(caps).get('quorum_repair')!=1:
-                raise ValueError('Устаревший модуль кластера. Обновите бинарный файл и его контрольную сумму в плане.')
+            check_orbit_adapter(cluster['binary'])
         if cluster['offline_policy']!='last-accepted' or cluster['max_age_seconds']!=3600:
             raise ValueError('Для Orbit в плане кластера выберите last-accepted и срок свежести 3600 секунд')
         if not 2<=len(snapshot['state']['members'])<=7:
