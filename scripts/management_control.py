@@ -17,7 +17,10 @@ import time
 
 ROOT=Path('/opt/dkbox2/scripts')
 DB=Path('/var/lib/dkbox2/management/operations.sqlite')
-SERVICES=('dkbox-xray','dkbox2-dns','lampac','nginx','dkbox2-subscription','dkbox-guard-collect','dkbox-guard-enforce','dkbox2-mtproto','dkbox2-torrserver','dkbox2-torrserver-guard')
+SERVICES=('dkbox-xray','dkbox2-dns','lampac','nginx','dkbox2-subscription',
+          'dkbox-guard-firewall','dkbox-guard-collect','dkbox-guard-collect.timer',
+          'dkbox-guard-audit.timer','dkbox-guard-update.timer','dkbox2-guard-dns-observer.timer',
+          'dkbox2-media-guard','fail2ban','dkbox2-mtproto','dkbox2-torrserver','dkbox2-torrserver-guard')
 
 
 def command(action, params):
@@ -648,7 +651,8 @@ def command(action, params):
     if action=='routing-diagnose':
         from route_diagnostic import validate
         validate(params)
-        return ['python3',str(ROOT/'manage-routing.py'),'diagnose','--search='+json.dumps(params)],False
+        # Keep the read-only inspector and its parser from the same package.
+        return ['python3',str(Path(__file__).resolve().with_name('manage-routing.py')),'diagnose','--search='+json.dumps(params)],False
     if action=='routing-observed':
         from route_activity import command as observations
         return observations(params)

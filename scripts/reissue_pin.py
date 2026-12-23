@@ -201,18 +201,25 @@ def menu(ui, user):
     try:
         link = selected(user)
         enabled = configure(user, link, 'status')
-        ui.title('🔢 ПИН для замены ключей · ' + user['name'])
-        ui.print('ПИН выдан.' if enabled else 'ПИН ещё не выдавался.')
-        ui.print('ПИН нужен только для замены ссылки и ключей на странице подписки.')
-        ui.print('Выдача ПИН не меняет подключения. Старый ПИН и ожидающее подтверждение перестанут действовать.')
-        ui.print('После каждых пяти ошибок ввод приостанавливается сначала на 15 минут, затем на час, дальше на сутки. Интернет продолжит работать.')
-        ui.print('1. ' + ('Выдать новый ПИН' if enabled else 'Выдать ПИН'))
+        ui.title('🔢 ПИН · ' + user['name'])
+        ui.print('✅ ПИН выдан. Посмотреть его повторно нельзя.' if enabled else '⚪ Действующего ПИН нет.')
+        ui.print('С этим кодом пользователь может заменить ссылку и ключи на странице подписки.')
+        ui.menu('1. 🔑 ' + ('Выдать новый ПИН' if enabled else 'Выдать ПИН'))
         if enabled:
-            ui.print('2. Отключить самостоятельную замену')
-        choice = ui.prompt('Пункт · Enter или 0 — назад ').strip()
+            ui.menu('2. Отключить замену ключей по ПИН')
+        ui.menu('0. Назад')
+        choice = ui.prompt().strip()
         if choice not in (('1', '2') if enabled else ('1',)):
             return
-        if ui.prompt('1 — подтвердить · Enter — отменить ').strip() != '1':
+        ui.title(('🔑 Выдача ПИН' if choice=='1' else '⏸ Отключение ПИН')+' · '+user['name'])
+        if enabled:ui.print('⚠ Прежний ПИН и незавершённое подтверждение перестанут действовать.')
+        if choice=='1':
+            ui.print('Новый код из четырёх цифр появится один раз. Передайте его отдельно от ссылки.')
+        else:
+            ui.print('Пользователь не сможет сам заменить ключи до выдачи нового ПИН.')
+        ui.print('Ссылка и действующие VPN-подключения сохранятся.')
+        action='Выдать новый ПИН' if choice=='1' else 'Отключить ПИН'
+        if ui.prompt('1 — '+action+' · Enter — отменить ').strip() != '1':
             return
         pin = configure(user, link, 'generate' if choice == '1' else 'disable')
         if pin:

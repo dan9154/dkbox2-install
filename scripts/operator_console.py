@@ -8,17 +8,382 @@ import sys
 import unicodedata
 import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from contextlib import contextmanager
+from itertools import chain
 
 _output=False
 _started=False
 
+# The SSH console can also run under a pipe (automation / accessible mode).
+# Decide before drawing, never replay a choice after a terminal error.
+_context=[]
+
+
+def cursor_enabled():
+    return (os.name=='posix' and interactive() and os.getenv('TERM','dumb') not in ('','unknown','dumb')
+            and os.getenv('DKBOX_MENU_MODE')!='numbers' and os.getenv('DKBOX_ASCII')!='1'
+            and os.isatty(0) and os.isatty(1))
+
+
+def _keys(fd):
+    import codecs,select
+    decoder=codecs.getincrementaldecoder('utf8')('replace')
+    special={b'A':'up',b'B':'down',b'H':'home',b'F':'end',b'5~':'pgup',b'6~':'pgdn',
+             b'1~':'home',b'4~':'end',b'C':'pgdn',b'D':'pgup'}
+    while True:
+        if not select.select([fd],[],[],.4)[0]:
+            yield 'tick'
+            continue
+        ch=os.read(fd,1)
+        if not ch:raise EOFError
+        if ch==b'\x1b':
+            if not select.select([fd],[],[],.12)[0]:
+                yield 'esc'
+                continue
+            if os.read(fd,1) not in (b'[',b'O'):continue
+            seq=b''
+            while len(seq)<16 and select.select([fd],[],[],.12)[0]:
+                x=os.read(fd,1)
+                if not x:raise EOFError
+                seq+=x
+                if b'@'<=x<=b'~':break
+            if seq in special:yield special[seq]
+            continue
+        for char in decoder.decode(ch):
+            yield {'\r':'enter','\n':'enter','\t':'down','\x7f':'erase','\b':'erase',
+                   '\x04':'esc'}.get(char,char)
+
+
+def _screen_lines(text,width):
+    # A URL in a menu must not wrap onto the next option or the footer.
+    for line in str(text).splitlines():
+        for part in wrap(clean_label(line),width):
+            while cells(part)>width:
+                n=width
+                while cells(part[:n])>width:n-=1
+                yield part[:n]
+                part=part[n:]
+            yield part
+
+
+@contextmanager
+def terminal_keys(inline=False):
+    import termios,tty
+    fd=sys.stdin.fileno()
+    before=termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd,termios.TCSANOW)
+        # Secret Lampac codes are printed directly to the terminal by a
+        # separate process. Keep them above an inline selector, never read them.
+        sys.stdout.write(('\n\n\033[2A' if inline else '\033[?1049h')+'\033[?25l')
+        yield _keys(fd)
+    finally:
+        termios.tcsetattr(fd,termios.TCSADRAIN,before)
+        sys.stdout.write('\033[0m\033[?25h'+('\033[J' if inline else '\033[?1049l'))
+        sys.stdout.flush()
+
+
+def cursor(title, items, info=None, *, cancel='Назад', initial=None, shortcuts=(), refresh=None,
+           search=True, inline=False, summary=None):
+    """Select a display key without dispatching it. Zero is always cancel."""
+    with terminal_keys(inline) as keys:
+        return _pick(title,items,'\n'.join(_context) if info is None else info,cancel,
+                     initial,shortcuts,refresh,search,keys,inline,summary)
+
+
+def read_screen(title,text):
+    """Scrollable details. No temporary file or external pager."""
+    with terminal_keys() as keys:
+        return _read_screen(title,text,keys)
+
+
+def _read_screen(title,text,keys,reloadable=False):
+    size=None
+    offset=0
+    for key in chain(('init',),keys):
+        if key in ('enter','esc','0','q','Q'):return '0'
+        if key.upper() in ('M','М'):return 'M'
+        if reloadable and key.upper() in ('R','К'):return 'R'
+        new=shutil.get_terminal_size((48,24))
+        if new!=size:
+            size=new
+            width=max(10,min(88,size.columns-4))
+            titles=list(_screen_lines(title,width))[:max(1,min(3,size.lines-9))]
+            height=max(1,size.lines-5-len(titles))
+            rows=list(_screen_lines(text,width)) or ['Нет данных']
+        elif key=='tick':continue
+        last=max(0,len(rows)-height)
+        if key=='home':offset=0
+        elif key=='end':offset=last
+        else:offset+=dict(up=-1,down=1,pgup=-height,pgdn=height).get(key,0)
+        offset=max(0,min(last,offset))
+        count=f'{offset+1}–{min(offset+height,len(rows))} / {len(rows)}'
+        lines=[paint(KEY,'DKBOX 2.0  /  '+count),*(paint(TITLE,t) for t in titles),paint('0;36','─'*width)]
+        lines.extend(paint(status_code(line) or TEXT,line) for line in rows[offset:offset+height])
+        lines.extend(['']*(height+2+len(titles)-len(lines)))
+        lines.extend([paint(WARNING,('↑↓ · ←→  ' if last else '')+'R Обновить') if reloadable else paint(WARNING,'↑↓ Строки · ←→ Страницы') if last else '',
+                      paint(WARNING,'Enter/Esc Назад · M Главное')])
+        sys.stdout.write('\033[H'+''.join('\033[2K '+s+'\r\n' for s in lines)+'\033[J')
+        sys.stdout.flush()
+    raise EOFError
+
+
+def _pick(title,items,info,cancel,initial,shortcuts,refresh,search,keys,inline=False,summary=None):
+    keys=iter(keys)
+    items=[(k,clean_label(v)) for k,v in items]
+    index=next((i for i,(k,_) in enumerate(items) if k==initial),len(items) if initial=='0' else 0)
+    query=digits=''
+    editing=False
+    due=time.monotonic()+300
+    offset=0
+    size=None
+    layout=None
+    redraw=True
+    for key in chain(('init',),keys):
+        if refresh and time.monotonic()>=due:
+            info=refresh()
+            due=time.monotonic()+300
+            redraw=True
+        new=shutil.get_terminal_size((48,24))
+        if new!=size:
+            size=new
+            width=max(10,min(88,size.columns-4))
+            titles=list(_screen_lines(title,width))[:max(1,min(3,size.lines-9))]
+            height=max(1,size.lines-5-len(titles))
+            redraw=True
+        if key=='tick' and not redraw:continue
+        scroll_info=False
+        if key=='esc':
+            if editing or query or digits:
+                query=digits=''
+                editing=False
+                index=0
+            else:return '0'
+        elif key=='erase':
+            if digits:digits=digits[:-1]
+            elif editing:query=query[:-1];index=0
+        elif key=='enter':
+            if editing:
+                editing=False
+                if matches:return choices[index][0]
+            elif digits:
+                if any(k==digits for k,_ in choices):return digits
+                digits=''
+            elif first>=offset+height:
+                offset=first
+            else:
+                return choices[index][0]
+        elif key in ('up','down','pgup','pgdn','home','end'):
+            editing=False
+            digits=''
+            if key=='up' and index==0 and offset>0:
+                offset=max(0,offset-height);scroll_info=True
+            elif key=='down' and first>=offset+height:
+                offset=min(first,offset+height);scroll_info=True
+            elif key=='home':index=offset=0
+            elif key=='end':index=len(choices)-1
+            elif key in ('up','down'):index=(index+(1 if key=='down' else -1))%len(choices)
+            else:
+                direction=-1 if key=='pgup' else 1
+                index=max(0,min(len(choices)-1,index+direction*max(1,height//2)))
+        elif editing:
+            if len(key)==1 and key.isprintable() and len(query)<64:query+=key;index=0
+        elif key in '0123456789' and len(key)==1:
+            if not digits and key=='0':index=len(choices)-1
+            digits=(digits+key)[:6]
+            index=next((i for i,(k,_) in enumerate(choices) if k==digits),index)
+        elif key.upper() in ('M','М'):return 'M'
+        elif summary and key.upper() in ('S','Ы','С'):
+            while True:
+                sys.stdout.write('\033[H\033[J'+paint(KEY,'⏳ Загружаю сводку…'))
+                sys.stdout.flush()
+                result=_read_screen('📊 Сводка · '+title,summary(),keys,reloadable=True)
+                if result=='M':return 'M'
+                if result!='R':break
+            digits=''
+        elif key.upper() in shortcuts:return key.upper()
+        elif key in ('ф','Ф') and 'A' in shortcuts:return 'A'
+        elif search and (key=='/' or (len(key)==1 and key.isalpha())):
+            editing=True
+            query='' if key=='/' else key
+            digits=''
+            index=0
+        # Reflow only when the contents or terminal width change.
+        signature=(query,width,info)
+        if layout!=signature:
+            matches=[(k,v) for k,v in items if match_words(query,v)] if query else items
+            choices=matches+[('0','← '+cancel)]
+            rows=[];positions=[]
+            if not query:
+                rows.extend((line,status_code(line) or TEXT) for line in _screen_lines(info,width))
+            elif not matches:rows.append(('Ничего не найдено',WARNING))
+            for k,label in choices:
+                start=len(rows)
+                prefix='  '+k+'. '
+                color=menu_code(label)
+                if color==TEXT:color='1;92'
+                for j,line in enumerate(_screen_lines(menu_label(label).removeprefix('› '),max(5,width-len(prefix)))):
+                    rows.append(((prefix if not j else ' '*len(prefix))+line,color))
+                positions.append((start,len(rows)))
+            layout=signature
+        index=min(index,len(choices)-1)
+        first,last=positions[index]
+        if not scroll_info:
+            offset=min(first,max(offset,last-height))
+        offset=max(0,min(offset,len(rows)-height))
+        def style(code,text):
+            if code=='0;30;46':
+                text+=max(0,width-cells(text))*' '
+                if 'NO_COLOR' in os.environ:return '\033[7m'+text+'\033[0m'
+            return paint(code,text)
+        bar=f'{index+1}/{len(choices)}'
+        if offset:bar+=' ↑'
+        if offset+height<len(rows):bar+=' ↓'
+        if first>=offset+height:bar='↓ к командам'
+        legend='↑↓ Выбор · Enter · Esc '+cancel
+        hints='M Главное'+(' · / Поиск' if search else '')+(' · S Сводка' if 'S' in shortcuts else '')+(' · R Обновить' if 'R' in shortcuts else '')
+        if cells(hints)>width:
+            hints='M Дом'+(' · S Сводка' if summary else '')+(' · R' if 'R' in shortcuts else '')+(' · / Поиск' if search else '')
+        if digits:hints='Номер '+digits+(' · Enter' if choices[index][0]==digits else ' · нет такого пункта')
+        if not digits and (query or editing):hints=('Поиск ' if editing else 'Найдено '+str(len(matches))+' · ')+query+' · Esc сброс'
+        lines=[paint(KEY,'DKBOX 2.0  /  '+bar),*(paint(TITLE,t) for t in titles),paint('0;36','─'*width)]
+        def row_at(i):
+            line,code=rows[i]
+            if i==first:line='›'+line[1:]
+            return style('0;30;46' if first<=i<last else code,line)
+        lines.extend(row_at(i) for i in range(offset,min(len(rows),offset+height)))
+        lines.extend(['']*(height+2+len(titles)-len(lines)))
+        lines.extend(paint(WARNING,next(_screen_lines(line,width),'')) for line in (legend,hints))
+        if inline:
+            short='↑↓ Enter · Esc · M'+(' · A Добавить' if 'A' in shortcuts else '')
+            lines=[row_at(first),paint(WARNING,next(_screen_lines(hints if digits else short,width)))]
+        sys.stdout.write(('' if inline else '\033[H')+''.join('\033[2K '+line+'\r\n' for line in lines)+('\033[2A' if inline else '\033[J'))
+        sys.stdout.flush()
+        redraw=False
+    raise EOFError
+
 
 def interactive():return sys.stdout.isatty() and sys.stdin.isatty()
 def width():return max(24,min(48,shutil.get_terminal_size((48,24)).columns-2))
+def option_width():return width()-4  # reserve the two-digit command and ". "
+
+
+def match_words(query, label):
+    """Match the words in any order, including common Russian service names."""
+    aliases={'варп':'warp','днс':'dns','лампак':'lampac','гуард':'guard',
+             'тс':'torrserver','торрсервер':'torrserver','впн':'vpn','ютуб':'youtube'}
+    text=label.casefold().replace('ё','е')
+    return all(word in text or aliases.get(word,word) in text
+               for word in query.casefold().replace('ё','е').split())
+
+
+def clean_label(value):
+    """Treat a label from a node or operator as one inert line."""
+    text=re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]','',str(value))
+    return ' '.join(''.join(c for c in text if c.isprintable() or c.isspace() or c in ('\u200d','\ufe0f')).split())
+
+
+class ActionBrowser:
+    """Page and search commands without changing their displayed keys."""
+    def __init__(self, rows, enabled=True):
+        self.rows=rows
+        self.keys={k for kind,k,_ in rows if kind=='option'}
+        self.enabled=enabled and len(self.keys)>5 and interactive()
+        self.page=0
+        self.query=''
+        self.error=''
+        self.visible=set()
+        self.count=1
+
+    def current(self):
+        height=max(3,shutil.get_terminal_size((48,24)).lines-10-int(bool(self.query)))
+        pages=action_pages(self.rows,self.query,height) if self.enabled else [self.rows]
+        self.count=len(pages)
+        self.page=min(self.page,self.count-1)
+        rows=pages[self.page]
+        self.visible={key for kind,key,_ in rows if kind=='option'}
+        return rows
+
+    def hints(self):
+        if self.error:yield self.error
+        if self.query:yield 'Поиск · '+self.query
+        if not self.visible:yield 'Ничего не найдено. Введите другое слово.'
+        if self.count>1:
+            yield f'{self.page+1}/{self.count} · Enter '+('дальше' if self.page+1<self.count else 'в начало')+(' · - назад' if self.page else '')
+
+    def navigate(self,raw):
+        """True means redraw. A number outside the visible page cannot run."""
+        self.error=''
+        if raw=='0' and self.query:
+            self.query=''
+            self.page=0
+        elif raw in ('-','−') and self.page:
+            self.page-=1
+        elif not raw and self.count>1:
+            self.page=(self.page+1)%self.count
+        elif raw.upper() in self.keys:
+            self.error='Выберите пункт на этой странице.'
+        elif any(ch.isalpha() for ch in raw) and all(ch.isprintable() for ch in raw):
+            self.query=raw[:64]
+            self.page=0
+        else:
+            self.error='Введите номер из списка или слово для поиска.'
+        return True
+
+    def draw(self,ui,rows,cancel):
+        draw_options(ui,rows)
+        for line in self.hints():
+            code=WARNING if line==self.error or not self.visible else KEY
+            for part in wrap(line):builtins.print(ui._paint(code,part))
+        ui._navigation('Сбросить поиск' if self.query else cancel)
+
+
+KEY='1;36'
+TEXT='0;39'
+TITLE='1;96'
+POSITIVE='1;32'
+WARNING='1;33'
+DANGER='1;31'
+MUTED='0;37'
+
+
+def draw_options(ui,rows):
+    for kind,shown,label in rows:
+        if kind=='heading':
+            for part in wrap('  '+label):builtins.print(ui._paint(TITLE,part))
+            continue
+        label=ui._menu_label(label)
+        code=ui._menu_code(label)
+        for index,line in enumerate(wrap(label,option_width())):
+            prefix=f'{shown:>2}. ' if index==0 else '    '
+            builtins.print(ui._paint(KEY,prefix)+ui._paint(code,line.rstrip()))
+
+
+def action_pages(rows, query, height):
+    """Preserve the visible action numbers and keep headings with their rows."""
+    pages=[[]]
+    used=0
+    pending=[]
+    for kind,key,label in rows:
+        if kind=='heading':
+            pending.append((kind,key,label))
+            continue
+        headings,pending=pending,[]
+        if not match_words(query,label):continue
+        cost=len(wrap(menu_label(label),option_width()))
+        cost+=sum(len(wrap('  '+h[2])) for h in headings)
+        if used and used+cost>height:
+            pages.append([])
+            used=0
+        pages[-1].extend(headings)
+        pages[-1].append((kind,key,label))
+        used+=cost
+    if not query:pages[-1].extend(pending)
+    return pages
 
 def original_ui():
-    from original_menu import UI
-    return UI()
+    from original_menu_bridge import TerminalUI
+    return TerminalUI()
 
 def waiting_call(function,label='Получаю данные'):
     """Keep the authenticated terminal responsive-looking during bounded RPC.
@@ -41,7 +406,7 @@ def waiting_call(function,label='Получаю данные'):
                     sys.stderr.write('\nЗапрос ещё выполняется. Дожидаюсь подтверждённого результата.\n');sys.stderr.flush()
         finally:
             sys.stderr.write('\r\033[2K');sys.stderr.flush()
-def paint(code,text):return '\033['+code+'m'+text+'\033[0m' if sys.stdout.isatty() and not os.getenv('NO_COLOR') else text
+def paint(code,text):return '\033['+code+'m'+text+'\033[0m' if sys.stdout.isatty() and 'NO_COLOR' not in os.environ and os.getenv('TERM')!='dumb' else text
 
 
 def cells(text):
@@ -69,7 +434,7 @@ def wrap(line,limit=None):
     if re.fullmatch(r'[a-z][a-z0-9+.-]*://\S+',line.strip(),re.I):return [line.strip()]
     indent=line[:len(line)-len(line.lstrip())];words=line.split();rows=[];current=indent
     for word in words:
-        if current and cells(current+' '+word)>limit:rows.append(current);current='  '
+        if current.strip() and cells(current+word)>limit:rows.append(current.rstrip());current='  '
         for ch in word:
             if cells(current+ch)>limit:rows.append(current);current='  '
             current+=ch
@@ -83,21 +448,43 @@ def output(*values,sep=' ',end='\n',**kwargs):
     if kwargs.get('file') not in (None,sys.stdout):return builtins.print(*values,sep=sep,end=end,**kwargs)
     _output=True
     text=sep.join(map(str,values))
+    ui=original_ui()
     for line in text.split('\n'):
         # Program output cannot introduce terminal controls; our own ANSI is
         # applied only after wrapping. Tabs are expanded, not interpreted.
         line=re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]','',line)
         line=''.join(c for c in line.expandtabs(2) if c.isprintable() or c in ('\u200d','\ufe0f'))
-        ui=original_ui()
-        for part in wrap(line):builtins.print(ui._styled_line(part),end=end,**kwargs)
+        code=status_code(line)
+        if cursor_enabled():_context.append(line)
+        for part in wrap(line):
+            builtins.print(ui._paint(code,part) if code else ui._styled_line(part),end=end,**kwargs)
 
 
 # Shared menu rows: static submenus and numbered selectors use the same style.
 MENU_ICONS=(
- (r'назад','↩️'),(r'выход$','🚪'),(r'главное меню|полное меню','🏠'),
- (r'удалить|отозвать|снять блок|отменить','🗑️'),(r'добавить|создать|выдать|зарегистрировать','➕'),
- (r'провер|диагност|готовность|найти|поиск','🔎'),(r'обновить|обновлен|перезапуст|перечит','🔄'),
- (r'восстанов|откат|вернуть','↩️'),(r'подтверд|применить','✅'),
+ (r'^угрозы|^запросы веб|перебор|^подсети|^действие над|^усиление|^разрешённые адреса','🛡️'),
+ (r'^управля|^координатор|^владелец','🎛️'),(r'архив','💾'),
+ (r'^автообновлен|^автоосвобожд|^сверить','🔄'),
+ (r'^просмотр|^технические|^информация|^отладка','🔍'),
+ (r'^обслужив|^подготовить|^завершить','🛠️'),(r'^порт ssh|^выбрать новый порт','🔐'),
+ (r'^общий ·|cloudflare|^google|^quad9|^свои ноды','🌐'),
+ (r'^день|дней$|^сутки|^час|^неделя|^календарный|^последни|^без сброса|^по числу дней','📅'),
+ (r'^перенести|^передать|^tcp|^udp|^как у ноды|^свой режим','🔀'),
+ (r'^ошибки|^предупреждения','📋'),(r'^убрать|^снять|^очистить','↩️'),
+ (r'^назад','↩️'),(r'^выход$','🚪'),(r'главное меню|полное меню','🏠'),
+ (r'^дальше|следующая страница','▶️'),(r'предыдущая страница','◀️'),
+ (r'^удалить|полное удаление','🗑️'),(r'отозвать|запретить|заблокировать','⛔'),
+ (r'^отключить|^выключить|^приостановить|^остановить','⏸️'),
+ (r'восстанов|откат|^вернуть|^сбросить|^отменить|снять блок','↩️'),
+ (r'^добавить|^создать|^выдать|^зарегистрировать','➕'),
+ (r'перезапуст|перезапуск|перечит','🔄'),(r'^подтверд|^применить|^сохранить','💾'),
+ (r'^провер|диагност|готовность|найти|поиск','🔎'),(r'^обновить|^обновлен','🔄'),
+ (r'^состояние|^сводк|расход|статистик|^нагрузка','📊'),
+ (r'^дата|^срок|^период','📅'),(r'тайм-аут|таймаут|интервал|время','⏱️'),
+ (r'^изменить|^переименовать|^редактировать','✏️'),(r'настрой|параметр|^режим','⚙️'),
+ (r'^(?:включить|запустить|продолжить)','▶️'),(r'^показать|^открыть|^подроб','🔍'),
+ (r'^все |^список|^каталог','📋'),(r'^warp','☁️'),(r'^vpn','🔗'),
+ (r'^ssh|авторизац','🔐'),(r'трафик|лимит|устройств','📱'),
  (r'истори|журнал|событи|результат','📋'),(r'резервн|копи','💾'),
  (r'guard|защит|блокиров|политик','🛡️'),(r'xray|вход|транспорт|подключен','🔗'),
  (r'каскад|маршрут|направ|выход','🔀'),(r'dns|doh|dot|домен|источник|списк','🌐'),
@@ -105,12 +492,45 @@ MENU_ICONS=(
  (r'пользоват|назнач|доступ','👥'),(r'код|ключ|парол|ссылк','🔑'),
  (r'служб|систем|cpu|памят|диск|интерфейс','🖥️'),(r'нода|нодами|канал','🌍'),
  (r'сертификат|nginx','🔐'),(r'ядро|версия|установ','📦'),(r'задани|очеред','📬'),
- (r'включить|открыть','🟢'),(r'отключить|закрыть','🔒'),
+ (r'warp','☁️'),(r'правил|категори','📐'),(r'координатор|управлен','🎛️'),
+ (r'^(?:ipv[46]|auto)|→','🔀'),(r'приложен','📱'),(r'веб|адрес|геобаз','🌐'),
 )
+
+def status_code(label):
+    """Only explicit status indicators, never substrings in host or user names."""
+    text=label.lstrip()
+    if text.startswith(('🚨','🔴','❌','[СБОЙ]','Ошибка:','Не удалось ','[!]')):return DANGER
+    if text.startswith(('⚠','🟡','⏳','Важно:','[НАБЛЮДЕНИЕ]','[НЕ ВЫКЛ]')):return WARNING
+    if text.startswith(('✅','🟢','✓','[ВКЛ]','[OK]')):return POSITIVE
+    if text.startswith(('⬜','⚪','[ВЫКЛ]','[-]')):return MUTED
+
+
+def menu_code(label):
+    # First decide what the command does. A green icon must not make
+    # "Удалить" look like a successful operation.
+    if label.startswith(('⬜','⚪')):return status_code(label)
+    verb=re.sub(r'^[^\w]+','',label).casefold()
+    if re.match(r'(?:(?:doh|dot|vpn):\s*)?(?:удалить|полное удаление|очистить зависимости|завершить вывод|отозвать|заблокировать|запретить|остановить|отключить|выключить|приостановить|стереть)\b',verb):
+        return DANGER
+    if re.match(r'(?:проверить и )?(?:перезапустить|перезапуск|откатить|восстановить|применить|подтвердить|перенести|отменить|сбросить изменения)\b',verb):
+        return WARNING
+    return status_code(label) or TEXT
 
 
 def menu_label(label):
-    return original_ui()._menu_label(label.strip())
+    label=clean_label(label)
+    if os.getenv('DKBOX_ASCII')=='1':
+        from original_menu import UI
+        return basic_symbols(UI._basic_symbols(label)).strip() or '-'
+    if not label or not label[0].isalnum():return label or '—'
+    text=label.casefold()
+    icon=next((icon for pattern,icon in MENU_ICONS if re.search(pattern,text)),'›')
+    return icon+' '+label
+
+
+def basic_symbols(text):
+    """Some emoji, including WARP's cloud, live below U+1F000."""
+    return re.sub(r'[\u2600-\u27bf\u2b00-\u2bff]', '', text.replace('⬜','[ ]').replace('⛔','[!]'))
 
 
 def menu_lines(text):
@@ -142,6 +562,7 @@ def mark_output():
 def entered():
     global _output
     _output=False
+    _context.clear()
 
 
 def heading(text,root=False,on_home=None):
@@ -150,9 +571,10 @@ def heading(text,root=False,on_home=None):
         if _started and _output:
             answer=builtins.input(paint('1;33','Enter — продолжить · M — главное: ')).strip().lower()
             _output=False
-            if answer in ('m','menu','меню') and not root and on_home:on_home()
+            if answer in ('m','м','menu','меню') and not root and on_home:on_home()
         builtins.print('\033[2J\033[H',end='')
     _started=True;_output=False
+    _context.clear()
     original_ui()._plain_heading(text)
 
 
@@ -211,7 +633,7 @@ LABELS.update({
  'group':'Группа','groups':'Группы','guard':'Защита','http_statuses':'Ответы HTTP',
  'identities':'Доступы','inbound':'Вход','incident_id':'Номер события','incremental':'По ступеням',
  'independent_device':'Отдельное устройство','index':'Порядковый номер','inline':'Встроено',
- 'installed_through_coordinator':'Установлено из главной ноды','interrupted_policy':'Правило прерывания',
+ 'installed_through_coordinator':'Установлено через координатор','interrupted_policy':'Правило прерывания',
  'kind':'Тип','lampac_accounts':'Доступы Lampac','last_seen':'Последнее появление',
  'legacy_fingerprints':'Прежние отпечатки','legacy_keys':'Прежние ключи','legacy_keys_changed':'Прежние ключи изменены',
  'level':'Уровень','license':'Лицензия','listen':'Адрес прослушивания','listener':'Приёмник','listeners':'Приёмники',
@@ -249,7 +671,10 @@ LABELS.update({
  'created_mode':'Режим создания','geoip.dat':'Файл geoip.dat','geosite.dat':'Файл geosite.dat',
  'mlkem':'ML-KEM',
 })
-STATES={'active':'работает','inactive':'остановлена','failed':'ошибка','not-found':'не установлена','enabled':'включён','disabled':'выключен',
+STATES={'completed':'завершено','queued':'в очереди','active':'работает','inactive':'остановлена','failed':'ошибка','not-found':'не установлена','enabled':'включён','disabled':'выключен',
+ 'applying':'применяется','rolling_back':'идёт откат','needs_recovery':'нужно восстановление',
+ 'create':'создание','remove':'удаление','delete':'удаление','adopt':'подключение к управлению',
+ 'cache':'настройка кеша','update':'изменение','restore':'восстановление','add':'добавление',
  'committed':'применено и проверено','prepared':'подготовлено','pending':'ожидает','running':'выполняется','succeeded':'выполнено',
  'cancelled':'отменено','rolled_back':'восстановлено прежнее состояние','recovery_needed':'требуется восстановление','uncertain':'результат не подтверждён',
  'assigned':'выдано выбранным пользователям','not_requested':'никому не назначать','needs_retry':'требуется повтор или проверка восстановления','awaiting_acceptance':'ожидает проверки с клиента','removed':'удалено','off':'выключен','on':'включён','observe':'наблюдение','enforce':'защита',
@@ -284,7 +709,8 @@ ACTION_NAMES={
  'guard-ssh-apply':'Применить защиту SSH','guard-web-apply':'Применить веб-защиту','guard-exception-apply':'Изменить исключение Guard','guard-release-apply':'Снять блокировку',
  'guard-rule-create':'Создать выключенное правило','guard-rule-set':'Изменить правило Guard','guard-rule-delete':'Удалить своё правило',
  'connection-create':'Создать подключение','connection-remove':'Удалить подключение','relay-create':'Создать межсерверный каскад','relay-remove':'Удалить созданный каскад',
- 'chain-create':'Создать цепочку нод','chain-remove':'Удалить цепочку нод','chain-accept':'Подтвердить цепочку','chain-recover':'Восстановить цепочку',
+ 'chain-create':'Создать каскад','chain-remove':'Удалить каскад','chain-accept':'Подтвердить изменение каскада','chain-recover':'Восстановить каскад',
+ 'relay-accept':'Подтвердить изменение каскада','relay-recover':'Восстановить каскад',
  'core-prepare':'Подготовить версию Xray','core-apply':'Применить версию Xray','core-accept':'Подтвердить версию Xray','core-rollback':'Вернуть прежнюю версию Xray',
  'maintenance-apply':'Выполнить обслуживание службы','config-recover':'Восстановить конфигурацию',
 }
@@ -358,6 +784,16 @@ def tree(value,level=0):
 def render(result,action=None):
     if isinstance(result,dict) and 'requires_confirmation' in result:
         output('📝 Предпросмотр · '+ACTION_NAMES.get(action or result.get('action'),'Изменение настроек'))
+        if action in ('chain-accept','relay-accept','chain-recover','relay-recover','chain-remove','relay-remove'):
+            if action.endswith('-remove'):
+                output('Каскад · '+str(result.get('params',{}).get('id','—')))
+                output('Возможен перезапуск Xray. После удаления проверьте подписку на устройстве.')
+            elif action.endswith('-recover'):
+                output('Ноды сверят состояние каскада. Незавершённое изменение может быть отменено.')
+            else:
+                output('Будет сохранено выбранное изменение. Подтверждайте только после проверки подключения и подписки.')
+            output('Изменения ещё не применены.')
+            return
         if action=='youtube-set':
             mode={'ru':'через входную RU','relay':'через конечную ноду'}.get(result.get('params',{}).get('mode'))
             if mode:

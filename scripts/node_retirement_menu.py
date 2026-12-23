@@ -47,16 +47,16 @@ def show_dependencies(ui, reports):
 
 def view(ui, node=None):
     if os.geteuid() != 0 or os.environ.get('SSH_ORIGINAL_COMMAND'):
-        raise PermissionError('Откройте главную ноду обычным административным ключом')
+        raise PermissionError('Подключитесь по SSH к текущему координатору с административным ключом')
     role = json.loads(retirement.ROLE.read_text())
     if role.get('role') != 'primary':
-        raise ValueError('Вывод нод доступен на главной ноде')
+        raise ValueError('Вывод нод доступен на текущем координаторе')
     while True:
         ui.title('📤 Вывод ноды · зависимости и восстановление')
         ui.print('Сначала очистите зависимости на сохраняемых нодах, затем уберите регистрацию.')
         ui.print('Ключи и архивы сохраняются. Диск уходящей VPS не стирается.')
-        ui.print('1. Проверить зависимости\n2. Восстановить регистрацию из архива\n3. Очистить зависимости и обновить подписки\n4. Завершить вывод архивированной ноды\n5. Проверка и откат незавершённой очистки\n0. Назад')
-        ui.print('6. 📤 Полное автоматическое удаление: услуги, очередь, архив, DNS и подписки')
+        ui.menu('1. Проверить зависимости\n2. Восстановить регистрацию из архива\n3. Очистить зависимости и обновить подписки\n4. Завершить вывод архивированной ноды\n5. Проверка и откат незавершённой очистки')
+        ui.menu('6. 📤 Полное удаление ноды · услуги, очередь, архив, DNS и подписки\n0. Назад')
         choice = ui.prompt()
         if choice == '0':
             return
@@ -104,7 +104,7 @@ def view(ui, node=None):
                     continue
                 if ui.confirm_operation('Убрать ' + target.upper() + ' из центрального управления, сохранив ключи и службы'):
                     operation = retirement.detach(target, report['fingerprint'], external_review=True)
-                    ui.print('✅ Регистрация архивирована. Восстановление — пункт 2. Архив: ' + operation)
+                    ui.print('✅ Регистрация архивирована. Для возврата выберите «Восстановить регистрацию из архива». Архив: ' + operation)
                     return
         except (ValueError, OSError, RuntimeError) as error:
             ui.print('⚠ ' + str(error))
@@ -140,5 +140,5 @@ def cleanup_view(ui,node=None,new=True):
     if choice=='accept':
         batch.verify(state['id'])
         batch.accept(state['id'])
-        ui.print('✅ Очистка подтверждена. Завершите вывод через пункт 4 после проверки архива и внешних зависимостей.')
+        ui.print('✅ Очистка подтверждена. Проверьте архив и внешние зависимости, затем выберите «Завершить вывод архивированной ноды».')
     elif choice=='rollback':batch.rollback(state['id']);ui.print('✅ Прежние настройки восстановлены.')

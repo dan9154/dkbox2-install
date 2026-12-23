@@ -126,6 +126,20 @@ def selected_tag(endpoint,group):
  return None
 
 
+def same_local_primary(config,rows,group,tag):
+ # leastPing can report another managed group's primary. Compare the entire
+ # outbound, not just its port. Never use an alias for modifying a route.
+ import warp_reserve_health as health
+ if not any(r['tag']+'-primary'==tag for r in rows):return False
+ balancers=[b for b in config['routing'].get('balancers',[]) if b.get('tag')==group]
+ if len(balancers)!=1 or balancers[0].get('strategy')!={'type':'leastPing'}:return False
+ primary=group+'-primary'
+ actual=[o for o in config['outbounds'] if o.get('tag')==tag]
+ expected=[o for o in config['outbounds'] if o.get('tag')==primary]
+ return (len(actual)==len(expected)==1 and health.local_port(expected[0]) in (19640,19660)
+         and dict(actual[0],tag=primary)==expected[0])
+
+
 def channel_status(config,profile,choice,via=None):
  """Expose only fixed mode names. Never leak group tags or addresses."""
  import time,json,subprocess,hashlib
@@ -148,7 +162,10 @@ def channel_status(config,profile,choice,via=None):
  if not enabled(config,profile):return info
  try:
   group=marker(profile)
-  rows,covered=health.effective_groups(config,health.groups(config))
+  # A covered rule does not need its own probe. Its validated outbound
+  # still exists in Xray and leastPing may report it under that name.
+  managed=health.groups(config)
+  rows,covered=health.effective_groups(config,managed)
   group=covered.get(group,group)
   row=next((r for r in rows if r['tag']==group),None)
   if not row:return info
@@ -160,8 +177,22 @@ def channel_status(config,profile,choice,via=None):
   info.update(primary=primary,backup=reserve or 'next')
   raw=health.CONFIG.read_bytes()
   check=json.loads(health.STATE.read_bytes())
-  if (check['version']!=hashlib.sha256(raw).hexdigest() or json.loads(raw)!=config
-      or not 0<=time.time()-check['checked_at']<60):return info
+  if check['version']!=hashlib.sha256(raw).hexdigest() or json.loads(raw)!=config:return info
+  state=check['groups'][group]
+  # The cycle starts before remote probes. Both web checks can be much newer.
+  stamp=check['checked_at']
+  now=time.time()
+  if not 0<=now-stamp<60:
+   if not (state.get('scope')=='web' and 0<=now-stamp<180):return info
+   if not all(stamp<=state.get(k,{}).get('checked_at',0)<=now and now-state[k]['checked_at']<60
+              for k in ('web','fallback_web')):
+    # Report the live choice separately. A slow probe is no proof of health.
+    tag=selected_tag(health.api(config),group)
+    if not tag or health.CONFIG.read_bytes()!=raw:return info
+    if tag==row['fallback'] and reserve:info['live_family']=reserve
+    elif tag==group+'-primary' or same_local_primary(config,managed,group,tag):
+     info['live_family']=primary
+    return info
   events=[e for e in check.get('transitions',[]) if e.get('group')==group and e.get('applied') is True]
   changes=[]
   previous=None
@@ -173,7 +204,6 @@ def channel_status(config,profile,choice,via=None):
     changes.append({k:event.get(k) for k in ('at','status','primary_http','fallback_http')})
    previous=side
   if changes:info['changes']=changes[-3:]
-  state=check['groups'][group]
   if not state['applied']:return info
   for key,field in [('local_gl','youtube'),('remote_gl','fallback_youtube')]:
    sample=state.get(field,{})
@@ -181,7 +211,7 @@ def channel_status(config,profile,choice,via=None):
    if sample.get('ok') and isinstance(gl,str) and len(gl)==2 and gl.isascii() and gl.isalpha() and 0<=time.time()-sample.get('checked_at',0)<300:
     info[key]=gl
   import warp_region_pool as pool
-  extras=pool.attached(config,group)
+  extras=pool.active_extras(config,group,state)
   if extras:info['extra_count']=len(extras)
   if state['status']=='both_unhealthy':info['current']='failed'
   else:
@@ -192,5 +222,8 @@ def channel_status(config,profile,choice,via=None):
     if selected==state.get('selected_port'):info['current']='extra'
    elif tag==group+'-primary':info['current']=primary
    elif tag==row['fallback']:info['current']=info['backup']
+   elif (state.get('scope')=='web' and state.get('selected_port')==row['port']
+         and same_local_primary(config,managed,group,tag)):
+    info['current']=primary
  except errors:pass
  return info

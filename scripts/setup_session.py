@@ -21,6 +21,7 @@ STAGE_NAMES={
  'bootstrap-policy-continuation.py':'Продолжение: проверка Xray и подписки',
  'configure-fresh-transports.py':'Подключения и транспорты',
  'install-management.py':'Меню управления',
+ 'ssh_routes_manager.py':'Прямой доступ по SSH к своим серверам',
  'configure-web-realip.py':'Определение исходного IP',
  'install-native-web-guard.py':'Защита веб-сервисов',
  'configure-fresh-lampac.py':'Личные доступы Lampac',

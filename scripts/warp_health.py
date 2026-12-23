@@ -120,10 +120,12 @@ def transport_restart_budget(previous, now, age, eligible=True):
 
 
 # Only called for opt-in managed regional routes. No client cookies or identifiers.
-def regional_probe(port, *, ephemeral=False, remote=False):
+def regional_probe(port, *, ephemeral=False, remote=False, address=None):
     if int(port) not in PORTS and not (ephemeral and 1024<=int(port)<=65535):
         raise ValueError('Unknown regional listener')
-    data=diagnose(port,'aqz-KE-bpKQ',remote=True) if remote else diagnose(port,'aqz-KE-bpKQ')
+    options={'remote':True} if remote else {}
+    if address is not None:options['address']=address
+    data=diagnose(port,'aqz-KE-bpKQ',**options)
     code=data.get('next',data.get('http',0))
     ok=code==200 and data.get('status')=='OK' and data.get('comments') is True
     reason=('ok' if ok else data['failure'] if data.get('failure') else 'login_required' if data.get('status')=='LOGIN_REQUIRED'
@@ -132,8 +134,16 @@ def regional_probe(port, *, ephemeral=False, remote=False):
             else 'region_probe_failed')
     result=dict(ok=ok,http_code=code,region=data.get('gl'),checked_at=time.time(),reason=reason,
                 page_ms=data.get('ms'),comments_ms=data.get('comments_ms'))
+    # The continuation already called the same /next API. Never infer
+    # API availability from a successful watch page or a partial response.
+    if data.get('next') in (200,403,429) and not data.get('failure') and (ok or code!=200):
+        result['comments_api']=True
+    if ok and data.get('page_kbps'):
+        result['page_kbps']=data['page_kbps']
     if reason=='login_required' and data.get('bot_check'):
         result['bot_check']=True
+    if data.get('rejection') and code in (403,429):
+        result['rejection']=data['rejection']
     return result
 
 
@@ -158,25 +168,83 @@ def comments_token(tree):
                 return found
 
 
-def diagnose(port, video, *, remote=False):
+def public_destination(value):
+    import ipaddress
+    if not isinstance(value,str) or '%' in value:
+        raise ValueError('Invalid probe destination')
+    ip=ipaddress.ip_address(value)
+    if (not ip.is_global or ip.is_multicast or ip.is_reserved
+            or getattr(ip,'ipv4_mapped',None) or getattr(ip,'sixtofour',None)):
+        raise ValueError('Public unicast destination required')
+    return ip
+
+
+def video_addresses():
+    """Bound NSS resolution including AAAA on hosts without native IPv6."""
+    import sys
+    try:
+        result=subprocess.run([sys.executable,'-I','-c',
+            "import socket; print(*sorted({r[4][0] for r in socket.getaddrinfo("
+            "'www.youtube.com',443,0,socket.SOCK_STREAM)}))"],
+            timeout=3,check=True,capture_output=True,text=True)
+    except (OSError,subprocess.SubprocessError):
+        return {}
+    addresses={}
+    for raw in result.stdout.split()[:64]:
+        try:ip=public_destination(raw)
+        except ValueError:continue
+        addresses.setdefault('v'+str(ip.version),str(ip))
+    return addresses
+
+
+def page_rate(metrics):
+    # curl counts compressed payload bytes. Exclude connect, TLS and TTFB.
+    # Very small bodies and near-instant transfers give unstable estimates.
+    try:
+        size,first,total=metrics
+        size=int(size)
+        elapsed=float(total)-float(first)
+        if 65536<=size<=6291456 and 0<=float(first)<=float(total)<=15 and elapsed>=.02:
+            return round(size*8/(elapsed*1000))
+    except (ValueError,TypeError,OverflowError):
+        pass
+    return None
+
+
+def diagnose(port, video, *, remote=False, address=None):
     import re, subprocess as sp
     if video not in ('aqz-KE-bpKQ', 'jNQXAC9IVRw'):
         raise ValueError('Unknown control video')
     # Remote checks traverse an extra relay and a CPU-limited probe core.
     limit=7 if remote else 5
     base = ['curl','-q','--compressed','--noproxy','','--max-time',str(limit),'--max-filesize','6291456',
-            '--socks5-hostname','127.0.0.1:'+str(port), '-sS','-w','\n%{http_code}']
+            '-sS','-w','\n%{http_code}']
+    proxy='127.0.0.1:'+str(port)
+    if address is None:
+        base.extend(['--socks5-hostname',proxy])
+    else:
+        ip=public_destination(address)
+        literal=str(ip) if ip.version==4 else '['+str(ip)+']'
+        # SOCKS ATYP=1/4 instead of 3, preserving SNI, Host and certificate checks.
+        base.extend(['--socks5',proxy,'--resolve','www.youtube.com:443:'+literal])
     start=time.monotonic()
     report={}
     phase='page'
     try:
-        p=sp.run(base+['https://www.youtube.com/watch?v='+video+'&hl=en'],capture_output=True,timeout=limit+2)
-        page,_,code=p.stdout.decode(errors='replace').rpartition('\n')
+        # Reuse the existing capped GET. No extra URL, requests or data budget.
+        get=base.copy()
+        idx=get.index('-w')+1
+        get[idx]+=' %{size_download} %{time_starttransfer} %{time_total}'
+        p=sp.run(get+['https://www.youtube.com/watch?v='+video+'&hl=en'],capture_output=True,timeout=limit+2)
+        page,_,trailer=p.stdout.decode(errors='replace').rpartition('\n')
+        code,_,metrics=trailer.partition(' ')
         report.update(http=int(code),ms=round(1000*(time.monotonic()-start)))
         if p.returncode:
             report['failure']='page_timeout' if p.returncode==28 else 'page_transfer_failed'
         if code!='200' or p.returncode:
             return report
+        rate=page_rate(metrics.split())
+        if rate:report['page_kbps']=rate
         gl=re.search(r'"GL"\s*:\s*"([A-Z]{2})"',page)
         play=re.search(r'"playabilityStatus":\{"status":"([A-Z_]{1,32})"',page)
         report.update(gl=gl[1] if gl else None,status=play[1] if play else None)
@@ -199,14 +267,20 @@ def diagnose(port, video, *, remote=False):
         if not token:
             return dict(report,comments='unknown')
         body=dict(context=dict(client=dict(clientName='WEB',clientVersion=version[1],hl='en')),continuation=token)
+        # Share the previous two-request budget. A quick page can leave
+        # time to distinguish a delayed refusal from a transport timeout.
+        remaining=max(1,2*limit-(time.monotonic()-start))
+        base[base.index('--max-time')+1]=str(round(remaining,3))
         phase='comments'
         start=time.monotonic()
         p=sp.run(base+['-H','Content-Type: application/json','--data-binary','@-',
-            'https://www.youtube.com/youtubei/v1/next'],input=json.dumps(body).encode(),capture_output=True,timeout=limit+2)
+            'https://www.youtube.com/youtubei/v1/next'],input=json.dumps(body).encode(),capture_output=True,timeout=remaining+2)
         report['comments_ms']=round(1000*(time.monotonic()-start))
         if p.returncode:
             report['failure']='comments_timeout' if p.returncode==28 else 'comments_transfer_failed'
         payload,_,code=p.stdout.rpartition(b'\n')
+        if not p.returncode and code in (b'403',b'429'):
+            report['rejection']=rejection_kind(payload.decode(errors='replace'))
         report.update(next=int(code),comments=bool(not p.returncode and code==b'200' and b'"commentThreadRenderer":' in payload))
     except sp.TimeoutExpired:
         report.update(incomplete=True,failure=phase+'_timeout')

@@ -5,8 +5,8 @@ from collections import Counter
 from route_policy import DEST, addresses, filters
 
 
-def choose(ui,title,items):
-    return ui.select_items(title,[dict(id=k,label=v) for k,v in items.items()])
+def choose(ui,title,items,**kwargs):
+    return ui.select_items(title,[dict(id=k,label=v) for k,v in items.items()],**kwargs)
 
 
 def reference(value):
@@ -213,9 +213,9 @@ def destination_text(values):
 
 def read_addresses(ui,node):
     from route_library import scope,grouped
-    ui.title('🔎 Куда идёт запрос?')
-    ui.print('Домен, IP, сеть или сервис')
-    ui.print('Например example.org или Ютуб')
+    ui.title('🎯 Для какого сайта или сервиса?')
+    ui.print('Введите домен, ссылку, IP или название сервиса.')
+    ui.print('Например example.org или Ютуб. Затем выберите, для кого действует правило.')
     while True:
         raw=ui.prompt('Адрес или название · 0 назад: ').strip()
         if raw=='0':return
@@ -306,28 +306,57 @@ def profile_matches(info,query):
     return bool(terms) and all(t in words for t in terms)
 
 
-def profile_picker(ui,names,heading,allow_all=True):
+def test_caption(number,direction):
+    """Names of the historical templates, not a measurement of current traffic."""
+    names=[re.sub('[🇦-🇿]','',n).strip() for n in direction.split(' → ')]
+    if len(names)!=2:return ''
+    start,end=names
+    return {1:f'YouTube через WARP {start}, резерв {end}',
+            2:f'Только YouTube через WARP {end}',
+            3:f'YouTube через WARP {start}, остальное через WARP {end}',
+            4:f'WARP между нодами и на {end}',
+            5:'WARP только между нодами',
+            6:f'Между нодами WARP, YouTube через WARP {end}',
+            7:f'YouTube через WARP {end} · IPOnDemand',
+            8:f'YouTube через WARP {end}, резерв {start}'}.get(number,'')
+
+
+def profile_picker(ui,names,heading,allow_all=True,*,diagnostic=False):
     """Navigate by type, direction, transport, then variant. Keep real IDs."""
     info={k:profile_info(v) for k,v in names.items()}
     all_label='Все прямые и каскады'
     def variants(title,keys,compact=False):
         labels={k:info[k][3 if compact else 4] or names[k] for k in keys}
+        if diagnostic and compact:
+            for key,label in labels.items():
+                match=re.fullmatch(r'ТЕСТ (\d+)',label)
+                if match and (hint:=test_caption(int(match[1]),info[key][1])):labels[key]+=' · '+hint
         duplicates=Counter(labels.values())
         for k,v in labels.items():
             if duplicates[v]>1:labels[k]=names[k]
         duplicates=Counter(labels.values())
-        return choose(ui,title,{k:v if duplicates[v]==1 else v+' · '+k for k,v in labels.items()})
+        items={k:v if duplicates[v]==1 else v+' · вариант '+str(i) for i,(k,v) in enumerate(labels.items(),1)}
+        if diagnostic and compact and all(info[k][0]=='tests' for k in keys):
+            return choose(ui,title,items,intro='Показаны исходные схемы. Фактический выход виден, если есть запись в журнале.')
+        return choose(ui,title,items)
     # Direction is the user's choice. A cloud in the subscription title is
     # only a label, never proof of a particular route.
     for key,(kind,direction,transport,summary,compact) in info.items():
         if kind=='warp':info[key]=('cascade',direction,transport,'☁️ '+summary,compact)
     kinds={'direct':'📱 Прямые подключения','cascade':'🔗 Каскады по направлению',
            'tests':'🧪 Тесты WARP','other':'📂 Прочие подключения'}
+    if diagnostic:
+        kinds['segment']='🔎 Выходные участки на этом сервере'
+        for key in info:
+            if key.startswith('@exit:'):
+                info[key]=('segment','Выходные участки','',names[key],names[key])
     available={k:v for k,v in kinds.items() if any(r[0]==k for r in info.values())}
-    if not available or (len(available)==1 and len(info)<=5 and len({r[1] for r in info.values()})==1):
+    if not available or (len(available)==1 and len(info)<=5 and len({r[1] for r in info.values()})==1 and 'segment' not in available):
         labels={k:r[4] for k,r in info.items()}
         if len(set(labels.values()))!=len(labels):labels=names
         return choose(ui,heading,{**({'*':all_label} if allow_all else {}),**labels})
+    counts=Counter(r[0] for r in info.values())
+    available={k:v+' · '+str(counts[k]) for k,v in available.items()}
     while True:
         choices={'*':all_label} if allow_all else {}
         choices.update(available)
@@ -336,7 +365,7 @@ def profile_picker(ui,names,heading,allow_all=True):
         if not kind or kind=='*':return kind
         if kind=='find':
             while True:
-                query=ui.prompt('Например DE WS IPv4 · 0 назад: ').strip()
+                query=ui.prompt('Например DE WS IPv4 или DE тест 2 · 0 назад: ').strip()
                 if not query or query=='0':break
                 hits=[k for k,row in info.items() if profile_matches(row,query)]
                 if not hits:
@@ -351,7 +380,7 @@ def profile_picker(ui,names,heading,allow_all=True):
             if row[0]==kind:directions.setdefault(row[1],[]).append(key)
         while True:
             if len(directions)>1:
-                group=choose(ui,'🌍 Направление',{k:k for k in sorted(directions)})
+                group=choose(ui,'🌍 Направление',{k:k+' · '+str(len(directions[k])) for k in sorted(directions)})
                 if not group:break
             else:group=next(iter(directions))
             keys=directions[group]
@@ -366,6 +395,8 @@ def profile_picker(ui,names,heading,allow_all=True):
                 subset=by_transport[family] if family else keys
                 def family_order(key):
                     label=info[key][3]
+                    test=re.search(r'(?:ТЕСТ|СХЕМА)\s+(\d+)',label)
+                    if kind=='tests' and test:return int(test[1])
                     return next((i for i,v in enumerate(('AUTO','IPv4','IPv6')) if v in label),3)
                 result=variants(group,sorted(subset,key=family_order),True)
                 if result:return result
@@ -379,10 +410,12 @@ def create(ui,node):
         if not values:return
         local=ui.console.node_label(node)
         while True:
-            options={'node':'🖥 Все прямые и каскады '+local,'profile':'🔗 Одно подключение или каскад'}
-            if not node:options['client']='📱 На устройстве по подписке'
-            target=ui.select_items('Где применять правило?',
-                [dict(id=k,label=v) for k,v in options.items()],intro=destination_text(values)+'\nНа ноде — для всех, кто использует выбранные подключения. Обход на устройстве сохранится.')
+            options={'node':'🖥 Все прямые и каскады · '+local,'profile':'🔗 Один каскад или прямой профиль'}
+            if not node:options['client']='📱 На устройстве · выбор подписки'
+            target=ui.select_items('На кого повлияет правило?',
+                [dict(id=k,label=v) for k,v in options.items()],intro='🎯 '+destination_text(values)+
+                '\nНа сервере — для всех пользователей выбранных подключений.'+
+                ('\nБез VPN — на устройстве.' if not node else ''))
             if not target:break
             if target=='client':
                 done=client(ui,selected=values)
@@ -431,8 +464,9 @@ def draft(ui,node,names,profile,values,targets,select_target,submit,*,target=Non
         if target in ('dkbox-warp-profile-custom-ru-reserve','dkbox-warp-profile-custom-web-ru-reserve'):
             ui.print('Без RU — другой доступный регион WARP. Страна на других сайтах может отличаться.')
         ui.print((values['network'].upper() or 'TCP и UDP')+' · '+(values['port'] or 'все порты'))
-        ui.print('После обновления JSON-подписки' if client_name else '⚠ Применение перезапустит Xray')
-        ui.menu('1. 🔍 Проверить перед записью\n2. 🎯 Адрес и поддомены\n3. 🔀 Изменить выход\n4. ⚙ Порты и протокол')
+        ui.print('Остальной трафик идёт по прежним правилам.')
+        ui.print('Вступит в силу после обновления подписки в совместимом приложении.' if client_name else '⚠ После подтверждения Xray перезапустится. Соединения могут прерваться.')
+        ui.menu('1. 🔍 Проверить без применения\n2. 🎯 Изменить адрес или охват\n3. 🔀 Изменить выход\n4. ⚙ Порты и протокол')
         if not locked:ui.menu('5. 🔗 Изменить подключение')
         if len(values['domains'])>1:ui.menu('6. 📋 Все адреса')
         answer=ui.prompt()
@@ -488,7 +522,10 @@ def exit_picker(ui,node,options,targets,values):
     if other:paths['@other']='Другие каналы · нода не подтверждена'
     if 'block' in targets:paths['block']=targets['block']
     while True:
-        choice=choose(ui,'Куда направить трафик?',paths)
+        choice=choose(ui,'Куда направить трафик?',paths,
+            intro=('🎯 '+destination_text(values['domains'])+'\n' if values else '')+'Вход через '+str(ui.console.node_label(node))+
+            '. Выберите выход в интернет или блокировку.'+
+            ('\nДля другой ноды затем выберите, нужен ли там WARP.' if entries else ''))
         if choice is None or choice in ('direct','block'):return choice
         if choice=='@warp':
             tag=choose(ui,'☁ WARP · '+ui.console.node_label(node)+' · доступные режимы',local)
@@ -552,7 +589,8 @@ def rule_exit(tag,targets,options):
     links=options.get('links') or {}
     entry=links.get('items',{}).get(tag)
     if not entry:
-        return 'Выход · '+str(targets[tag]).replace('IPV4-ONLY','только IPv4').replace('IPV6-ONLY','только IPv6')
+        label=str(targets[tag]).replace('IPV4-ONLY','только IPv4').replace('IPV6-ONLY','только IPv6')
+        return label if tag in ('direct','block') else 'Выход · '+label
     channel=links.get('channel_titles',{}).get(tag) or channel_label(entry,targets[tag],tag)
     mode=links.get('chosen',{}).get(tag)
     return 'До '+entry['peer'].upper()+' · '+channel+'\nВыход · '+(mode or 'отдельно не проверен')
@@ -689,7 +727,7 @@ def peer_picker(ui,node,peer,targets,values,links):
     return tag
 
 
-def server(ui,node,edit=None,selected=None,pinned=None,*,whole=False,single=False,copy_from=None):
+def server(ui,node,edit=None,selected=None,pinned=None,*,whole=False,single=False,copy_from=None,warp_auto=False):
     options=ui.read_payload('routing-choices',node=node)
     if not options:return
     names=options['profiles']
@@ -706,6 +744,9 @@ def server(ui,node,edit=None,selected=None,pinned=None,*,whole=False,single=Fals
         values=dict(domains=domains,port='',network='')
     if original:
         profile=options.get('bindings',{}).get(original['id']) if original.get('users') else '*'
+        if pinned is not None and profile!=pinned:
+            ui.print('Область правила изменилась. Выберите правило заново.')
+            return
         if profile not in names and profile!='*':
             ui.print('Профиль правила не удалось определить. Изменения не внесены.')
             return
@@ -737,6 +778,12 @@ def server(ui,node,edit=None,selected=None,pinned=None,*,whole=False,single=Fals
         result=ui.rpc('routing-edit' if edit else 'routing-add',dict(params,id=name),node,True)
         return bool(result and (result.get('ok') or result.get('queued')))
     target=original['destination'] if original else None
+    if warp_auto:
+        target='dkbox-warp-slot-auto'
+        if target not in targets:
+            ui.print('WARP AUTO недоступен на входной ноде. Правило не создано.')
+            ui.prompt('Enter — назад: ')
+            return
     if target=='dkbox-warp-profile-custom-web-ru-reserve':target='dkbox-warp-profile-custom-ru-reserve'
     if target=='dkbox-warp-profile-custom-web-auto-reserve':target='dkbox-warp-slot-auto'
     return draft(ui,node,names,profile,values,targets,lambda v:exit_picker(ui,node,options,targets,v),submit,
@@ -745,87 +792,374 @@ def server(ui,node,edit=None,selected=None,pinned=None,*,whole=False,single=Fals
                  allow_all=not (single or (edit and edit.get('users'))))
 
 
-def explain(ui,node):
-    from datetime import datetime
-    options=ui.read_payload('routing-diagnose',dict(op='list'),node)
-    if not options or not options.get('cores'):
-        ui.print('Нет доступных ядер для проверки. Конфигурация управления не подставляется.')
-        return
-    cores=options['cores']
-    unit=choose(ui,'Какое ядро проверить',cores) if len(cores)>1 else next(iter(cores))
-    if not unit:return
-    profile='*'
-    if unit=='dkbox-xray' and options['profiles']:
-        profile=profile_picker(ui,options['profiles'],'Подключение для проверки')
-        if not profile:return
-    query=ui.prompt('Точное имя сайта или IP · 0 назад: ').strip()
-    if not query or query=='0':return
-    while True:
-        port=ui.prompt('Порт · Enter 443 · 0 назад: ').strip() or '443'
-        if port=='0':return
-        if port.isascii() and port.isdigit() and len(port)<=5 and 1<=int(port)<=65535:break
-        ui.print('Укажите один порт от 1 до 65535.')
-    network=choose(ui,'Транспорт',{'tcp':'TCP','udp':'UDP'})
-    if not network:return
-    params=dict(op='trace',unit=unit,profile='' if profile=='*' else profile,
-                query=query,port=port,network=network)
+def route_target(ui,node,value):
+    """Old peers can still return internal Xray tags. Do not infer a country from a name."""
+    value=str(value)
+    if value.startswith(('Группа выходов ·','Повторный выбор маршрута ·')):
+        return 'автовыбор выхода, нода не определена'
+    if value.startswith('Между нодами'):return 'Переход между нодами, сервер не определён'
+    if value.startswith('→ ') and value.count(' · ')>=3:
+        value=value.rsplit(' · ',1)[0]
+    if value.startswith('→ '):return 'До '+value[2:]
+    if value in ('direct','block') or value.startswith(('dkbox-warp-slot-','dkbox-warp-profile-custom-')):
+        return ui.route_label(value,node)
+    if re.fullmatch(r'[\w.-]+',value,re.ASCII):
+        return 'выход не удалось определить'
+    return value
+
+
+def rule_summary(ui,node,data,details=False):
+    rules=data.get('rules') or []
+    if not rules:return ['Подходящего правила не найдено.']
+    first=rules[0]
+    def target(row):return route_target(ui,node,row['target'])
+    if not first['uncertain']:
+        return ['По настройкам · '+target(first),'Совпало правило № '+str(first['number'])]
+    normal=None
+    for row in rules:
+        if not row['uncertain']:break
+        if row.get('condition')=='resolved':
+            normal=row
+            break
+    lines=[]
+    if normal:
+        path=target(normal)
+        if path.startswith('До '):
+            peer,_,link=path[3:].partition(' · ')
+            lines.append('🧭 Обычный путь до '+peer+' · правило №'+str(normal['number']))
+            if link:lines.append('Между нодами · '+link)
+            lines.append('Правила выхода на '+peer+' здесь не проверены.')
+        else:
+            lines.append('🧭 Обычный путь · '+path)
+        lines.append('IP сайта не проверен. Возможны исключения.')
+    elif any(r.get('condition')=='ip' for r in rules):
+        lines.append('Выбор зависит от IP сайта и условий правил.')
+    else:lines.append('Точный выход не определён. Нужна запись о запросе.')
+    if details:
+        lines+=['','Почему результат может отличаться']
+        conditions={r.get('condition') for r in rules if r['uncertain']}
+        if conditions.intersection(('ip','ru_ip','private')):
+            lines.append('• IP сайта проверяется отдельно. Эта проверка не запрашивает его у DNS.')
+        if conditions.intersection(('category','ru_site','youtube')):
+            lines.append('• Для отдельных категорий сайтов есть исключения. Их совпадение не подтверждено.')
+        if 'other' in conditions or None in conditions:
+            lines.append('• Часть условий известна только при подключении.')
+        definite=next((r for r in rules if not r['uncertain']),None)
+        if definite and not normal:
+            lines.append('Если условия выше не сработают · '+target(definite))
+        if data.get('count',len(rules))>len(rules):
+            lines.append('В ответе только часть правил. Путь может быть неполным.')
+    return lines
+
+
+def test_scheme(options,unit,profile,caption):
+    """Keep the historical template separate from the current node's rules."""
+    rows=[r for r in options.get('tests',{}).get(unit,[]) if r['profile']==profile and r.get('peer')]
+    if len(rows)!=1:return []
+    row=rows[0]
+    direction=profile_info(caption)[1]
+    hint=test_caption(row['number'],direction)
+    if not hint:return []
+    lines=['☁ По шаблону ТЕСТА '+str(row['number'])+' · '+hint]
+    if row['number'] in (1,2,6,7,8):
+        lines.append('Остальные сайты · '+row['peer'].upper()+' → интернет без WARP на выходе')
+    return lines
+
+
+def compare_protocols(ui,node,params,data,caption,scheme):
+    from report_cards import text
     from route_diagnostic import validate
-    validate(params)
+    other=dict(params,network='udp' if params['network']=='tcp' else 'tcp')
+    validate(other)
+    second=ui.read_payload('routing-diagnose',other,node)
+    if not second or second.get('error'):
+        return text(ui,'TCP и UDP',[(second or {}).get('error') or 'Не удалось получить правила второго протокола.'])
+    if data.get('stamp')!=second.get('stamp'):
+        return text(ui,'TCP и UDP',['За время проверки настройки изменились. Обновите проверку.'])
+    pair={params['network']:data,other['network']:second}
+    lines=[caption,'Правила выбранной ноды · порт '+params['port']]
+    summaries={k:rule_summary(ui,node,v) for k,v in pair.items()}
+    if summaries['tcp']==summaries['udp']:
+        lines+=['','TCP и UDP · одинаковая оценка',*summaries['tcp']]
+    else:
+        for proto in ('tcp','udp'):
+            lines+=['',proto.upper(),*summaries[proto]]
+    for proto in ('tcp','udp'):
+        result=pair[proto]
+        if result.get('geo_error'):lines.append('⚠ '+proto.upper()+' · категории адресов не проверены.')
+    lines+=['',*scheme,'Сравниваются настройки. Доставка трафика до сайта не проверяется.']
+    text(ui,'TCP и UDP · '+params['query'],lines)
+
+
+def preview_exit(ui,request,origin):
+    """Optional sanitized lab fixture for a peer running the previous inspector.
+
+    Never ship a fixture in the package. Check both runtime revisions before
+    replay and use only the local isolated runner, never a stored outbound.
+    """
+    import json,time,stat
+    from pathlib import Path
+    import route_diagnostic as diagnostic
+    path=Path(__file__).with_name('route-preview.json')
+    if not path.is_file() or request['op']!='forecast-next':return
+    if path.is_symlink() or path.stat().st_uid!=0 or stat.S_IMODE(path.stat().st_mode)!=0o600:return
+    snapshot=json.loads(path.read_bytes())
+    if any(snapshot[k]!=request[k] for k in ('unit','peer')) or snapshot['origin']!=origin['node']:return
+    stale={'error':'Копия правил устарела. Для расчёта обновите диагностику на выходе.'}
+    if not 0<=time.time()-snapshot['created']<86400 or snapshot['stamp']!=origin.get('stamp'):return stale
+    host=request['query'].lower().rstrip('.')
+    records=diagnostic.forecast_addresses(host)
+    rows=[]
+    for frame in snapshot['frames']:
+        check=dict(op='trace',unit=frame['unit'],profile='',query=host,port=request['port'],network=request['network'])
+        diagnostic.validate(check)
+        remote=ui.read_payload('routing-diagnose',check,request['peer'])
+        if not remote or remote.get('can_forecast'):return
+        if remote.get('stamp')!=frame['stamp']:return stale
+        mock,numbers=diagnostic.replay_config({'routing':frame['routing']},'entry',set(),host,records)
+        chosen=diagnostic.replay_rule(mock,numbers,host,request['port'],request['network'])
+        rows.append(dict(number=chosen,kind=frame['kinds'][str(chosen)]))
+    return dict(node=request['peer'],addresses=len(records),literal=records==[host],rows=rows,preview=True)
+
+
+def forecast_lines(ui,node,params):
+    import subprocess
+    from route_diagnostic import validate
+    request=dict(params,op='forecast')
+    remote=node
+    seen=[]
+    steps=[]
+    origin=None
+    def stop(message):
+        return ['⚠ Расчёт неполный · '+message,*steps]
+    for _ in range(6):
+        try:
+            validate(request)
+            result=preview_exit(ui,request,origin) if len(seen)==1 and not node and remote else None
+            if result is None:result=ui.read_payload('routing-diagnose',request,remote)
+        except (RuntimeError,KeyError,IndexError,TypeError,ValueError,OSError,subprocess.SubprocessError):
+            result=None
+        if not result:
+            return stop('Нет ответа. Проверьте связь и версию диагностики на '+(remote or 'этой ноде').upper()+'.')
+        if result.get('error'):return stop(result['error'])
+        here=result.get('node','')
+        if (not re.fullmatch('[a-z][a-z0-9-]{0,20}',here) or
+                remote and here!=remote or request.get('peer',here)!=here or here in seen):
+            return stop('Не удалось подтвердить ноду или обнаружен повторный переход.')
+        seen.append(here)
+        if len(seen)==1:origin=result
+        rows=result.get('rows',[])
+        if not rows:return stop('Нет однозначного правила.')
+        labels={'direct':'в интернет без WARP','warp':'в интернет через WARP',
+                'block':'блокировка','hop':'к следующей ноде','unknown':'выход не определён'}
+        if result.get('preview'):
+            steps.append(here.upper()+' · копия правил, версия сверена с нодой. DNS и категории входной ноды.')
+        elif not result.get('literal'):
+            steps.append(here.upper()+' · адресов по DNS ноды — '+str(result['addresses']))
+        for i,row in enumerate(rows,1):
+            number='правило №'+str(row['number']) if row['number'] else 'по умолчанию'
+            prefix=here.upper()+(' · выход '+str(i) if len(rows)>1 else '')
+            steps.append(prefix+' · '+number+' → '+labels.get(row['kind'],labels['unknown']))
+            if row.get('link'):steps.append(row['link'])
+        kinds={r['kind'] for r in rows}
+        if len(kinds)!=1:return stop('На выходах разные правила. Активный выход неизвестен.')
+        kind=rows[0]['kind']
+        if kind in ('warp','direct','block'):
+            path=' → '.join(n.upper() for n in seen)
+            end={'direct':'интернет без WARP на выходе','warp':'WARP '+here.upper()+' → интернет','block':'заблокировано'}[kind]
+            return ['🧭 По правилам · '+path+' → '+end,'',*steps]
+        if kind!='hop' or len(rows)!=1:return stop('Выход нельзя определить однозначно.')
+        following=rows[0].get('next',{})
+        if (following.get('op')!='forecast-next' or
+                any(following.get(k)!=params[k] for k in ('unit','network','query','port'))):
+            return stop('Данные перехода изменились.')
+        try:validate(following)
+        except ValueError:return stop('Не удалось подтвердить переход.')
+        peer=following['peer']
+        if peer in seen:return stop('Обнаружен повторный переход.')
+        reachable,remote=peer_channel(ui,peer)
+        if not reachable:return stop('Нет канала управления с '+peer.upper()+'.')
+        request=following
+    return stop('Слишком много переходов.')
+
+
+def forecast_report(ui,node,params,caption):
+    from report_cards import text
+    lines=forecast_lines(ui,node,params)
+    lines+=['',caption,'Обычный запрос через VPN. DNS системы может отличаться от DNS клиента и Xray.',
+            'Расчёт в изоляции. Сайт не открывался. Фактический сеанс и состояние резерва не измерены.']
+    text(ui,params['query']+' · '+params['network'].upper()+'/'+params['port'],lines)
+
+
+def check_address(raw):
+    from urllib.parse import urlsplit
+    from route_services import normalize
+    value=raw.strip()
+    if value.lower().startswith(('http://','https://')):
+        parsed=urlsplit(value)
+        if not parsed.hostname or parsed.username is not None:raise ValueError('Укажите адрес без логина.')
+        port=str(parsed.port if parsed.port is not None else (80 if parsed.scheme=='http' else 443))
+        value=parsed.hostname
+    else:port='443'
+    if '/' in value or not 1<=int(port)<=65535:raise ValueError('Укажите один домен или IP.')
+    return normalize(value).split('/')[0],port
+
+
+def diagnostic_profiles(options,node):
+    """Display connections together, keeping each diagnostic binding separate."""
+    from operator_console import node_label
+    from route_diagnostic import MAIN
+    profiles=dict(options.get('profiles',{})) if MAIN in options['cores'] else {}
+    bindings={k:(MAIN,k) for k in profiles}
+    for unit,items in options.get('tests',{}).items():
+        if unit not in options['cores'] or unit==MAIN:continue
+        for row in items:
+            peer=row['peer']
+            if peer:
+                key=row.get('connection') or '@test:'+unit+':'+row['profile']
+                if key in bindings:continue
+                label='🧪 WARP '+node_label(node)+' → '+node_label(peer)+' · ТЕСТ '+str(row['number'])
+            else:
+                key='@exit:'+unit
+                label='ТЕСТ '+str(row['number'])+' · '+('дополнительный выход' if unit=='dkbox2-t8-green' else 'выход')+' на '+node_label(node)
+            profiles[key]=label
+            bindings[key]=(unit,row['profile'])
+    # Older agents only identify a process. Do not infer the cascade direction.
+    if 'tests' not in options:
+        for unit,label in options['cores'].items():
+            if unit!=MAIN:
+                key='@exit:'+unit
+                profiles[key]=label+' · участок на '+node_label(node)
+                bindings[key]=(unit,'')
+    return profiles,bindings
+
+
+def path_actions(data,hops,can_compare,port):
+    actions=[]
+    if data.get('can_forecast'):actions.append(('forecast','🧭 Рассчитать весь путь с проверкой DNS'))
+    if hops:actions.append(('next','🔗 Найти запрос на следующей ноде'))
+    if can_compare:actions.append(('profile','🔀 Этот же сайт через другое подключение'))
+    actions.append(('protocols','⇄ Сравнить TCP и UDP · порт '+port))
+    actions.append(('why','📋 Какие правила влияют на выбор'))
+    if data['events']:actions.append(('events','🕒 Все записи за 15 минут'))
+    actions.append(('settings','⚙ Изменить протокол или порт'))
+    actions.append(('refresh','🔄 Обновить проверку'))
+    return {str(i):action for i,action in enumerate(actions,1)}
+
+
+def explain(ui,node,selected_profile=None):
+    from datetime import datetime
+    from route_diagnostic import validate
+    options=ui.read_payload('routing-diagnose',dict(op='list'),node)
+    if options is None:return
+    if not options.get('cores'):
+        ui.print('Не удалось получить список подключений для проверки. Проверьте состояние ноды.')
+        return
+    profiles,bindings=diagnostic_profiles(options,node)
+    if not profiles:
+        ui.print('Не удалось связать подключения с работающим Xray. Проверка всех пользователей сразу не покажет ваш путь.')
+        return
+    while True:
+        if selected_profile is not None and selected_profile not in bindings:
+            ui.print('Не удалось сопоставить этот профиль с работающим подключением. Проверьте версию меню на входной ноде.')
+            return
+        picked=selected_profile or profile_picker(ui,profiles,f'🔎 Путь до сайта · {ui.console.node_label(node)}',False,diagnostic=True)
+        if not picked:return
+        unit,profile=bindings[picked]
+        caption=profile_info(profiles[picked])[4]
+        ui.title('🔎 Проверить путь до сайта')
+        ui.print(caption)
+        if picked.startswith('@exit:'):ui.print('Проверяется только этот участок. Для всего каскада начните с входной ноды.')
+        ui.print('Сверим правила и журнал за 15 минут. Запрос на сайт не отправляется.')
+        while True:
+            raw=ui.prompt('Домен, IP или ссылка · 0 назад: ').strip()
+            if not raw or raw=='0':break
+            try:
+                query,port=check_address(raw)
+                params=dict(op='trace',unit=unit,profile=profile,query=query,port=port,network='tcp')
+                validate(params)
+                break
+            except ValueError:
+                ui.print('Введите имя сайта, например example.org, или один IP.')
+        if raw and raw!='0':break
+        if selected_profile is not None:return
     while True:
         data=ui.read_payload('routing-diagnose',params,node)
         if not data:return
         if data.get('error'):
             ui.print(data['error'])
             return
-        ui.title('🔎 '+query+' · '+network.upper()+'/'+port)
-        ui.print(cores[unit]+' · '+data['strategy'])
-        ui.print(profile_info(options['profiles'][profile])[4] if profile!='*' else 'Без фильтра по профилю')
-        ui.print('📋 Журнал · последние 15 минут · '+data['source'])
+        ui.title('🔎 '+query+' · '+params['network'].upper()+'/'+params['port'])
+        ui.print(caption)
+        scheme=test_scheme(options,unit,profile,profiles[picked])
         events=sorted(data['events'],key=lambda x:x['last'],reverse=True)
         def event_line(event):
             when=datetime.fromtimestamp(event['last']).strftime('%H:%M:%S')
-            return when+' · '+str(event['hits'])+' × '+ui.route_label(event['target'],node)
+            return when+' · '+str(event['hits'])+' × '+route_target(ui,node,event['target'])
         if events:
+            ui.print('📋 Последняя запись за 15 минут')
             ui.print(event_line(events[0]))
-            ui.print('Последний выбор выхода. Доставка не проверена.')
-        else:ui.print('Выход по журналу не подтверждён.')
-        if data['limited']:ui.print('Журнал прочитан частично.')
-        if data['rules']:
-            first=data['rules'][0]
-            ui.print('🧭 Прогноз · №'+str(first['number'])+' → '+ui.route_label(first['target'],node))
-            if first['uncertain']:ui.print('⚠ Возможное совпадение. Зависит от DNS и условий.')
-        else:ui.print('Прогноз · совпадений не найдено.')
-        if data.get('geo_error'):ui.print('Не удалось проверить геобазу.')
+            ui.print('Виден выбор выхода. Ответ сайта не проверялся.')
+        else:
+            for line in rule_summary(ui,node,data):ui.print(line)
+            disabled='выключен' in data['source']
+            unavailable=any(k in data['source'].lower() for k in ('не удалось','не входит'))
+            if disabled:ui.print('📋 Журнал выключен. Фактический путь не виден.')
+            elif unavailable:ui.print('⚠ Не удалось прочитать журнал. Фактический путь неизвестен.')
+            else:ui.print('📋 За 15 минут выход по журналу не подтверждён.')
+            if not (disabled or unavailable):ui.print('Откройте сайт через этот профиль и обновите проверку.')
+        if data['limited']:ui.print('⚠ Доступна только часть журнала.')
+        if data.get('geo_error'):ui.print('⚠ Не удалось проверить категории адресов.')
         hops=[e for e in events if e.get('next')]
-        ui.menu('1. 🔄 Обновить')
-        if hops:ui.menu('2. 🔗 Сверить переход на следующую ноду')
-        ui.menu('3. 📋 Совпадения по правилам')
-        if events:ui.menu('4. 🕒 Все найденные события')
+        if not events and data.get('can_forecast'):
+            ui.print('Для расчёта до выхода выберите пункт 1. Сайт открывать не нужно.')
+        actions=path_actions(data,hops,selected_profile is None and len(profiles)>1,params['port'])
+        for key,(_,label) in actions.items():ui.menu(key+'. '+label)
         ui.menu('0. Назад · M. Главное меню')
-        action=ui.prompt()
-        if action=='2' and hops:
+        action=actions.get(ui.prompt(),('back',))[0]
+        if action=='profile':
+            other=profile_picker(ui,{k:v for k,v in profiles.items() if k!=picked},'🔀 '+query+' · другое подключение',False,diagnostic=True)
+            if other:
+                picked=other
+                unit,profile=bindings[picked]
+                params=dict(params,unit=unit,profile=profile)
+                validate(params)
+                caption=profile_info(profiles[picked])[4]
+        elif action=='forecast':
+            forecast_report(ui,node,params,caption)
+        elif action=='protocols':
+            compare_protocols(ui,node,params,data,caption,scheme)
+        elif action=='next':
             check_next(ui,node,hops,params)
             ui.prompt('Enter — вернуться к первой ноде ')
-        elif action in ('3','4'):
+        elif action in ('why','events'):
             from report_cards import text
-            if action=='4':
+            if action=='events':
                 text(ui,'🕒 Журнал · '+query,[event_line(e) for e in events])
             else:
-                lines=['Проверяется запущенное ядро. Срабатывает первое подходящее правило.']
-                if data['categories']:lines.append('Категории · '+', '.join(data['categories']))
-                for row in data['rules']:
-                    lines.append('№ '+str(row['number'])+' · '+ui.route_label(row['target'],node)+
-                        (' · возможно' if row['uncertain'] else ' · если выше нет совпадения'))
-                lines.append('Показано '+str(len(data['rules']))+' из '+str(data['count']))
-                text(ui,'🧭 Прогноз · '+query,lines)
-        elif action!='1':return
+                lines=[caption,*rule_summary(ui,node,data,True)]
+                if scheme:lines+=['','Начальные настройки профиля. Действующие правила могут отличаться.',*scheme]
+                lines+=['','Показан выбор на '+str(ui.console.node_label(node))+'. Выход на следующей ноде проверяется отдельно.',
+                        'Если приложение открывает сайт без VPN, сервер запроса не увидит. Для HTTP/3 выберите UDP, порт 443.']
+                text(ui,'🧭 Как выбирается путь · '+query,lines)
+        elif action=='settings':
+            network=choose(ui,'Как приложение обращается к сайту?',{'tcp':'TCP · сайт или приложение','udp':'UDP · например HTTP/3'})
+            if not network:continue
+            while True:
+                port=ui.prompt('Порт · Enter 443 · 0 назад: ').strip() or '443'
+                if port=='0':break
+                if port.isascii() and port.isdigit() and len(port)<=5 and 1<=int(port)<=65535:
+                    params.update(network=network,port=port)
+                    break
+                ui.print('Укажите один порт от 1 до 65535.')
+        elif action!='refresh':return
 
 
 def check_next(ui,node,hops,params):
     from datetime import datetime
     from route_diagnostic import validate
     pick='0' if len(hops)==1 else choose(ui,'Переход для проверки',
-            {str(i):row['target'] for i,row in enumerate(hops)})
+            {str(i):route_target(ui,node,row['target']) for i,row in enumerate(hops)})
     if pick is None:return
     request=hops[int(pick)]['next']
     if not isinstance(request,dict) or request.get('op')!='next':
@@ -851,15 +1185,13 @@ def check_next(ui,node,hops,params):
     ui.print('Ищем тот же адрес, порт и протокол в пределах 5 секунд.')
     for event in data['events']:
         ui.print(datetime.fromtimestamp(event['last']).strftime('%H:%M:%S')+' · '+
-                 str(event['hits'])+' × '+ui.route_label(event['target'],peer))
+                 str(event['hits'])+' × '+route_target(ui,peer,event['target']))
     if data['events']:
         ui.print('Общий канал может обслуживать несколько клиентов. Совпадение не доказывает доставку конкретного запроса.')
     else:
         ui.print('События на второй ноде не совпали. Итоговый выход не подтверждён.')
     if data['limited']:ui.print('Журнал прочитан частично.')
-    for rule in data['rules'][:4]:
-        ui.print('По правилам № '+str(rule['number'])+' · '+ui.route_label(rule['target'],peer)+
-                 (' · возможно' if rule['uncertain'] else ' · если нет совпадения выше'))
+    for line in rule_summary(ui,peer,data):ui.print(line)
 
 
 def refresh_notice(result):

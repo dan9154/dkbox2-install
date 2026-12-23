@@ -67,12 +67,14 @@ def domain_prepare(request):
         raise ValueError('Настройки выхода изменились')
     updated,offer=model.allocate(config,catalog,node,source,token)
     mode=request.get('mode','ru')
-    if mode not in model.DOMAIN_MODES:raise ValueError('Неизвестный режим канала')
+    if mode not in model.DOMAIN_MODES and mode!='video6':raise ValueError('Неизвестный режим канала')
     if request.get('youtube'):
         import warp_slots
         if mode!='warp' or request['youtube'] is not True:raise ValueError('Некорректная проверка')
         if not warp_slots.status('auto').get('healthy'):return dict(ok=True,unavailable=True)
-    try:model.attach_domain(updated,offer,mode)
+    try:
+        if request.get('standby'):model.attach_domain(updated,offer,mode,standby=True)
+        else:model.attach_domain(updated,offer,mode)
     except ValueError as exc:
         if 'проверки WARP' in str(exc) or 'нужен WARP' in str(exc):return dict(ok=True,unavailable=True)
         raise
@@ -420,6 +422,9 @@ def handle(request):
     expected['warp-reserved-set']={'action','operation','choice','family','expected'}
     expected['clone']={'action','operation','entry','uuid'}
     expected['domain-plan']={'action','entry','operation'}
+    if 'standby' in request:
+        if request['standby'] is not True or request.get('mode') not in ('ru','video6'):raise ValueError('Invalid standby')
+        expected['domain-plan'].add('standby')
     if 'mode' in request:expected['domain-plan'].add('mode')
     if 'youtube' in request:expected['domain-plan'].add('youtube')
     expected['domain-prepare']=expected['domain-plan']|{'expected'}

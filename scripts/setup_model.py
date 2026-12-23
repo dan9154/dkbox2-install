@@ -91,7 +91,7 @@ def steps(values):
              ('sync','Синхронизация'),('timecode','Позиция просмотра'),('tracks','Дорожки'),('transcoding','Перекодирование'),('weblog','Веб-журнал')],
              'Метаданные включены всегда. Выберите нужное; перекодирование требует ресурсов.',multiple=True)]
     services += [field('dns','Собственный DNS: OxiDNS / DoH / DoT','yes',YES),
-        field('warp','Установить WARP','yes',YES,'Для новых каскадов доступны схемы 1–7. Пользователи сохраняют свои назначения.'),
+        field('warp','Установить WARP','yes',YES,'На прямом входе РФ YouTube работает только через WARP. Для каскадов доступны схемы 1–7.'),
         field('standalone_ts','Отдельный TorrServer','no',YES),field('telegram','Telegram-прокси','no',YES)]
     if v.get('warp','yes')=='yes':
         services.append(field('warp_pairs','WARP при добавлении ноды','pick',
@@ -293,6 +293,10 @@ def summary(node,args):
         if node.get(key):rows.append((label,node[key]))
     for key,label in [('--dns','Свой DNS'),('--warp','WARP'),('--torrserver','Встроенный TS'),('--standalone-torrserver','Отдельный TS'),('--telegram','Telegram-прокси')]:
         rows.append((label,'Установить' if args[args.index(key)+1]=='yes' else 'Не устанавливать'))
+    if node.get('routing_region')=='ru':
+        enabled=args[args.index('--warp')+1]=='yes'
+        rows.append(('YouTube · прямой вход РФ','WARP этой ноды · предпочтение региона RU' if enabled
+                     else 'Закрыт до настройки WARP'))
     if node.get('warp_pairs'):
         rows.append(('Каскады WARP · 1–7',{'pick':'Выбор в меню','base':'Базовые пары','all':'Все сочетания'}[node['warp_pairs']]+' · после подтверждения'))
     rows.append(('Проверка IP сервера','IPOnDemand · защита DNS' if node.get('server_routing')=='ondemand' else 'IPIfNonMatch'))

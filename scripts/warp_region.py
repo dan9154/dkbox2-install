@@ -88,7 +88,7 @@ def change(config,profile,value,*,stage=False,first=19640):
     if not api.get('listen','').startswith('127.0.0.1:'):raise ValueError('Нужен локальный Xray API')
     if 'RoutingService' not in api.setdefault('services',[]):api['services'].append('RoutingService')
     rules.insert(pos,row);groups.append(bal);outs.extend(pair)
-    if value.startswith('youtube-'):
+    if value.startswith('youtube-') or value=='all-RU':
         import warp_region_pool
         warp_region_pool.attach(result,key)
         warp_region_pool.seed(result,key,value[-2:],required=first is None)
@@ -115,7 +115,7 @@ def prepare(config,profile,value,*,stage=False):
             except (OSError,ValueError,subprocess.SubprocessError):continue
         if sample.get('ok') and warp_health.fresh_api(sample,time.time()):
             choices.append((sample.get('region')==value[-2:],-port))
-    if not choices and value.startswith('youtube-'):
+    if not choices and (value.startswith('youtube-') or value=='all-RU'):
         return change(config,profile,value,stage=stage,first=None)
     if not choices:raise ValueError('Нет свежей успешной проверки YouTube. Настройки сохранены без изменений')
     return change(config,profile,value,stage=stage,first=-max(choices)[1])

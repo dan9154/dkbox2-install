@@ -67,7 +67,7 @@ class Terminal:
                 if 0<=y<h-1:
                     try:s.addstr(y,2 if w>4 else 0,clip(text,width),attr)
                     except c.error:pass
-            put(0,'DKBOX 2.0  /  Установка',c.color_pair(1) if c.has_colors() else c.A_BOLD)
+            put(0,'DKBOX 2.0  /  '+getattr(self,'section','Установка'),c.color_pair(1) if c.has_colors() else c.A_BOLD)
             put(1,title,c.A_BOLD)
             put(2,'─'*width)
             viewport=max(1,h-7)
@@ -224,6 +224,31 @@ class Terminal:
             elif k=='backspace' and position:value=value[:position-1]+value[position:];position-=1
             elif k=='delete':value=value[:position]+value[position+1:]
             elif len(k)==1 and ord(k)>=32 and len(value)<12000:value=value[:position]+k+value[position:];position+=1
+
+
+def run_operator(callback):
+    """Keep secret messages in curses. Share SSH navigation for choices."""
+    import operator_console as console
+    if not console.cursor_enabled():return run(callback,plain=True)
+
+    class Operator:
+        def select(self,title,items,initial=0,help=''):
+            choices=[(str(i),v) for i,(_,v) in enumerate(items,1)]
+            back=next((str(i) for i,(k,_) in enumerate(items,1) if k=='back'),None)
+            answer=console.cursor(title,[(k,v) for k,v in choices if k!=back],help,
+                                  initial='0' if back==str(initial+1) else str(initial+1),
+                                  cancel=items[int(back)-1][1].lstrip('← ') if back else 'Назад')
+            if answer=='M':raise Cancel()
+            if answer=='0':return 'back' if back else None
+            return items[int(answer)-1][0]
+
+        def message(self,title,text):
+            def show(ui):
+                ui.section='Управление'
+                ui.message(title,text)
+            run(show)
+    try:return callback(Operator())
+    except Cancel:raise SystemExit(42)
 
 
 def run(callback,plain=False):

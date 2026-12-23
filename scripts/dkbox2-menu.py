@@ -47,4 +47,9 @@ def xray_menu():
   print('Конфигурация прошла проверку' if p.returncode==0 else p.stderr)
  elif choice=='2':subprocess.run(['journalctl','-u','dkbox-xray','-n','60','--no-pager'])
 
-if __name__=='__main__':native_main(dns_menu,xray_menu)
+if __name__=='__main__':
+ import sys
+ if sys.argv[1:] in (['console-routes'],['console-cascades'],['console-priority']) and os.getenv('SSH_ORIGINAL_COMMAND')=='console':
+  from management_ui import console_section
+  console_section(sys.argv[1])
+ else:native_main(dns_menu,xray_menu)

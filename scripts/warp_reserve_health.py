@@ -1,4 +1,4 @@
-"""Read-only YouTube probes; bounded override of owned Xray reserve groups only."""
+"""Service and transport probes; bounded override of owned Xray reserve groups only."""
 import json,time,subprocess,hashlib,ipaddress,copy,tempfile,os,socket
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -45,6 +45,12 @@ def web_sample(port,checks):
  return sample
 
 
+def video_group_only(routing,tag):
+ from server_routing import YOUTUBE
+ rules=[r for r in routing['rules'] if r.get('balancerTag')==tag]
+ return bool(rules) and all(r.get('domain') and set(r['domain'])<=set(YOUTUBE) for r in rules)
+
+
 def regional_groups(config,rows,root=Path('/var/lib/dkbox2/relay-exit')):
  # Cross-node groups are bound to an exact generated profile and terminal
  # groups to a committed lease. Ordinary YouTube groups retain their policy.
@@ -58,12 +64,16 @@ def regional_groups(config,rows,root=Path('/var/lib/dkbox2/relay-exit')):
    if entries.get(tag)==row['fallback'] and row['fallback'].startswith('managed-chain-warp-'):
     row.update(region='entry',country='RU')
  for row in rows:
+  if row['tag'].startswith('dkbox-warp-profile-list-'):
+   import warp_priority
+   warp_priority.register(config,row)
+   continue
   custom=re.fullmatch(r'dkbox-warp-profile-[a-f0-9]{24}-geo-(?:youtube|all)-([A-Z]{2})-reserve',row['tag'])
   if row['tag']==WEB_AUTO:
    # Same failover hysteresis, without an application or country requirement.
    row.update(region='transport',country=None)
    continue
-  if row['tag'] in (RULE_REGION,WEB_REGION):
+  if row['tag'] in (RULE_REGION,WEB_REGION,'dkbox-warp-profile-ru-youtube-reserve'):
    row.update(region='local',country='RU')
    continue
   if custom:
@@ -83,9 +93,64 @@ def regional_groups(config,rows,root=Path('/var/lib/dkbox2/relay-exit')):
       and state.get('forward',{}).get('choice',{}).get('traffic')=='youtube'):
    row['region']='local'
  for row in rows:
-  if row.get('region')=='local' and '-geo-all-' not in row['tag']:
+  if row.get('region')=='local' and ('-geo-all-' not in row['tag'] or row.get('country')=='RU'):
    attached=warp_region_pool.attached(config,row['tag'])
+   if '-geo-all-' in row['tag']:
+    attached={p:o for p,o in attached.items() if p in warp_region_pool.SLOTS}
    if attached:row['extras']={p:o['tag'] for p,o in attached.items()}
+ # The disposable YouTube default has no permanent extra outbounds. Reuse
+ # validated WARP listeners, including video-only ones for this group alone.
+ default=by_tag.get('dkbox-warp-profile-ru-youtube-reserve')
+ if default:
+  video_only=video_group_only(config['routing'],default['tag']) or config.get('_runtime_video_only') is True
+  for row in rows:
+   if row is default or row.get('region')!='local' or row.get('country','RU')!='RU':continue
+   for port,out in warp_region_pool.attached(config,row['tag']).items():
+    if port in warp_region_pool.SLOTS or (video_only and warp_region_pool.UNITS[port][2]=='t8-trace'):
+     default.setdefault('extras',{}).setdefault(port,out['tag'])
+
+
+def split_web_groups(config,rows):
+ # A catch-all rule may ignore YouTube health ONLY when a separate, earlier
+ # group handles the entire generated YouTube set for the exact same user.
+ import collections,re
+ from server_routing import YOUTUBE
+ rules=config.get('routing',{}).get('rules',[])
+ counts=collections.Counter(r.get('balancerTag') for r in rules)
+ by_tag={r['tag']:r for r in rows}
+ out={o.get('tag'):o for o in config.get('outbounds',[])}
+ for video,other in zip(rules,rules[1:]):
+  base=other.get('balancerTag')
+  dedicated=video.get('balancerTag')
+  if base not in by_tag or dedicated not in by_tag:continue
+  if counts[base]!=1 or counts[dedicated]!=1:continue
+  if not re.fullmatch(r'dkbox-warp-profile-[a-f0-9]{24}-reserve',base):continue
+  if not re.fullmatch(re.escape(base[:-8])+r'-geo-youtube-[A-Z]{2}-reserve',dedicated):continue
+  row=by_tag[base]
+  if row.get('initial') or row.get('region') or row.get('priority') or row.get('extras'):continue
+  if row['fallback']!=base+'-fallback' or {row['port'],local_port(out.get(row['fallback'],{}))}!={19640,19660}:continue
+  if set(other)!={'type','ruleTag','balancerTag','user','network'}:continue
+  if other['ruleTag']!=base or other['type']!='field' or other['network']!='tcp,udp':continue
+  if not isinstance(other['user'],list) or not other['user']:continue
+  if set(video.get('domain') or [])!=set(YOUTUBE):continue
+  if video==dict(other,ruleTag=dedicated,balancerTag=dedicated,domain=video['domain']):
+   row['split_web']=True
+
+
+def uses_web(row):
+ return row.get('tag') in WEB_GROUPS or row.get('split_web',False)
+
+
+def video_rows(config,rows):
+ split_web_groups(config,rows)
+ # A shared group serving other services must not change its route after
+ # a YouTube-specific address failure. Only approved balancers are eligible.
+ for r in rows:
+  tag=r['tag']
+  if r.get('priority') or tag in WEB_GROUPS or '-geo-all-' in tag:continue
+  if (video_group_only(config['routing'],tag) or
+      tag=='dkbox-warp-profile-ru-youtube-reserve' and config.get('_runtime_video_only') is True):
+   r['video_check']=True
 
 
 def regional_inventory():
@@ -116,20 +181,22 @@ def local_sample(samples,key,now):
  probe=samples.get('region:'+key,{})
  api=samples.get(key,{})
  # Do not advertise a good watch page when the API rejects the same exit.
- if warp_health.fresh_api(api,now) and api.get('http_code') in (403,429):
+ if (warp_health.fresh_api(api,now) and api.get('http_code') in (403,429)
+     and not (probe.get('comments_api') and probe.get('ok')
+              and probe.get('checked_at',0)>api['checked_at'])):
   return dict(probe,ok=False,http_code=api['http_code'],reason='rejected',checked_at=api['checked_at'])
  return probe
 
 
 def pool_choice(samples,prior,now):
  pair=[local_sample(samples,k,now) or dict(checked_at=now,ok=False) for k in ('19640','19660')]
- decision=region_choice(prior,*pair,False,now)
+ decision=region_choice(prior,*pair,False,now,sticky=True)
  i=int(decision['forced'])
  ok=pair[i].get('ok') and warp_health.fresh_api(pair[i],now)
  return dict(decision,selected=('ipv4-only','ipv6-only')[i] if ok else None,checked_at=now)
 
 
-def region_choice(previous,primary,fallback,remote,now,country='RU'):
+def region_choice(previous,primary,fallback,remote,now,country='RU',sticky=False):
  # forced=True selects the downstream relay (or second local slot).
  active=bool(previous.get('forced'))
  pair=(primary,fallback)
@@ -145,6 +212,8 @@ def region_choice(previous,primary,fallback,remote,now,country='RU'):
   result['status']='both_unhealthy'
   return result
  want=bool(max(good,key=lambda i:(bool(country) and pair[i].get('region')==country,i==int(remote))))
+ if sticky and country=='RU' and active in good and pair[active].get('region')=='RU':
+  return result
  if want==active:return result
  if active not in good:
   result.update(forced=want,status='reserve' if want else 'primary')
@@ -160,10 +229,17 @@ def region_choice(previous,primary,fallback,remote,now,country='RU'):
 
 def selection(previous,primary,fallback,row,version,now):
  prior=previous.get('automatic',previous)
- if row.get('region'):
+ if row.get('split_web'):
+  # Keep a healthy current path, including a reserve already in use at upgrade.
+  forced=bool(prior.get('forced'))
+  good=[s.get('ok') and warp_health.fresh_api(s,now) for s in (primary,fallback)]
+  if not good[forced] and good[not forced]:forced=not forced
+  automatic=dict(forced=forced,status=('reserve' if forced else 'primary') if any(good) else 'both_unhealthy')
+ elif row.get('region'):
   # For local groups the original verified listener may be IPv6.
   prefer_second=row['region']=='remote' or row['port']==19660 and row.get('fallback_key')=='19640'
-  automatic=region_choice(prior,primary,fallback,prefer_second,now,row.get('country','RU'))
+  automatic=region_choice(prior,primary,fallback,prefer_second,now,row.get('country','RU'),
+                          sticky=row['region']=='local')
  else:automatic=choose(prior,primary,fallback)
  value=dict(automatic);hold=test_hold(row,version,now)
  target=row['fallback'] if automatic['forced'] else None
@@ -215,7 +291,7 @@ def route_probe_config(config,tag,port):
  c['log']={'loglevel':'none'}
  return c
 
-def route_probe(config,tag,*,regional=False):
+def route_probe(config,tag,*,regional=False,probe=None):
  """Probe a remote reserve through an isolated copy, never the main core."""
  with socket.socket() as sock:
   sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
@@ -227,10 +303,13 @@ def route_probe(config,tag,*,regional=False):
    for _ in range(100):
     if process.poll() is not None:break
     try:
-     with socket.create_connection(('127.0.0.1',port),timeout=.1):
-      if regional:return warp_health.regional_probe(port,ephemeral=True,remote=True)
-      return warp_health.youtube_api(port,ephemeral=True)
-    except OSError:time.sleep(.1)
+     with socket.create_connection(('127.0.0.1',port),timeout=.1):pass
+    except OSError:
+     time.sleep(.1)
+     continue
+    if probe is not None:return probe(port)
+    if regional:return warp_health.regional_probe(port,ephemeral=True,remote=True)
+    return warp_health.youtube_api(port,ephemeral=True)
    return {'ok':False,'reason':'probe_core_unavailable','checked_at':time.time()}
   finally:
    if process.poll() is None:
@@ -265,8 +344,12 @@ def selected_pairs(endpoint,groups):
 
 def probe_routes(config,rows):
  """Use trusted source data for probes. Only the active tag comes from Xray."""
- routes={r['fallback'] for r in rows if r['fallback_key'].startswith('route:')}
- if not routes or not PAIR_RUNTIME.is_file():return config,{}
+ routes={r['fallback'] for r in rows if r.get('fallback_key','').startswith('route:')}
+ if not PAIR_RUNTIME.is_file():return config,{}
+ from warp_priority import channel
+ present={o['tag'] for o in config['outbounds']}
+ routes.update(channel(n) for r in rows for n in r.get('priority',[]) if n!='.' and channel(n) in present)
+ if not routes:return config,{}
  import dual_links,warp_reserve
  rendered,_=dual_links.compile_links(config)
  out={o['tag']:o for o in rendered['outbounds']}
@@ -286,8 +369,10 @@ def probe_routes(config,rows):
 
 def probe_delay(sample,active,recovering):
  """Back off explicit API refusals without delaying the first failover."""
+ if sample.get('reason')=='egress_changed':return 20
  if sample.get('http_code') in (403,429):
   count=sample.get('refusals',1)
+  if sample.get('http_code')==403 and count>=2:return min(180,60*count)
   if sample.get('rejection')=='automated_queries' or sample.get('http_code')==429:
    return min(180,60*count)
   return min(90,30*count)
@@ -304,8 +389,25 @@ def youtube_only(config,tag):
  rules=[r for r in config.get('routing',{}).get('rules',[]) if r.get('balancerTag')==tag]
  return bool(tag and rules) and all('geosite:youtube' in (r.get('domain') or []) for r in rules)
 
+def shared_api(probe,old):
+ # Reuse a completed comments POST only for the exact same local listener.
+ # A cache hit must not count as another success or another rejection.
+ if not probe.get('comments_api') or probe.get('checked_at',0)<=old.get('checked_at',0):
+  return None
+ code=probe.get('http_code')
+ if code not in (403,429) and not (code==200 and probe.get('ok')):return None
+ result=dict(name='YouTube API',ok=code==200,http_code=code,checked_at=probe['checked_at'],
+             reason='ok' if code==200 else 'rejected',source='comments')
+ if code!=200:
+  result.update(refusals=min(3,old.get('refusals',0)+1),rejection=probe.get('rejection'))
+ return result
+
+
 def observations(config,rows,old,now):
  targets={}
+ # Only a pending, attached, preferred exit qualifies for a faster second
+ # observation. Shared exits are still probed once per cycle across profiles.
+ confirming={r['confirm_extra'] for r in rows if r.get('confirm_extra') in r.get('extras',{})}
  # Observe installed local slots even when no profile has been assigned yet.
  import warp_auto
  shared=warp_auto.shared()
@@ -323,20 +425,35 @@ def observations(config,rows,old,now):
  probe_config,selected=probe_routes(config,rows)
  active={str(r['port']) for r in rows}
  recovering={str(r['port']) for r in rows if r.get('recovering')}
+ # Only speed up positive confirmations of the preferred hop. Listener
+ # health, player and comments have separate cache keys and refusal budgets.
+ for r in rows:
+  if r.get('confirm_priority'):recovering.add('region:'+r['confirm_priority'])
+  if r.get('confirm_return'):
+   preferred=r['fallback_key'] if r['region']=='remote' else str(r['port'])
+   recovering.add('region:'+preferred)
  active.update(r['fallback_key'] for r in rows if r.get('recovering'))
  # Keep regional results separate from standard service health.
  regional=set()
  try:
   node=json.loads(Path('/opt/dkbox2/config/node.json').read_bytes())
-  if node.get('routing_region','ru' if node.get('node')=='ru' else 'foreign')=='foreign':
+  if node.get('node'):
    for key in ('19640','19660'):
     if key in targets:
      regional.add('region:'+key)
      targets['region:'+key]=targets[key]
  except (OSError,ValueError):pass
  for r in rows:
-  if r.get('tag')==WEB_AUTO:continue
-  if not r.get('region') and youtube_only(config,r.get('tag')):
+  if r.get('tag')==WEB_AUTO or r.get('split_web'):continue
+  for node in r.get('priority',[]):
+   if node=='.':continue
+   from warp_priority import channel
+   tag=channel(node)
+   if out.get(tag,{}).get('protocol')!='vless':continue
+   key='region:route:'+tag
+   regional.add(key)
+   targets[key]=('route',tag)
+  if not r.get('region') and (r.get('video_check') or youtube_only(config,r.get('tag'))):
    r['check_player']=True
   if not (r.get('region') or r.get('check_player')):continue
   for key in (str(r['port']),r['fallback_key']):
@@ -345,10 +462,14 @@ def observations(config,rows,old,now):
    if key.startswith('route:') and not any(
        x['fallback_key']==key and not x.get('region') and not youtube_only(config,x.get('tag')) for x in rows):
     targets.pop(key,None)
+ if config.get('_video6_ports'):
+  for port in (19660,19640):
+   regional.add('region:'+str(port))
+   targets['region:'+str(port)]=('local',port)
  extra_ports={p for row in rows for p in row.get('extras',{})}
+ import warp_region_pool
  if extra_ports or regional.intersection({'region:19640','region:19660'}):
-  import warp_region_pool
-  for port in warp_region_pool.discover():
+  for port in (config['_video6_slots'] if '_video6_slots' in config else warp_region_pool.discover()):
    key='region:'+str(port)
    regional.add(key)
    targets[key]=('extra',port)
@@ -369,6 +490,9 @@ def observations(config,rows,old,now):
   if path is None:return key,{'ok':False,'reason':'route_unknown','checked_at':now}
   if target in selected and cached.get('path')!=path:cached={}
   ttl=probe_delay(cached,key in active or key in regional,key in recovering)
+  if (kind=='extra' and target in confirming and cached.get('successes')==1
+      and cached.get('ok') and cached.get('http_code')==200):
+   ttl=min(ttl,15)
   if regional and kind=='route' and key not in budget and not force and due(key):
    if 0<=now-cached.get('checked_at',0)<=300:return key,cached
    return key,{'ok':False,'reason':'deferred','checked_at':0}
@@ -378,10 +502,10 @@ def observations(config,rows,old,now):
     if kind=='extra':
      sample=warp_region_pool.probe(target)
      if sample.get('ok'):
-      repeat=(cached.get('ok') and cached.get('region')==sample.get('region')
+      repeat=(cached.get('ok') and cached.get('region')==sample.get('region') and not warp_region_pool.moved(cached,sample)
               and 0<sample['checked_at']-cached.get('checked_at',0)<300)
       sample['successes']=min(2,1+cached.get('successes',1)) if repeat else 1
-    elif kind=='local':sample=warp_health.regional_probe(target)
+    elif kind=='local':sample=warp_region_pool.measured(target)
     else:sample=dict(route_probe(probe_config if target in selected else config,path,regional=True),path=path)
    elif kind=='local':sample=warp_health.youtube_api(target)
    elif target not in selected:sample=route_probe(config,target)
@@ -390,13 +514,26 @@ def observations(config,rows,old,now):
     sample=dict(sample,refusals=min(3,cached.get('refusals',0)+1))
    return key,sample
   except (OSError,ValueError,subprocess.SubprocessError):return key,{'ok':False,'reason':'probe_failed','checked_at':time.time()}
+ paired={k for k,(kind,_) in targets.items() if kind=='local' and 'region:'+k in regional}
+ def batch(item):
+  key,(kind,target)=item
+  if key not in paired:return [check(item)]
+  region='region:'+key
+  cached=old.get(key,{})
+  if cached.get('http_code') in (403,429) and not due(key):
+   # No second POST during the explicit refusal cooldown.
+   return [(key,cached),(region,old.get(region) or cached)]
+  _,probe=check((region,targets[region]))
+  api=shared_api(probe,cached)
+  return [(region,probe),(key,api) if api else check(item)]
  with ThreadPoolExecutor(max_workers=2) as pool:
-  samples=dict(pool.map(check,targets.items()))
+  work=[i for i in targets.items() if not (i[0].startswith('region:') and i[0][7:] in paired)]
+  samples=dict(pair for results in pool.map(batch,work) for pair in results)
   # Never promote a successful but old sample after an active exit fails.
   # Refresh once per target, even when several groups share the same slot.
   refresh=set()
   for row in rows:
-   if row.get('tag') in WEB_GROUPS:continue
+   if uses_web(row):continue
    detailed=row.get('region') or row.get('check_player')
    current,other=str(row['port']),row['fallback_key']
    if row.get('recovering'):current,other=other,current
@@ -421,12 +558,37 @@ def observations(config,rows,old,now):
   excess=remote[max(0,6-len(budget)):]
   for k in excess:
    samples[k]=dict(ok=False,reason='deferred',checked_at=0)
-  samples.update(pool.map(lambda key:check((key,targets[key]),True),refresh-set(excess)))
-  if any(r.get('tag') in WEB_GROUPS for r in rows):
+  # A mixed group and a video group can promote the same local listener
+  # together. Let the full probe finish before scheduling another /next.
+  deferred_api={k for k in paired & refresh if 'region:'+k in refresh}
+  def confirm(key):
+   return check((key,targets[key]),True)
+  samples.update(pool.map(confirm,refresh-set(excess)-deferred_api))
+  for k in paired:
+   shared=shared_api(samples['region:'+k],samples[k])
+   if shared:
+    samples[k]=shared
+    deferred_api.discard(k)
+  samples.update(pool.map(confirm,deferred_api))
+  if any(uses_web(r) for r in rows):
    for port in (19640,19660):
     k='web:'+str(port)
     prior=old.get(k,{})
     samples[k]=prior if 0<=now-prior.get('checked_at',0)<30 else web_sample(port,samples)
+   for port in {p for r in rows if r.get('tag')==WEB_REGION for p in r.get('extras',{})}:
+    key='web:'+str(port)
+    hint=samples.get('region:'+str(port),{})
+    prior=old.get(key,{})
+    if not hint or not warp_region_pool.current_sample(port,hint):continue
+    if warp_region_pool.current_sample(port,prior) and 0<=now-prior.get('checked_at',0)<30:
+     samples[key]=prior
+     continue
+    try:probe=warp_region_pool.probe(port,web=True,hint=hint)
+    except (OSError,ValueError,subprocess.SubprocessError):continue
+    if probe.get('ok'):
+     probe['successes']=2 if (prior.get('ok') and prior.get('region')==probe.get('region')
+       and warp_region_pool.current_sample(port,prior) and warp_health.fresh_api(prior,now)) else 1
+    samples[key]=probe
   return samples
 
 def decision(previous,ok):
@@ -443,6 +605,9 @@ def groups(config):
   import warp_region_pool
   initial=warp_region_pool.starting_port(config,b)
   guarded=bool(initial) or b=={'tag':tag,'selector':[tag+'-primary'],'strategy':{'type':'random'}}
+  if tag.startswith('dkbox-warp-profile-list-'):
+   if out.get(tag+'-closed')!={'tag':tag+'-closed','protocol':'blackhole'}:raise ValueError('Missing video guard')
+   guarded=guarded or b==dict(tag=tag,selector=[tag+'-closed'],strategy=dict(type='random'))
   if not guarded and (b.get('selector')!=[tag+'-primary'] or b.get('strategy')!={'type':'leastPing'}):raise ValueError('Unexpected reserve group')
   primary=out.get(tag+'-primary',{});fallback=out.get(tag+'-fallback' if guarded else b.get('fallbackTag'),{})
   if guarded and {local_port(primary),local_port(fallback)}!={19640,19660}:raise ValueError('Unexpected regional WARP listeners')
@@ -479,9 +644,205 @@ def effective_groups(config,rows):
  return [r for r in rows if r['tag'] not in aliases],aliases
 
 
+def stability(previous,checks,now):
+ """Five minute buckets, one observation per probe, independent of user count."""
+ import warp_region_pool
+ stats={}
+ for key in checks:
+  kind,_,port=key.partition(':')
+  if kind not in ('web','region') or not port.isdigit():continue
+  sample=local_sample(checks,port,now) if kind=='region' else checks[key]
+  ident=port if kind=='region' else key
+  before=previous.get(ident,{})
+  if (not warp_region_pool.current_sample(int(port),{'checked_at':before.get('last',0)})
+      or warp_region_pool.moved(before,sample)):
+   before={}
+  bins=[b[:] for b in before.get('bins',[]) if now-86400 < b[0] <= now]
+  last=before.get('last',0)
+  t=sample.get('checked_at',0)
+  if (t>last and warp_health.fresh_api(sample,now) and 'ok' in sample
+      and sample.get('reason')!='deferred' and warp_region_pool.current_sample(int(port),sample)):
+   start=int(t//300)*300
+   if not bins or bins[-1][0]!=start:bins.append([start,0,0,0])
+   ok=bool(sample['ok']) and sample.get('http_code') not in (403,429)
+   bins[-1][1]+=1
+   bins[-1][2]+=int(ok)
+   bins[-1][3]+=int(ok and sample.get('region')=='RU')
+   last=t
+  if bins:
+   total,ok,ru=map(sum,zip(*(b[1:] for b in bins)))
+   stats[ident]=dict(last=last,bins=bins,total=total,ok=ok,ru=ru)
+   if sample.get('egress'):stats[ident]['egress']=sample['egress']
+ return stats
+
+
+def describe_choice(row,value,primary,fallback,checks,now):
+ if not row.get('region') or row.get('country','RU')!='RU':return
+ pair=[row['port'],int(row['fallback_key']) if row['fallback_key'].isdigit() else 'peer']
+ value['scope']=('web' if row['tag'] in WEB_GROUPS else 'all' if '-geo-all-' in row['tag']
+                 else 'chain' if 'peer' in pair else 'youtube')
+ import warp_region_pool
+ if 'selected_port' in value:
+  if row.get('priority'):
+   active=local_sample(checks,str(value['selected_port']),now)
+   value['distinct_ru']=any(
+       other.get('ok') and other.get('region')=='RU' and warp_health.fresh_api(other,now)
+       and (p in pair or other.get('successes',0)>=2)
+       and warp_region_pool.distinct(active,other)
+       for p in [*pair,*row.get('extras',{})] for other in [local_sample(checks,str(p),now)])
+  return
+ value['distinct_ru']=warp_region_pool.distinct(primary,fallback)
+ i=int(value['forced'])
+ samples=[primary,fallback]
+ ready=[s.get('ok') and warp_health.fresh_api(s,now) and s.get('http_code') not in (403,429) for s in samples]
+ value.update(selected_port=pair[i],selected_region=samples[i].get('region') if ready[i] else None,
+              ready_ru=sum(bool(r and s.get('region')=='RU') for r,s in zip(ready,samples)))
+
+
+def regional_history(old,state,now):
+ """Record the selected listener and probe, never user requests or addresses."""
+ history=list(old.get('regional_history',[]))[-256:]
+ last={row['group']:row for row in history}
+ for group,current in state['groups'].items():
+  port=current.get('selected_port')
+  if port is None:continue
+  # A failed override is not proof of the route used by Xray.
+  def sample(p):
+   if p=='peer':return current.get('fallback_youtube',{})
+   if current.get('scope')=='web':
+    return state['api_checks'].get('web:'+str(p),{})
+   return local_sample(state['api_checks'],str(p),now)
+  probe=sample(port)
+  event={'group':group,'port':port,'region':current.get('selected_region'),
+         'status':current['status'],'applied':current['applied'],
+         'probe_ok':probe.get('ok'),'reason':probe.get('reason'),'http':probe.get('http_code')}
+  if current.get('modes'):event['modes']=current['modes']
+  if current.get('active_node'):event['node']=current['active_node']
+  prior=last.get(group,{})
+  if any(prior.get(k)!=v for k,v in event.items()):
+   prev=prior.get('port')
+   earlier=sample(prev)
+   why=('error' if not current['applied'] else 'initial' if not prior else
+        'retry' if not prior.get('applied') else 'same' if port==prev else
+        'manual' if current['status'].startswith('manual_test') else
+        current['changed_by'] if current.get('changed_by') in ('v4','v6') else
+        '403' if earlier.get('http_code')==403 else
+        'login' if earlier.get('reason')=='login_required' else
+        'address' if earlier.get('reason')=='egress_changed' else 'failed' if not earlier.get('ok') else
+        'return' if event['region']=='RU' and prior.get('region')!='RU' else
+        'region' if earlier.get('region')!='RU' else 'priority')
+   history.append(dict(event,at=now,probe_at=probe.get('checked_at'),why=why,
+                       scope=current.get('scope'),previous_port=prev,previous_node=prior.get('node')))
+ return history[-256:]
+
+
+def with_video_default(config, runtime=Path('/run/dkbox-xray-routing/server.json')):
+ # The disposable IPOnDemand config is written by the unprivileged core.
+ # Never import endpoints, API addresses or commands from that file.
+ if 'RoutingService' not in config.get('api',{}).get('services',[]):return config
+ # The observer can be updated independently of the routing compiler.
+ if not runtime.is_file():return config
+ import server_routing
+ if not hasattr(server_routing,'regional_parts'):return config
+ group,pair=server_routing.regional_parts()
+ if any(o.get('tag','').startswith(group['tag']) for o in
+        config.get('outbounds',[])+config['routing'].get('balancers',[])):
+  return config
+ try:
+  if runtime.is_symlink() or not runtime.is_file() or runtime.stat().st_size>16*1024*1024:return config
+  active=json.loads(runtime.read_bytes())
+  if group not in active['routing']['balancers'] or any(o not in active['outbounds'] for o in pair):return config
+ except (OSError,ValueError,TypeError,KeyError):return config
+ result=copy.deepcopy(config)
+ result['routing'].setdefault('balancers',[]).append(group)
+ result['_runtime_video_only']=video_group_only(active['routing'],group['tag'])
+ result['outbounds'].extend(pair)
+ return result
+
+VIDEO6_RUNTIME=Path('/run/dkbox-xray-routing/server.json')
+
+
+def with_local_video6(config):
+ # Import only the authenticated loopback hop from the running renderer.
+ # Never fall back to another listener or expose a generic outbound.
+ import server_routing as rt,uuid
+ if not hasattr(rt,'local_video6_requested') or not rt.local_video6_requested(config):return config
+ try:
+  if VIDEO6_RUNTIME.is_symlink() or VIDEO6_RUNTIME.stat().st_size>16*1024*1024:return config
+  runtime=json.loads(VIDEO6_RUNTIME.read_bytes())
+  hop,=[o for o in runtime['outbounds'] if o.get('tag')==rt.VIDEO6_TAG]
+  ident=hop['settings']['vnext'][0]['users'][0]['id']
+  if str(uuid.UUID(ident))!=ident or hop!=rt.video6_hop(ident):return config
+  if any(o.get('tag')==rt.VIDEO6_TAG for o in config['outbounds']):return config
+  return dict(config,outbounds=[*config['outbounds'],rt.video6_hop(ident)])
+ except (OSError,ValueError,TypeError,KeyError,AttributeError,IndexError):return config
+
+
+def video6_candidates(config):
+ import server_routing as rt,warp_region_pool as pool
+ if (not hasattr(rt,'video6_enabled') or not rt.video6_enabled(config) or
+     'RoutingService' not in config.get('api',{}).get('services',[])):return (),()
+ verified=tuple(pool.discover())
+ return tuple(p for p in rt.VIDEO6_PORTS if p in (19660,19640) or p in verified),verified
+
+
+def video6_select(ports,checks,paths,previous,now,quality=None):
+ import warp_priority as video,warp_region_pool as pool
+ ready=[]
+ for port in ports:
+  s=local_sample(checks,str(port),now)
+  dest=paths.get(str(port),{}).get('v6',{})
+  if not all(warp_health.fresh_api(x,now) and video.playable(x) and x.get('region')=='RU'
+             and pool.current_sample(port,x) for x in (s,dest)):continue
+  if port not in (19660,19640) and s.get('successes',0)<2:continue
+  ready.append(port)
+ current=previous.get('port') if previous.get('applied') else None
+ # A fully verified RU exit remains active even after 19660 recovers.
+ best=current if current in ready else min(ready,default=19660,
+        key=lambda p:video.quality_rank({'quality':quality or {}},p))
+ result={'port':best,'verified_ru':best in ready}
+ fingerprint=checks.get('region:'+str(result['port']),{}).get('egress')
+ if fingerprint:result['egress']=fingerprint
+ return result
+
+
+def apply_video6(endpoint,raw,ports,state,old):
+ import server_routing as rt
+ value=video6_select(ports,state['api_checks'],state.get('video_paths',{}),old,time.time(),state.get('video_quality'))
+ if CONFIG.read_bytes()!=raw:raise ValueError('Configuration changed during IPv6 probe')
+ target=rt.video6_outbound(value['port'])['tag']
+ try:
+  p=subprocess.run([XRAY,'api','bo','--server='+endpoint,'-b',rt.VIDEO6_POOL,target],
+                   capture_output=True,timeout=5)
+  value['applied']=p.returncode==0
+ except (OSError,subprocess.SubprocessError):value['applied']=False
+ state['video6']=value
+ import warp_region_pool
+ if (not value['verified_ru'] or not value['applied'] or old.get('port',19660)!=value['port']
+     or not old.get('applied',True) or warp_region_pool.moved(old,value)):
+  # A local observation taken on the old slot cannot qualify the new one.
+  state['api_checks'].pop('region:route:'+rt.VIDEO6_TAG,None)
+  state.get('video_paths',{}).pop('route:'+rt.VIDEO6_TAG,None)
+  state.get('video_quality',{}).pop('route:'+rt.VIDEO6_TAG,None)
+
+
 def tick():
- raw=CONFIG.read_bytes();config=json.loads(raw);rows,aliases=effective_groups(config,groups(config))
- endpoint=api(config) if rows else None;version=hashlib.sha256(raw).hexdigest()
+ import warp_region_pool
+ port=warp_region_pool.live_port()
+ if not port:return monitor()
+ import fcntl,warp_search
+ # Never promote a listener while the search timer is replacing its endpoint.
+ with (warp_search.slots.ROOT/'.lock').open('a') as lock:
+  try:fcntl.flock(lock,fcntl.LOCK_SH|fcntl.LOCK_NB)
+  except BlockingIOError:return {'status':'busy'}
+  return monitor(warp_region_pool.live_port())
+
+
+def monitor(search_port=None):
+ raw=CONFIG.read_bytes();config=with_local_video6(with_video_default(json.loads(raw)));rows,aliases=effective_groups(config,groups(config))
+ ports6,slots=video6_candidates(config)
+ if ports6:config=dict(config,_video6_ports=ports6,_video6_slots=slots)
+ endpoint=api(config) if rows or ports6 else None;version=hashlib.sha256(raw).hexdigest()
  old=json.loads(STATE.read_bytes()) if STATE.exists() else {}
  previous=old.get('groups',{}) if old.get('version')==version else {}
  now=time.time();cached=old.get('api_checks',{}) if old.get('version')==version else {}
@@ -490,17 +851,71 @@ def tick():
   r['recovering']=prior.get('automatic',prior).get('forced',False)
   r['successes']=prior.get('automatic',prior).get('recovery_successes',0)
  regional_groups(config,rows)
+ video_rows(config,rows)
+ search_status=None
+ connected=[]
+ if search_port:
+  import warp_search,warp_region_pool
+  ports=warp_region_pool.live_ports() or (search_port,)
+  for listener in ports:
+   try:
+    warp_search.include_live(config,rows,listener)
+    connected.append(listener)
+   except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):
+    continue
+  search_status='ready' if len(connected)==len(ports) else ('partial' if connected else 'unavailable')
+ for r in rows:
+  prior=previous.get(r['tag'],{})
+  if r.get('priority') or r.get('video_check'):r['confirm_priority']=prior.get('pending_key')
+  if r.get('priority') and prior.get('applied'):r['active_video_key']=prior.get('selected_port')
+  if r.get('region') in ('entry','remote') and prior.get('count',0)>0:
+   r['confirm_return']=True
+  port=prior.get('candidate')
+  if prior.get('status')!='checking' or port not in r.get('extras',{}):continue
+  sample=cached.get('region:'+str(port),{})
+  country=r.get('country','RU')
+  if (country and sample.get('region')==country and prior.get('selected_region')!=country
+      and prior.get('candidate_at')==sample.get('checked_at')):
+   r['confirm_extra']=port
  if not cached:
   # Configuration changes do not change the independent WARP services.
   cached={k:v for k,v in old.get('api_checks',{}).items() if k.startswith('region:') and k[7:].isdigit()}
  api_checks=observations(config,rows,cached,now)
  state={'version':version,'checked_at':now,'groups':{},'api_checks':api_checks,'covered':aliases}
+ if ports6 or any(r.get('priority') or r.get('video_check') for r in rows):
+  import warp_priority
+  # Reserve time for applying overrides and the independent site health loop.
+  prior_paths=old.get('video_paths',{}) if old.get('version')==version else {}
+  if not prior_paths and old.get('version')!=version:
+   # The runtime can change without changing local SOCKS listeners. Never
+   # transfer remote evidence or a confirmation across a config change.
+   prior_paths={k:v for k,v in old.get('video_paths',{}).items() if k.isdigit()
+                and v.get('egress',{}).keys()>={'v4','v6'}
+                and v['egress']==api_checks.get('region:'+k,{}).get('egress')}
+  video_rows_all=rows+[dict(video_check=True,video6_exits=ports6)] if ports6 else rows
+  elapsed=time.time()-now
+  multi=any(p.endswith('@6') for row in rows for p in row.get('priority',()))
+  budget=4 if multi and elapsed<35 else 2 if elapsed<55 else 0
+  state['video_paths']=warp_priority.address_checks(
+      config,video_rows_all,api_checks,prior_paths,time.time(),budget=budget)
+  # Quality is advisory. Missing or corrupt telemetry must not stop routing.
+  try:
+   prior_quality=old.get('video_quality',{}) if old.get('version')==version else {}
+   state['video_quality']=warp_priority.video_quality(prior_quality,api_checks,time.time(),state['video_paths'])
+  except (TypeError,KeyError,AttributeError,IndexError,ValueError,OverflowError,OSError):
+   state['video_quality']={}
+  for row in rows:
+   if row.get('priority') or row.get('video_check'):
+    row['quality']=state['video_quality']
+  if ports6:
+   apply_video6(endpoint,raw,ports6,state,old.get('video6',{}) if old.get('version')==version else {})
+ if search_status:state['search_listener']=search_status
  if 'region:19640' in api_checks or 'region:19660' in api_checks:
   state['regional_pool']=pool_choice(api_checks,old.get('regional_pool',{}),time.time())
  state['transitions']=old.get('transitions',[])[-96:] if previous else []
  for r in rows:
   prefix='region:' if r.get('region') or r.get('check_player') else ''
-  if r['tag'] in WEB_GROUPS:
+  if uses_web(r):
    primary=api_checks['web:'+str(r['port'])]
    fallback=api_checks['web:'+r['fallback_key']]
   elif prefix:
@@ -515,19 +930,37 @@ def tick():
   if fallback.get('reason')=='deferred' and not prefix:
    state['groups'][r['tag']]=previous.get(r['tag'],dict(forced=False,status='waiting',applied=False))
    continue
-  if r.get('extras') and not test_hold(r,version,time.time()):
+  if r.get('priority'):
+   import warp_priority
+   value,target=warp_priority.choose(r,previous.get(r['tag'],{}),api_checks,time.time(),state['video_paths'])
+  elif r.get('extras') and not test_hold(r,version,time.time()):
    import warp_region_pool
+   if r.get('country','RU')=='RU':
+    web=r['tag']==WEB_REGION
+    if web:r['probe_prefix']='web:'
+    r['scores']={p.removeprefix('web:'):((s['ru']+1)/(s['total']+2),(s['ok']+1)/(s['total']+2))
+                 for p,s in old.get('stability',{}).items() if p.startswith('web:')==web
+                 and s.get('last',0)>time.time()-86400
+                 and warp_region_pool.current_sample(int(p.removeprefix('web:')),{'checked_at':s['last']})}
    last=previous.get(r['tag'],{})
    value,target=warp_region_pool.checked_choice(last.get('automatic',last),r,primary,fallback,api_checks,time.time())
   else:
    value,target=selection(previous.get(r['tag'],{}),primary,fallback,r,version,time.time())
-  if r['tag'] in WEB_GROUPS:
+  if uses_web(r):
    value.update(web=primary,fallback_web=fallback)
+   if r.get('split_web'):
+    value.update(scope='web',selected_port=int(r['fallback_key']) if value['forced'] else r['port'])
    if 'selected_port' not in value:
     chosen=fallback if value['forced'] else primary
     value['selected_region']=chosen.get('region') if chosen.get('ok') else None
   else:
    value['youtube']=primary;value['fallback_youtube']=fallback
+  describe_choice(r,value,primary,fallback,api_checks,time.time())
+  if r.get('video_check'):
+   value,target=warp_priority.video_choice(r,previous.get(r['tag'],{}),value,target,
+                                           api_checks,state['video_paths'],time.time())
+  if search_port and search_port in r.get('extras',{}):value['live_port']=search_port
+  if connected:value['live_ports']=[p for p in connected if p in r.get('extras',{})]
   # Reissue the exact owned override each cycle: API resets after a core restart.
   if CONFIG.read_bytes()!=raw:raise ValueError('Configuration changed during probe')
   args=[XRAY,'api','bo','--server='+endpoint,'-b',r['tag']]
@@ -542,7 +975,15 @@ def tick():
     'primary_http':primary.get('http_code'),'fallback_http':fallback.get('http_code'),'applied':value['applied']})
    state['transitions']=state['transitions'][-96:]
   state['groups'][r['tag']]=value
+ if any(r.get('balancerTag','').startswith('dkbox-fail-') for r in config['routing']['rules']):
+  import reserve_routes
+  reserve_routes.monitor(config,raw,state,old if previous else {})
+ # Observability must never prevent publishing the existing health results.
+ try:state['stability']=stability(old.get('stability',{}),api_checks,time.time())
+ except (TypeError,KeyError,AttributeError,ValueError,OSError):state['stability']={}
+ try:state['regional_history']=regional_history(old,state,time.time())
+ except (TypeError,KeyError,AttributeError):state['regional_history']=[]
  STATE.parent.mkdir(parents=True,exist_ok=True,mode=0o700);atomic(STATE,json.dumps(state).encode())
- return {'groups':len(rows),'forced':sum(v['forced'] for v in state['groups'].values()),'errors':sum(not v['applied'] for v in state['groups'].values())}
+ return {'groups':len(rows),'forced':sum(v['forced'] for v in state['groups'].values()),'errors':sum(not v['applied'] for v in state['groups'].values())+int(not state.get('video6',{}).get('applied',True))}
 
 if __name__=='__main__':print(json.dumps(tick()))

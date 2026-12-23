@@ -117,7 +117,8 @@ def run(node):
 
 
 def menu(ui,node=None):
-    if node is None:
+    manual=node is None
+    if manual:
         import chain_management as chains
         node=ui.select_items('Прямые подключения какой ноды добавить в подписку владельца?',
                              [{'id':n,'label':ui.console.node_label(n)} for n in chains.inventory()['nodes']])
@@ -125,5 +126,6 @@ def menu(ui,node=None):
     value=preview(node)
     ui.print('Прямые подключения: новых '+str(len(value['additions']))+', уже опубликовано '+str(len(value['present'])))
     ui.print('Только общая подписка владельца. Действующие доступы и назначения пользователей сохраняются; перезапуска VPN нет.')
+    if manual and not ui.confirm_operation('Опубликовать подключения '+node.upper()+' для владельца'):return
     result=run(node)
     ui.print('Подписка опубликована. Добавлено: '+str(result['added'])+'. Реплики подтвердили: '+str(result['replicas']))

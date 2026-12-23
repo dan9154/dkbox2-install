@@ -3919,7 +3919,9 @@ def native_web_ban_safe(server: str, services: str) -> bool:
     # permissions proxy. Never allow the ban in arbitrary transport/DNS paths.
     pattern = (r'location\s+(?:=\s+/ts|\^~\s+/ts/)\s*\{\s*'
                + re.escape(WEB_BAN_DIRECTIVE)
-               + r'\s*proxy_pass\s+http://127\.0\.0\.1:9088;[^{}]*\}')
+               + r'\s*(?:set\s+\$dkbox_media_service\s+embedded;\s*'
+                 r'auth_request\s+/_dkbox_media_check;\s*)?'
+                 r'proxy_pass\s+http://127\.0\.0\.1:9088;[^{}]*\}')
     remaining = re.sub(pattern, lambda m: m.group(0).replace(WEB_BAN_DIRECTIVE, ''), remaining)
     return WEB_BAN_DIRECTIVE not in remaining
 
@@ -4389,12 +4391,17 @@ def web_runtime_probe(host: str, external: dict | None = None,
     if control in addresses:
         return {'verified': False, 'reason': 'Контрольный адрес находится в бане',
                 'checked_at': iso(), 'method': 'local-proxy-protocol'}
+    if not host:
+        return {'verified': False, 'reason': 'Не найдено имя сайта в конфигурации Nginx',
+                'checked_at': iso(), 'method': 'local-proxy-protocol'}
     script = probe_script or pathlib.Path(__file__).with_name('guard-web-probe.py')
     try:
         port = '18443' if pathlib.Path('/etc/nginx/conf.d/dkbox-local-cover.conf').exists() else '1443'
         result = subprocess.run([sys.executable, str(script), '--host', host, '--port', port,
                                  '--banned-ip', addresses[0], '--control-ip', control],
                                 capture_output=True, text=True, check=False, timeout=15)
+        if not result.stdout.strip():
+            raise ValueError('Нет ответа от локальной проверки сайта')
         value = json.loads(result.stdout)
         if not isinstance(value, dict) or not isinstance(value.get('verified'), bool):
             raise ValueError('Некорректный ответ проверочной команды')
@@ -4529,25 +4536,33 @@ def local_firewall_status(state_root: pathlib.Path, audit_freshness: dict) -> di
     except (OSError, ValueError) as error:
         return {'state': 'unknown', 'reason': str(error)}
     required = ('nft', 'ufw')
-    if not all(isinstance(checks.get(name), dict) and checks[name].get('available')
-               for name in required):
-        return {'state': 'unknown', 'reason': 'Не все механизмы firewall удалось проверить'}
+    missing = [name for name in required if not isinstance(checks.get(name), dict)
+               or not checks[name].get('available')]
+    if missing:
+        return {'state': 'unknown', 'reason': 'Не удалось проверить ' + ', '.join(missing)}
     if not all(checks[name].get('ok') is True for name in required):
         return {'state': 'attention', 'reason': 'Локальная проверка firewall обнаружила проблему'}
     return {'state': 'local-ok', 'reason': 'Локальная проверка успешна; доступность извне не проверена'}
 
 
+def web_probe_host(config: pathlib.Path, native: pathlib.Path) -> str:
+    source = config if config.is_file() else native
+    try:
+        text = source.read_text(encoding='utf-8')
+    except (OSError, UnicodeError):
+        return ''
+    for names in re.findall(r'^\s*server_name\s+([^;#]+);', text, re.M):
+        for name in names.split():
+            if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]{0,251}[A-Za-z0-9]', name):
+                return name
+    return ''
+
+
 def automatic_runtime_checks(policy: dict, state_root: pathlib.Path) -> dict:
     """Read-only probes run by the existing five-minute audit timer."""
     external = fail2ban_report()
-    host = ''
-    config = pathlib.Path('/etc/nginx/conf.d/20-dkbox-services.conf')
-    if config.is_file():
-        for names in re.findall(r'\bserver_name\s+([^;]+);', config.read_text()):
-            candidates = [s for s in names.split() if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]{0,251}[A-Za-z0-9]', s)]
-            if candidates:
-                host = candidates[0]
-                break
+    host = web_probe_host(pathlib.Path('/etc/nginx/conf.d/20-dkbox-services.conf'),
+                          pathlib.Path('/etc/nginx/conf.d/dkbox-local-cover.conf'))
     if not host:
         try:
             host = str(load_object(state_root / 'web-runtime-check.json').get('host', ''))
@@ -5383,7 +5398,7 @@ def main() -> int:
     web_parser.add_argument("--incremental", choices=("yes", "no"), default="no")
     web_parser.add_argument("--plan-id")
     web_probe_parser = sub.add_parser("web-probe")
-    web_probe_parser.add_argument("--host", required=True)
+    web_probe_parser.add_argument("--host")
     web_probe_parser.add_argument("--save", action="store_true")
     ssh_runtime_parser = sub.add_parser("ssh-runtime")
     ssh_runtime_parser.add_argument("--save", action="store_true")
@@ -5516,7 +5531,9 @@ def main() -> int:
         result = (import_external_reachability(args.state_root, args.import_file)
                   if args.import_file else external_reachability_status(args.state_root))
     elif args.command == "web-probe":
-        result = web_runtime_probe(args.host)
+        host = args.host or web_probe_host(pathlib.Path('/etc/nginx/conf.d/20-dkbox-services.conf'),
+                                           pathlib.Path('/etc/nginx/conf.d/dkbox-local-cover.conf'))
+        result = web_runtime_probe(host)
         if args.save:
             atomic_json(args.state_root / 'web-runtime-check.json', result)
     elif args.command == "ssh-runtime":

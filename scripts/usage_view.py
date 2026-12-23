@@ -205,12 +205,12 @@ def registration(user):
     from cluster_menu import settings
     cfg=account_sync.policy()
     if not cfg or user.get('role')=='owner':
-        return ['Лимит регистраций HWID не задан.'],False
+        return ['Число регистраций не ограничено.' if user.get('role')=='owner' else 'Лимиты регистраций на этой ноде не настроены.'],False
     records=json.loads((USERS/'registry.json').read_bytes())['users']
     u=next((row for row in records if row['id']==user['id']),None)
     if not u:return ['Учётная запись изменилась.'],False
     rule=cfg['links'].get(key(u['path']))
-    if not rule or rule['mode']=='observe':return ['Лимит регистраций HWID не задан.'],False
+    if not rule or rule['mode']=='observe':return ['Число регистраций не ограничено.'],False
     c=settings()
     verified=c['node']==cfg['registrar']
     with closing(sqlite3.connect(Path(c['database']).as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
@@ -240,7 +240,7 @@ def registration(user):
         label=f"Регистрации · в копии {len(rows)} из {limit} · возможна задержка"
     output=[label]
     if timed:output.append(f"Автоосвобождение · через {rule['idle_days']} сут. без обновления")
-    else:output.append('Автоосвобождение выключено · изменить в п. 6 → 4')
+    else:output.append('Автоосвобождение выключено. Чтобы включить, выберите «Настроить лимиты» → «Автоосвобождение».')
     for i,(app,stamp,device) in enumerate(rows[:3],1):
         display=grouped.get(device,APPS.get(app,'Другое'))
         output.append(f"📱 №{i} · {display} · "+hints.get(device,'модель пока неизвестна'))
@@ -419,6 +419,8 @@ def menu(ui,user):
             stamp=datetime.fromtimestamp(at,timezone.utc).strftime('%H:%M UTC')
             total=sum(map(len,groups))
             ui.print(f'Расход учитывается для {len(groups[0])} из {total} вариантов · {stamp}')
+            if groups[1]:
+                ui.print('⚠ Для части подключений нет свежих замеров или привязки к счётчику. Расход может быть неполным.')
         except usage_coverage.ERRORS:
             ui.print('Для списка подключений нужна свежая сверка всех нод.')
         data=current=None
@@ -436,12 +438,12 @@ def menu(ui,user):
         except ERRORS:
             ui.print('Не удалось прочитать историю расхода на этой ноде.')
         edit_places=user.get('role')!='owner'
-        ui.menu('6. ⚙️ Лимиты и автоосвобождение мест · Incy' if edit_places else '6. 🔄 Обновления Incy')
+        ui.menu('6. ⚙️ Настроить лимиты · устройства, IP и трафик' if edit_places else '6. 🔄 Последняя выдача подписки в Incy')
         if data is not None:
-            ui.menu('1. 📈 Расход по дням\n2. 🔔 Отдельные предупреждения по архиву')
-            if current:ui.menu('3. Убрать предупреждения')
+            ui.menu('1. 📈 Расход по дням\n2. 🔔 Задать порог расхода без блокировки')
+            if current:ui.menu('3. Убрать отдельный порог расхода')
         if groups:ui.menu('4. 📋 Какие подключения учитываются')
-        if can_check:ui.menu('5. 📲 Сверить места вручную')
+        if can_check:ui.menu('5. 📲 Определить место по обновлению подписки')
         ui.menu('0. Назад')
         choice=ui.prompt()
         if choice=='6':
@@ -466,7 +468,7 @@ def menu(ui,user):
                 ui.select_items('Расход по дням · UTC',[dict(id=d,label=f"{d}  "+'▰'*round(v*10/peak)+' '+fmt(v)) for d,v in reversed(points)])
             continue
         if choice=='2':
-            period=ui.select_items('Когда обнулять счётчик предупреждений?',[
+            period=ui.select_items('За какой период считать расход для предупреждений?',[
                 dict(id=k,label=v) for k,v in PERIODS.items()])
             if not period:continue
             try:
@@ -481,7 +483,7 @@ def menu(ui,user):
                 ui.prompt('Enter — повторить ')
                 continue
             ui.print(PERIODS[period]+(' · '+days+' дн.' if period=='cycle' else '')+' · '+fmt(rule['bytes']))
-            ui.print('Предупреждения в карточке и на странице при публикации. Доступ останется включён.')
+            ui.print('Порог появится в карточке и после публикации на странице подписки. Это не меняет лимит трафика и не отключает VPN.')
         elif choice=='3' and current:
             ui.print('Отключить предупреждения? История сохранится.')
             rule=None

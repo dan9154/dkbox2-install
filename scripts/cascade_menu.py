@@ -3,7 +3,7 @@ LINK_LABELS={'off':'К следующей ноде без WARP','node':'чере
 STATUS_TRAFFIC={'off':'WARP выключен','youtube':'YouTube через WARP','all':'весь разрешённый трафик через WARP'}
 
 
-def select_profile(ui,rows,direction=True):
+def select_profile(ui,rows,direction=True,*,intro='Выберите подключение. Просмотр настроек ничего не меняет.'):
  """Direction -> tests/ordinary -> transport -> variant. No mutations."""
  if not rows:ui.print('Нет доступных каскадов.');return None
  directions=list(dict.fromkeys(r['menu']['direction'] for r in rows))
@@ -24,9 +24,15 @@ def select_profile(ui,rows,direction=True):
     if len(transports)>1 and transport is None:break
     variants=[r for r in selected if transport is None or r['menu']['transport']==transport]
     variants=sorted(variants,key=lambda r:(r['menu'].get('test_number') or 0,{'IPv4':0,'IPv6':1,'AUTO 6→4':2}.get(r['menu']['family'],3),r['menu']['family'],r['id']))
-    labels=[(('☁ СХЕМА 7' if r['menu']['test_number']==7 else '🧪 ТЕСТ '+str(r['menu']['test_number']))+' · ' if group=='tests' else '')+r['menu']['family'] for r in variants]
+    def caption(row):
+     family=row['menu']['family']
+     if group!='tests':return family
+     number=row['menu']['test_number']
+     if row['id'].startswith('cascade-ondemand-'):return '🧪 ТЕСТ '+str(number)+' · IPOnDemand'
+     return ('☁ СХЕМА 7' if number==7 else '🧪 ТЕСТ '+str(number))+' · '+family
+    labels=[caption(r) for r in variants]
     options=[{'id':r['id'],'label':label+(' · вариант '+str(i+1) if labels.count(label)>1 else '')} for i,(r,label) in enumerate(zip(variants,labels))]
-    picked=ui.select_items(('🧪 WARP-тесты' if group=='tests' else transport or transports[0])+' · '+chosen,options,intro='Выберите подключение. Просмотр настроек ничего не меняет.')
+    picked=ui.select_items(('🧪 WARP-тесты' if group=='tests' else transport or transports[0])+' · '+chosen,options,intro=intro)
     if picked is not None:return picked
     if len(transports)==1:break
    if len(groups)==1:break
@@ -40,9 +46,12 @@ def select_managed(ui,data):
  local=json.loads(Path('/etc/dkbox2/management.json').read_text())['node']
  removed={r.get('chain_operation') for r in data['operations'] if r['state']=='removed'}
  rows=[r for r in data['operations'] if r['state']=='committed' and r.get('intent') in ('create','adopt') and r['operation'] not in removed]
- routes=list(dict.fromkeys(tuple(r['nodes']) for r in rows))
+ routes=sorted(set(tuple(r['nodes']) for r in rows))
+ if not routes:
+  ui.print('Нет каскадов с настройкой по ступеням. Откройте «Настроить каскад» и выберите WARP.');return None
  while routes:
-  picked=ui.select_items('🌍 Направление каскада',[{'id':str(i),'label':' → '.join(ui.console.node_label(n) for n in route)} for i,route in enumerate(routes)])
+  picked=ui.select_items('🧭 Какой маршрут показать?',[{'id':str(i),'label':' → '.join(ui.console.node_label(n) for n in route)} for i,route in enumerate(routes)],
+   intro='Здесь каскады с управлением по ступеням. Все подключения и назначения — в пункте 2.')
   if picked is None:return None
   route=routes[int(picked)]
   catalog=ui.read_payload('connections-list',node=None if route[0]==local else route[0])
@@ -55,7 +64,7 @@ def select_managed(ui,data):
     ui.print('Найдены противоречивые записи каскада. Настройки не изменены.');return None
    if key not in matches or r['intent']=='adopt':matches[key]=r
   profiles=[r for r in catalog.get('profiles',[]) if r['id'] in matches]
-  selected=select_profile(ui,profiles,False)
+  selected=select_profile(ui,profiles,False,intro='Покажу отдельно путь YouTube, остальных сайтов и резерв. Настройки сохраняются только после подтверждения.')
   if selected is not None:return matches[selected]['operation']
  return None
 
@@ -87,6 +96,21 @@ def selection_line(where,current):
  return ('🟢 '+where+' · выбран '+family) if family else ('⚪ '+where+' · выбор не подтверждён')
 
 
+def youtube_status(rows,names):
+ for i,r in enumerate(rows[:-1]):
+  if r.get('reserve'):
+   current=(r.get('channel') or {}).get('current')
+   if current=='next':
+    return ['🛟 Для YouTube выбран резерв · WARP '+names[i+1]]
+   if current=='failed':
+    return ['⚠ Для YouTube оба пути не прошли проверку']
+   if current in ('ipv4-only','ipv6-only','auto','node','extra'):
+    mode={'ipv4-only':' · IPv4','ipv6-only':' · IPv6','auto':' · AUTO','extra':' · доп. выход'}.get(current,'')
+    return ['▶ Для YouTube выбран основной WARP '+names[i]+mode]
+   return ['⚪ Текущий выход YouTube не подтверждён']
+ return []
+
+
 def reserve_summary(rows,names):
  lines=[]
  modes={'ipv4-only':'IPv4','ipv6-only':'IPv6','auto':'AUTO','node':'режим ноды'}
@@ -102,8 +126,6 @@ def reserve_summary(rows,names):
   if r.get('reserve'):
    if i+1<len(rows):
     lines.append('🛟 Резерв YouTube · WARP '+names[i]+' → WARP '+names[i+1])
-    if info.get('current')=='next':lines.append('🟢 YouTube · выбран резерв на '+names[i+1])
-    elif info:lines.append(selection_line('YouTube на '+names[i],info.get('current')))
    elif info.get('backup') in modes and info.get('primary') in modes:
     label='Выход '+names[i]
     count=info.get('extra_count',0)
@@ -111,6 +133,8 @@ def reserve_summary(rows,names):
     lines.append('🛟 '+label+' · '+modes[info['primary']]+' → '+modes[info['backup']]+suffix)
     if count and info.get('current')=='failed':
      lines.append('⚠ '+label+' · ни один выход не прошёл проверку')
+    elif not info.get('current') and info.get('live_family') in ('ipv4-only','ipv6-only'):
+     lines.append('⚪ '+label+' · выбран '+modes[info['live_family']]+'. Ждём проверку доступности.')
     else:lines.append(selection_line(label,info.get('current')))
    else:lines.append('🛟 На '+names[i]+' есть запасной WARP')
   elif (r.get('choice') or {}).get('family')=='auto' and r['choice']['traffic']!='off' and info.get('auto_managed'):
@@ -158,12 +182,13 @@ def traffic_summary(data):
   if point is None:table.append((label,'данные недоступны'))
   else:table.append((icon+' '+names[point[0]]+' → '+site,point[1]))
  col=max(cells(a) for a,b in table)
- lines=[]
+ lines=youtube_status(rows,names)
+ if lines:lines.append('Основной маршрут по настройкам')
  for a,b in table:
   if col+cells(b)+4<=width():lines.append(a+' '*(col-cells(a))+' │ '+b)
   elif cells(a)+cells(b)+4<=width():lines.append(a+' │ '+b)
   else:lines.extend([a,'   └ '+b])
- if all(exits) and exits[0][0]<exits[1][0]:
+ if not any(r.get('reserve') for r in rows[:-1]) and all(exits) and exits[0][0]<exits[1][0]:
   lines.append('YouTube выходит с '+names[exits[0][0]]+'. Дальше идут остальные сайты.')
  lines.extend(reserve_summary(rows,names))
  for r in rows:
@@ -179,8 +204,8 @@ def traffic_summary(data):
 
 
 def link_choice(ui,entry,peer):
- ui.print('Этот выбор меняет только путь до следующей ноды. Выход YouTube и остальных сайтов настраивается отдельно по ступеням.')
- return ui.select_items('Как соединить '+entry.upper()+' → '+peer.upper()+'?', [{'id':k,'label':v} for k,v in LINK_LABELS.items()])
+ return ui.select_items('Как соединить '+entry.upper()+' → '+peer.upper()+'?', [{'id':k,'label':v} for k,v in LINK_LABELS.items()],
+  intro='Только связь между серверами. Где выйдут в интернет YouTube и остальные сайты, выберете дальше.')
 
 
 def route_summary(ui,entry,hops,policies):
@@ -214,7 +239,8 @@ def creation_policies(ui,nodes):
   ui.title('☁ WARP по ступеням · '+' → '.join(n.upper() for n in nodes))
   ui.print('Выход через WARP завершает маршрут этого трафика. Остальное идёт дальше по каскаду. Независимые выходы IPv4/IPv6/AUTO должны быть подготовлены на выбранной ноде.')
   warn_duplicate_youtube(ui,nodes,values)
-  picked=ui.select_items('Настройте нужные ступени',[{'id':'stage:'+n,'label':ui.console.node_label(n)+' · '+labels[values[n]['traffic']]} for n in nodes]+[{'id':'done','label':'✅ Продолжить с этими настройками'}])
+  picked=ui.select_items('☁ Выход в интернет · '+' → '.join(n.upper() for n in nodes),[{'id':'stage:'+n,'label':ui.console.node_label(n)+' · '+labels[values[n]['traffic']]} for n in nodes]+[{'id':'done','label':'✅ Продолжить с этими настройками'}],
+   intro='Трафик выходит на первой выбранной для него ноде. Остальное идёт дальше. Для обычного каскада оставьте WARP выключенным.')
   if picked is None:return None
   if picked=='done':return values
   node=picked.removeprefix('stage:');selected=stage_choice(ui,node,values[node])
@@ -229,7 +255,7 @@ def route_tree(data):
  names=[r['node'].upper() for r in rows]
  points=[exit_point(rows,True),exit_point(rows,False)]
  labels=['▶️ YouTube','🌐 Остальные сайты']
- lines=['📱 Устройство','  │ VPN']
+ lines=youtube_status(rows,names)+['Основной маршрут по настройкам','📱 Устройство','  │ VPN']
  for i,r in enumerate(rows):
   lines.append('  '+names[i])
   branches=[(labels[j],p[1]) for j,p in enumerate(points) if p and p[0]==i]
@@ -246,7 +272,6 @@ def route_tree(data):
  for r in rows[:-1]:
   if r.get('next_node') and r.get('via_warp') in ('ipv4-only','ipv6-only'):
    lines.append('⚪ '+r['node'].upper()+' → '+r['next_node'].upper()+' · резерв WARP выключен')
- lines.append('Основной путь по правилам каскада.')
  return lines
 
 
@@ -363,7 +388,7 @@ def stages(ui,operation=None):
   if not editing:
    repair=(data['stages'][0].get('youtube_path') or {}).get('repair_required')
    via=data['stages'][0].get('via_warp')
-   links=[{'id':'link','label':'🛟 Межнодовый WARP · '+('перейти на IPv4 без резерва' if via=='auto' else 'AUTO · сначала IPv4, резерв IPv6')}] if len(data['stages'])==2 and via in ('ipv4-only','auto') else []
+   links=[{'id':'link','label':'🛟 Связь между нодами · '+('отключить резерв IPv6, оставить WARP IPv4' if via=='auto' else 'добавить резерв IPv6 к WARP IPv4')}] if len(data['stages'])==2 and via in ('ipv4-only','auto') else []
    number=data['stages'][0].get('display',{}).get('number')
    title=('☁ СХЕМА 7' if number==7 else '🧪 ТЕСТ '+str(number) if number else '🧭 Каскад')+' · '+heading
    options=[{'id':'map','label':'🗺 Показать схему маршрута'},{'id':'edit','label':'⚙ Настроить WARP и резервы'}]+links
@@ -372,9 +397,13 @@ def stages(ui,operation=None):
    action=ui.select_items(title,options,intro='\n'.join(route_card(data)))
    if action is None:return
    if action=='map':
-    ui.title('🗺 '+heading)
-    ui.print('\n'.join(route_tree(data)))
-    ui.prompt('Enter — назад: ')
+    if ui.console.cursor_enabled():
+     from report_cards import report
+     report(ui,'🗺 '+heading,route_tree(data))
+    else:
+     ui.title('🗺 '+heading)
+     ui.print('\n'.join(route_tree(data)))
+     ui.prompt('Enter — назад: ')
     continue
    if action=='probe':route_checks(ui,data,operation);continue
    if action=='details':route_more(ui,data,operation);continue
@@ -461,34 +490,48 @@ def stages(ui,operation=None):
   ui.rpc('chain-warp-set',{**params,'expected':p['expected']},mutation=True)
 
 
+def transport_options(rows):
+ labels=[r.get('label') or r['id'] for r in rows]
+ names=[]
+ for label in labels:
+  parts=label.split(' • ')
+  names.append(parts[2] if len(parts)==4 and 'ПРЯМОЙ' in parts[1] else label)
+ return [{'id':r['id'],'label':name if names.count(name)==1 else label} for r,name,label in zip(rows,names,labels)]
+
+
 def create(ui):
  data=ui.read_payload('chain-list',{'node':None})
  if not data:return
- entry=ui.select_items('Входная нода — куда подключится клиент',[{'id':n,'label':ui.console.node_label(n)} for n in data['nodes']])
+ if len(data['nodes'])<2:ui.print('Для каскада нужна ещё одна нода. Сначала добавьте её в «Ноды».');return
+ entry=ui.select_items('📱 Куда подключится устройство?',[{'id':n,'label':ui.console.node_label(n)} for n in data['nodes']],
+  intro='Создадим один каскад. Выберите вход, затем следующий сервер и выход в интернет. В конце можно добавить пользователей.')
  if entry is None:return
  info=ui.read_payload('chain-list',{'node':entry})
  if not info:return
- source=ui.select_items('Транспорт клиента до входной ноды',info['node']['sources'])
+ source=ui.select_items('🔌 Устройство → '+entry.upper(),transport_options(info['node']['sources']),intro='Как приложение подключится к первому серверу?')
  if source is None:return
  hops=[];used={entry}
  while len(used)<min(len(data['nodes']),8):
-  peer=ui.select_items('Следующая нода',[{'id':n,'label':ui.console.node_label(n)} for n in data['nodes'] if n not in used])
+  previous=hops[-1]['node'] if hops else entry
+  peer=ui.select_items('🌍 Куда дальше из '+previous.upper()+'?',[{'id':n,'label':ui.console.node_label(n)} for n in data['nodes'] if n not in used],
+   intro='Устройство → '+' → '.join(n.upper() for n in [entry]+[h['node'] for h in hops])+'. Можно закончить на следующей ноде или продолжить цепочку.')
   if peer is None:return
   remote=ui.read_payload('chain-list',{'node':peer})
   if not remote:return
-  target=ui.select_items('Транспорт между нодами до '+peer.upper(),remote['relay']['sources'])
+  leg=previous.upper()+' → '+peer.upper()
+  target=ui.select_items('🔌 '+leg,transport_options(remote['relay']['sources']),intro='Соединение между серверами. Транспорт может отличаться от входного.')
   if target is None:return
   families=[{'id':'v4','label':'IPv4'}]
   if remote['relay']['ipv6']:
    if len(remote['relay']['ipv6'])==1:families[0]['label']='IPv4 · резерв IPv6 для прямого участка'
    families.append({'id':'v6','label':'IPv6 · резерв IPv4 для прямого участка'})
-  family=ui.select_items('Семейство соединения до '+peer.upper(),families)
+  family=ui.select_items('🌐 '+leg+' · какой адрес использовать первым?',families,intro='Это адрес следующего сервера.'+(' У него нет подтверждённого IPv6.' if not remote['relay']['ipv6'] else ''))
   if family is None:return
   ipv6=None
   if family=='v6':
-   ipv6=ui.select_items('IPv6 следующей ноды',[{'id':a,'label':a} for a in remote['relay']['ipv6']])
+   addresses=remote['relay']['ipv6']
+   ipv6=addresses[0] if len(addresses)==1 else ui.select_items('IPv6 следующей ноды',[{'id':a,'label':a} for a in addresses])
    if ipv6 is None:return
-  previous=hops[-1]['node'] if hops else entry
   via=link_choice(ui,previous,peer)
   if via is None:return
   hops.append({'node':peer,'source':target,'family':family,'ipv6':ipv6,**({'via_warp':via} if via!='off' else {})});used.add(peer)
@@ -497,7 +540,6 @@ def create(ui):
  if not hops:return
  policies=creation_policies(ui,[entry]+[h['node'] for h in hops])
  if policies is None:return
- route_summary(ui,entry,hops,policies)
  region='auto'
  mode=policies[hops[-1]['node']]['traffic']
  if mode in ('youtube','all'):
@@ -505,19 +547,224 @@ def create(ui):
   region=region_choice(ui,mode,suggest=remote['relay'].get('region_default','auto'))
   if not region:return
   ui.print('Регион выхода: '+region_label(region))
- name=ui.named_id('Название каскада',[r['id'] for r in info['node']['managed']])
+ name=ui.named_id('Название каскада, например «'+' — '.join(n.upper() for n in [entry]+[h['node'] for h in hops])+'»',[r['id'] for r in info['node']['managed']])
  users=[]
  if info['node'].get('users'):
   users=ui.select_items('Кому выдать каскад после проверки?',info['node']['users'],multiple=True,selected=(),intro='Можно никому. Прежние назначения и состояние доступа сохранятся.')
   if users is None:return
- ui.print('Профиль создаётся на входной ноде '+entry.upper()+'. Назначения прежних пользователей не меняются.')
+ route_summary(ui,entry,hops,policies)
+ ui.print('Новых назначений пользователям · '+str(len(users))+'. Прежние назначения сохранятся.')
+ if region!='auto':ui.print('Регион выхода · '+region_label(region))
  ui.print('⚠ Применение перезапустит службы участвующих нод. После внешнего теста подтвердите результат за 5 минут, иначе откат.')
  ui.rpc('chain-create',{'spec':{'name':name,'entry':entry,'source':source,'hops':hops,'warp':policies,**({'region':region} if region!='auto' else {}),**({'users':users} if users else {})}},mutation=True)
 
+def operation_rows(chain,relay,local):
+ """The old inventory also lists the local leg of newer managed chains."""
+ from connection_policy import profile_id
+ rows=[]
+ retired={r['chain_operation'] for r in chain['operations']
+          if r.get('state')=='removed' and r.get('chain_operation')}
+ owned=set()
+ for api,journal in [('chain',chain),('relay',relay)]:
+  for item in journal['operations']:
+   r=dict(item,api=api)
+   r['nodes']=tuple(r.get('nodes') or (local,r.get('peer','?')))
+   if api=='chain' and r.get('operation') in retired:r['state']='removed'
+   rows.append(r)
+   if api=='chain' and r['state']=='committed':
+    if r['intent']=='create':owned.add((r['nodes'][0],profile_id(r['name'])))
+    elif r.get('profile'):owned.add((r['nodes'][0],r['profile']))
+ available={r['id'] for r in relay.get('managed',[]) if relay.get('primary')}
+ for r in rows:
+  r['retry']=(r['api']=='chain' and r['state']=='committed' and r['intent']=='create'
+              and r.get('assignment_state') in ('pending','needs_retry'))
+  r['pending']=r['retry'] or r['state'] not in ('committed','rolled_back','removed')
+  r['removable']=(r['intent']=='create' and r['state']=='committed' and not r['retry']
+                  and (r['api']=='chain' or (r['name'] in available and (local,profile_id(r['name'])) not in owned)))
+ return rows
+
+
+def operation_title(row,label=None):
+ what={'create':'Создание','remove':'Удаление','adopt':'Управление WARP'}.get(row['intent'],'Изменение')
+ state={'committed':'применено','awaiting_acceptance':'ждёт проверки','rolled_back':'отменено',
+        'removed':'удалено','preparing':'подготовка'}.get(row['state'],'требует проверки')
+ if row['retry']:state='осталось назначить пользователей'
+ return what+' · '+state+' · '+(label or row['name'])
+
+
+def route_text(row):
+ return ' → '.join(n.upper() for n in row['nodes'])
+
+
+def describe_result(ui,row):
+ """Describe the actual receipt. A successful command can still require a test."""
+ import time
+ state=row.get('state')
+ if not state:return False
+ if row.get('nodes'):ui.print('🔗 '+route_text(row))
+ if row.get('name'):ui.print('Каскад · '+row['name'])
+ if state=='awaiting_acceptance':
+  left=max(0,int((row.get('deadline') or 0)-time.time()))
+  if not left:
+   ui.print('⚠ Срок проверки истёк. Проверьте результат отката в «Каскады → 3».')
+   return True
+  ui.print('⏳ До автоматического отката · '+str(left)+' с')
+  if row.get('intent')=='remove':
+   ui.print('Обновите подписку. Убедитесь, что выбранный каскад исчез, а остальные подключения работают.')
+  else:
+   ui.print('Обновите подписку. Проверьте этот каскад и прежние подключения на устройстве.')
+  ui.print('Если всё работает, откройте «Каскады → 3», выберите изменение и подтвердите проверку.')
+ elif state=='committed':
+  if row.get('assignment_state') in ('pending','needs_retry'):
+   ui.print('⚠ Каскад сохранён. В «Каскады → 3» повторите назначение пользователей.')
+  else:ui.print('✅ Изменение сохранено.')
+ elif state=='removed':ui.print('✅ Удаление подтверждено.')
+ elif state=='rolled_back':ui.print('↩ Изменение отменено.')
+ else:ui.print('⚠ Завершение не подтверждено. Проверьте состояние в «Каскады → 3».')
+ return True
+
+
+def history_lines(rows,profiles):
+ from connection_policy import profile_id
+ labels={}
+ for p in profiles:
+  if p.get('kind')!='cascade' or not p.get('menu'):continue
+  m=p['menu']
+  test=m.get('test_number')
+  prefix=('Схема 7' if test==7 else 'Тест '+str(test))+' · ' if test else ''
+  labels[p['id']]=prefix+m['transport']+' · '+m['family']
+ lines=[]
+ for r in sorted(rows,key=lambda r:r.get('deadline') or 0,reverse=True):
+  label=None
+  if r['state']=='committed':
+   key=profile_id(r['name']) if r['intent']=='create' else r.get('profile')
+   label=labels.get(key)
+  lines.append(operation_title(r,label))
+ return lines
+
+
+def pending_action(ui,row):
+ import time
+ deadline=row.get('deadline') or 0
+ choices=[{'id':'keep','label':'← Вернуться без изменений'}]
+ intro=operation_title(row)
+ if row['retry']:
+  choices.append({'id':'accept','label':'👥 Повторить назначение пользователей'})
+ else:
+  if row['state']=='awaiting_acceptance' and deadline>time.time():
+   intro+='\nОсталось '+str(int(deadline-time.time()))+' с. Проверьте подключения и обновление подписки на устройстве.'
+   choices.append({'id':'accept','label':'✅ Проверил на устройстве, сохранить'})
+  elif row['state']=='awaiting_acceptance':
+   intro+='\nСрок подтверждения истёк. Проверьте результат отката.'
+  intro+='\nВосстановление сверит состояние нод и может отменить незавершённое изменение.'
+  choices.append({'id':'recover','label':'🛠 Восстановить согласованное состояние'})
+ choice=ui.select_items(route_text(row),choices,intro=intro)
+ if choice not in ('recover','accept') or not any(c['id']==choice for c in choices):return
+ params={'operation':row['operation']}
+ if choice=='accept':params['external_tested']=True
+ ui.rpc(row['api']+'-'+choice,params,mutation=True)
+
+
+def remove_selected(ui,rows,local):
+ from connection_policy import profile_id
+ entry=rows[0]['nodes'][0]
+ catalog=ui.read_payload('connections-list',node=None if entry==local else entry)
+ if not catalog:return
+ matches={profile_id(r['name']):r for r in rows}
+ if len(matches)!=len(rows):
+  ui.print('⚠ Найдены повторяющиеся записи. Удаление недоступно.');return
+ variants=[p for p in catalog.get('profiles',[]) if p.get('kind')=='cascade' and p['id'] in matches]
+ selected=select_profile(ui,variants,False,intro='Выберите каскад для проверки перед удалением.')
+ if selected is None:return
+ record=matches[selected]
+ profile=next(p for p in variants if p['id']==selected)
+ if profile.get('assigned_users')!=[]:
+  ui.print('🔒 Удаление недоступно. Проверьте назначения в «Настроить каскад → Пользователи подключения».');return
+ choice=ui.select_items('Удалить каскад?',[
+  {'id':'keep','label':'← Оставить каскад'},
+  {'id':'remove','label':'🗑 Перейти к подтверждению удаления'}],
+  intro=route_text(record)+'\n'+profile['title']+'\n'+record['name']+
+        '\nИзменятся подписки. Возможен перезапуск Xray. После удаления проверьте подписку и вернитесь в пункт 3.')
+ if choice=='remove':ui.rpc(record['api']+'-remove',{'id':record['name']},mutation=True)
+
+
+def operations_menu(ui):
+ import json
+ from pathlib import Path
+ from report_cards import report
+ local=json.loads(Path('/etc/dkbox2/management.json').read_text())['node']
+ while True:
+  chain=ui.read_payload('chain-list',{'node':None})
+  relay=ui.read_payload('relay-list',{'peer':None})
+  if not all(isinstance(d,dict) and isinstance(d.get('operations'),list) for d in (chain,relay)):
+   ui.print('⚠ Не удалось прочитать оба журнала каскадов. Изменения недоступны.');return
+  rows=operation_rows(chain,relay,local)
+  pending=[r for r in rows if r['pending']]
+  active=[r for r in rows if r['removable'] or r['retry']]
+  adopted=sum(r['intent']=='adopt' and r['state']=='committed' for r in rows)
+  intro=['⏳ Требуют внимания · '+str(len(pending)) if pending else '✅ Незавершённых изменений нет.',
+         'Созданы мастером · '+str(len(active))+' (только записи журнала)']
+  if adopted:intro.append('Управление WARP для прежних каскадов · '+str(adopted))
+  if pending:intro.append('Сначала завершите изменения. До этого удаление недоступно.')
+  else:intro.append('Все каскады и пользователи — в пункте 2.')
+  choices=[{'id':str(i),'label':'⏳ '+route_text(r)+' · '+operation_title(r)} for i,r in enumerate(pending)]
+  choices.append({'id':'history','label':'📋 История по направлениям'})
+  if active and not pending:choices.append({'id':'remove','label':'🗑 Выбрать каскад для удаления'})
+  action=ui.select_items('📋 Изменения каскадов',choices,intro='\n'.join(intro))
+  if action is None:return
+  if action.isdigit():
+   pending_action(ui,pending[int(action)]);continue
+  source=rows if action=='history' else active
+  if not source:ui.print('Записей пока нет.');continue
+  registered=set(chain.get('nodes',[]))
+  archive={route_text(r) for r in source if registered and not set(r['nodes'])<=registered}
+  routes=sorted({route_text(r) for r in source},key=lambda d:(d in archive,d))
+  route=ui.select_items('История изменений' if action=='history' else 'Удаление · выберите направление',
+                         [{'id':d,'label':d+' · '+str(sum(route_text(r)==d for r in source))+(' · архив' if d in archive else '')} for d in routes])
+  if route is None:continue
+  subset=[r for r in source if route_text(r)==route]
+  if action=='history':
+   entry=subset[0]['nodes'][0]
+   catalog={} if route in archive else ui.read_payload('connections-list',node=None if entry==local else entry)
+   report(ui,'📋 История · '+route,history_lines(subset,(catalog or {}).get('profiles',[])))
+  elif action=='remove' and not pending:
+   if route in archive:ui.print('⚠ В маршруте есть незарегистрированная нода. Удаление недоступно.');continue
+   remove_selected(ui,subset,local)
+
+
+def configure(ui,nodes,local):
+ import subprocess
+ from connection_menu import card,catalog_rows
+ directions={};missing=[]
+ for entry in sorted(set(nodes)):
+  node=None if entry==local else entry
+  try:catalog=ui.read_payload('connections-list',node=node)
+  except (OSError,ValueError,RuntimeError,subprocess.SubprocessError):catalog=None
+  if not catalog or not isinstance(catalog.get('profiles'),list):
+   missing.append(entry.upper());continue
+  for row in catalog_rows(catalog['profiles']):
+   if row['kind']=='cascade':
+    directions.setdefault((entry,row['menu']['direction']),[]).append(row)
+ warning='Не удалось проверить · '+', '.join(missing) if missing else ''
+ if not directions:
+  if warning:ui.print(warning)
+  ui.print('На доступных нодах каскадов нет. Создайте один в пункте 1 или выберите набор в пункте 5.');return
+ keys=sorted(directions)
+ choices=[{'id':str(i),'label':k[1]+' · '+str(len(directions[k]))} for i,k in enumerate(keys)]
+ while True:
+  pick=ui.select_items('⚙ Какой каскад настроить?',choices,
+   intro='Вход → выход · число каскадов. Дальше можно выбрать пользователей, WARP или маршрут YouTube.'+('\n⚠ '+warning if warning else ''))
+  if pick is None:return
+  key=keys[int(pick)]
+  selected=select_profile(ui,directions[key],False)
+  if selected is not None:
+   return card(ui,selected,None if key[0]==local else key[0])
+
+
 def view(ui):
  while True:
-  ui.title('🔀 Каскады · управление с главной')
-  ui.menu('1. ➕ Создать каскад с любой входной нодой\n2. ⚙️ Существующие каскады и их настройки\n3. 📋 Подтверждение, восстановление и удаление\n4. 🧭 Схема трафика и WARP\n5. 🔁 Автоматическое создание для добавленной ноды\n6. ☁ Создать WARP по схеме 1–7\n0. Назад · M. Главное меню')
+  ui.title('🔀 Каскады')
+  ui.menu('1. ➕ Создать один каскад вручную\n2. ⚙️ Выбрать и настроить каскад\n3. 📋 Изменения и удаление каскадов\n4. 🧭 Путь трафика, WARP и резервы\n5. 🔁 Добавить недостающие каскады для ноды\n6. ☁ Создать каскады WARP по схеме 1–7\n0. Назад · M. Главное меню')
   choice=ui.prompt()
   if choice=='0':return
   if choice=='1':create(ui)
@@ -528,21 +775,12 @@ def view(ui):
   elif choice=='2':
    data=ui.read_payload('chain-list',{'node':None})
    if not data:continue
-   entry=ui.select_items('Где находится вход каскада?',[{'id':n,'label':ui.console.node_label(n)} for n in data['nodes']])
-   if entry is None:continue
    # Use the same restricted peer channel even for RU; resolve local identity.
    from pathlib import Path
    import json
    local=json.loads(Path('/etc/dkbox2/management.json').read_text())['node']
-   node=None if entry==local else entry
-   catalog=ui.read_payload('connections-list',node=node)
-   if not catalog:continue
-   rows=[r for r in catalog.get('profiles',[]) if r['kind']=='cascade']
-   selected=select_profile(ui,rows)
-   if selected is not None:
-    from connection_menu import card
-    card(ui,selected,node)
-  elif choice=='3':ui.relay_menu()
+   configure(ui,data['nodes'],local)
+  elif choice=='3':operations_menu(ui)
   elif choice=='4':stages(ui)
 
 def youtube(ui,identifier,node):
@@ -573,7 +811,7 @@ def existing_stages(ui,entry,profile):
  values={n:dict(v) for n,v in original.items()};reserve=False
  while True:
   ui.title('☁ WARP · '+' → '.join(ui.console.node_label(n) for n in nodes))
-  ui.print('Только этот каскад. Выход через WARP на RU/входе завершает маршрут выбранного трафика; остальные запросы идут на следующую ступень.')
+  ui.print('Только этот каскад. При выборе WARP на входе трафик выйдет через WARP '+ui.console.node_label(entry)+'. Остальные запросы идут дальше по правилам каскада.')
   rows=[{'id':n,'label':ui.console.node_label(n)+' · '+TRAFFIC[values[n]['traffic']]+' · '+('как у ноды' if values[n]['family']=='node' else MODES[values[n]['family']])} for n in nodes]
   warn_duplicate_youtube(ui,nodes,values,reserve)
   rows.append({'id':'reserve','label':'🛟 Резерв YouTube '+nodes[0].upper()+' WARP → '+nodes[1].upper()+' WARP: '+('включён' if reserve else 'выключен')})

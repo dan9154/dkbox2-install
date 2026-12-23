@@ -184,11 +184,7 @@ def precedence(config,tag):
         warnings.append('Есть свои правила для имён и IP. Совпадение по DNS зависит от адреса назначения.')
     if proposed.get('domain'):
         if any('geoip:ru' in r.get('ip',[]) for r in rules[:pos]):
-            from server_routing import YOUTUBE
-            if set(proposed['domain']).issubset(YOUTUBE) and config['routing'].get('domainStrategy')=='IPIfNonMatch':
-                warnings.append('В режиме IPOnDemand домены YouTube обрабатываются до проверки IP РФ.')
-            else:
-                warnings.append('Если IP назначения российский, приоритет у системного правила РФ. Для YouTube есть исключение.')
+            warnings.append('При проверке IP по запросу российские адреса обрабатываются до правил сайтов, включая YouTube.')
     return list(dict.fromkeys(warnings))[:8]
 
 
@@ -244,35 +240,39 @@ def client_rows(policy,path,profile):
 
 
 def render(config,policy,path,profile,zones=()):
+    import ssh_routes
+    result=_render(config,policy,path,profile,zones)
+    return ssh_routes.apply(result,ssh_routes.read(),client=True)
+
+
+def _render(config,policy,path,profile,zones=()):
     rows=client_rows(policy,path,profile)
-    if not rows:
-        return config
     rules=config['routing']['rules']
+    base_guard=any(r.get('outboundTag')=='direct' and not r.get('inboundTag')
+                   and 'geoip:ru' in r.get('ip',[]) for r in rules)
+    if not rows and not base_guard:
+        return config
     # Preserve DNS and system blocks. Custom rules precede default proxy/direct lists.
     index=next((i for i,r in enumerate(rules) if r.get('outboundTag') in ('direct','proxy')
                 and not r.get('inboundTag') and ('domain' in r or 'ip' in r)),len(rules))
     added=[r['rule'] for r in rows]
     proxy=next((i for i,r in enumerate(added) if r['outboundTag']=='proxy'),None)
-    if proxy is not None:
-        # A domain proxy match in IPIfNonMatch otherwise skips the GeoIP guard.
+    if proxy is not None or base_guard:
         from server_routing import YOUTUBE
-        guards=domestic()
-        youtube=[dict(type='field',domain=list(YOUTUBE),outboundTag='proxy')] if any(
-            r.get('outboundTag')=='proxy' and 'geosite:youtube' in r.get('domain',[]) for r in rules) else []
-        # Keep explicit direct/deny decisions ahead of the generic video exception.
-        if youtube:
-            bases=tuple(x[7:] for x in YOUTUBE if x.startswith('domain:'))
-            def video(value):
-                name=value.partition(':')[2]
-                return value in YOUTUBE or (value.startswith(('domain:','full:')) and
-                    any(name==base or name.endswith('.'+base) for base in bases))
-            for r in reversed(added[proxy:]):
-                selected=[v for v in r.get('domain',[]) if video(v)]
-                if selected:
-                    youtube.insert(0,dict(r,domain=selected))
-        added[proxy:proxy]=[guards[0],*youtube,guards[1]]
+        # The device must never select its ordinary RU bypass for a known
+        # YouTube name. Retain explicit service/subdomain blocks.
+        blocks=[]
+        for r in added:
+            if r.get('outboundTag')!='block':continue
+            names=[d for d in r.get('domain',[]) if d in YOUTUBE or any(
+                d.startswith(('full:','domain:')) and (d.partition(':')[2]==base[7:] or
+                d.endswith('.'+base[7:])) for base in YOUTUBE if base.startswith('domain:'))]
+            if names:blocks.append(dict(r,domain=names))
+        before=len(added) if proxy is None else proxy
+        added[before:before]=domestic()
+        added[:0]=blocks+[dict(type='field',domain=list(YOUTUBE),outboundTag='proxy')]
         config['routing']['domainStrategy']='IPOnDemand'
-    if zones and (proxy is not None or any(value.startswith(('geosite:','geoip:')) for rule in added
+    if zones and (base_guard or proxy is not None or any(value.startswith(('geosite:','geoip:')) for rule in added
                      for value in rule.get('domain',[])+rule.get('ip',[]))):
         # A category may acquire one of our service hosts on its next update.
         added.insert(0,dict(type='field',domain=['domain:'+z for z in zones],outboundTag='direct'))
@@ -372,8 +372,7 @@ def check_candidate(policy):
     active=[r['rule'] for r in policy[KEY]['rows'] if r['enabled']]
     if any(r['outboundTag']=='proxy' for r in active):
         from server_routing import YOUTUBE
-        guards=domestic()
-        active=[guards[0],dict(type='field',domain=list(YOUTUBE),outboundTag='proxy'),guards[1]]+active
+        active=[dict(type='field',domain=list(YOUTUBE),outboundTag='proxy')]+domestic()+active
     config={'routing':{'rules':active},'outbounds':[
         dict(protocol='freedom',tag='direct'),dict(protocol='blackhole',tag='block'),
         dict(protocol='freedom',tag='proxy')]}

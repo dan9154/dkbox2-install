@@ -115,6 +115,14 @@ def owned(config, profile, emails):
 def boundary(rules):
     """Keep the existing guard/direct prefix, precede policy choices only."""
     for i, r in enumerate(rules):
+        # The renderer consumes a video6 lease before it evaluates the guard
+        # prefix. Only an exact, fail-closed lease is metadata here.
+        label = r.get('ruleTag') or ''
+        if label.startswith('dkbox-video6-lease-'):
+            from server_routing import VIDEO6_MARKER, video6_marker
+            if r != video6_marker(label[len(VIDEO6_MARKER):]):
+                raise ValueError('Изменена привязка YouTube IPv6')
+            continue
         if r.get('user') or (r.get('domain') and set(r['domain']) <= set(YOUTUBE)):
             return i
         if not set(r) - {'type', 'ruleTag', 'network', 'outboundTag', 'balancerTag'}:

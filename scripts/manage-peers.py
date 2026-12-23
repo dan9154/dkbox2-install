@@ -4,47 +4,69 @@ import json
 import os
 from pathlib import Path
 import peer_registration as peer
-from management_ui import prompt, title, MainMenu
+from management_ui import (prompt, title, menu, field, menu_section,
+                           print, console, MainMenu)
+import builtins
+
+
+def public_line(value):
+    # A wrapped SSH key cannot be copied reliably from a phone.
+    console.mark_output()
+    builtins.print(value)
 
 
 def main():
     if os.geteuid() != 0 or os.environ.get('SSH_ORIGINAL_COMMAND'):
-        raise PermissionError('Use an existing unrestricted administrator SSH session on this node')
-    settings = json.loads(Path('/etc/dkbox2/management.json').read_text())
+        raise PermissionError('Откройте ноду через обычный административный сеанс SSH.')
+    return registration()
+
+
+@menu_section
+def registration():
     while True:
-        title('🔑 Канал центрального управления · существующие SSH-ключи сохраняются')
-        print('1. Показать публичный ключ SSH-сервера и отпечаток\n2. Разрешить ключ главной ноды с ограниченными командами')
-        if settings['role'] == 'primary':print('3. Подготовить отдельный ключ для новой ноды\n4. Проверить и зарегистрировать новую ноду\n5. Добавить DNS зарегистрированной ноды в резервы и подписки\n6. Добавить прямые подключения ноды в общую подписку')
-        print('0. Назад · M. Главное меню')
+        settings = json.loads(Path('/etc/dkbox2/management.json').read_text())
+        title('🔑 Связь между нодами · '+console.node_label(settings['node']))
+        print('Рабочие ключи SSH сохраняются.')
+        menu('1. Показать публичный ключ SSH и отпечаток этой ноды')
+        menu('2. Разрешить ключ координатора с ограниченными командами')
+        if settings['role'] == 'primary':
+            menu('3. Подготовить ключ управления новой нодой')
+            menu('4. Проверить и зарегистрировать новую ноду')
+            menu('5. Добавить DNS ноды в резервы и подписки')
+            menu('6. Добавить прямые подключения в подписку владельца')
+        menu('0. Назад · M. Главное меню')
         c = prompt()
         if c == '0':return
         if c == '1':
             key = peer.public_key(Path('/etc/ssh/ssh_host_ed25519_key.pub').read_text())
-            print(key); print(peer.fingerprint(key)); continue
+            public_line(key); public_line(peer.fingerprint(key)); continue
         if c == '2':
-            primary = prompt('ID главной ноды: ')
-            if settings['primary'] != primary:raise ValueError('Главная нода отличается от установленной роли; автоматическая смена роли запрещена')
-            source = prompt('Исходящий IP главной ноды, с которого придёт SSH: ')
-            key = prompt('Публичный ssh-ed25519 ключ из мастера главной ноды: ')
-            expected = prompt('Проверенный SHA256-отпечаток ключа главной ноды: ')
+            primary = peer.identifier(settings['primary'])
+            print('Доступ для координатора · '+console.node_label(primary))
+            source = field('Исходящий IP координатора для SSH')
+            key = field('Публичный ssh-ed25519 ключ от координатора')
+            expected = field('Проверенный SHA256-отпечаток ключа координатора')
             print('Будет ДОБАВЛЕН ключ с запретом shell/forwarding и ограничением исходного IP. Существующие ключи не заменяются.')
-            if prompt('Введите ID главной ноды для подтверждения: ') != primary:continue
-            print(json.dumps(peer.authorize(primary, source, key, expected), ensure_ascii=False))
+            if prompt('Для подтверждения введите '+primary+' · 0 — назад: ') != primary:continue
+            result=peer.authorize(primary, source, key, expected)
+            print('Ключ разрешён.' if result['changed'] else 'Этот ключ уже разрешён.')
         elif c == '3' and settings['role'] == 'primary':
-            node = prompt('ID новой ноды: ')
+            node = peer.identifier(field('Имя ноды из установщика'))
             print('Будет создан отдельный ключ управления; приватная часть останется на этой ноде. Рабочие ключи не заменяются.')
-            if prompt('Введите ID для подтверждения: ') != node:continue
+            if prompt('Чтобы подготовить ключ, введите '+node+' · 0 — назад: ') != node:continue
             result = peer.prepare(node)
-            print('На новой ноде выберите «Разрешить ключ главной ноды». Передайте только эти публичные данные:')
-            print(result['public_key']); print(result['fingerprint']); print('Приватный файл:', result['private_path'])
+            print('На новой ноде выберите «Разрешить ключ координатора». Передайте только эти публичные данные:')
+            public_line(result['public_key']); public_line(result['fingerprint'])
         elif c == '4' and settings['role'] == 'primary':
-            node = prompt('ID новой ноды: '); address = prompt('IPv4 SSH новой ноды: ')
-            port = int(prompt('Порт SSH [22]: ') or '22')
-            key = prompt('Публичный ключ SSH-сервера из проверенной административной сессии: ')
-            expected = prompt('Проверенный SHA256-отпечаток ключа SSH-сервера: ')
+            node = peer.identifier(field('Имя ноды из установщика'))
+            address = field('IPv4 SSH новой ноды')
+            port = int(field('Порт SSH',22))
+            key = field('Публичный ключ SSH-сервера из проверенной административной сессии')
+            expected = field('Проверенный SHA256-отпечаток ключа SSH-сервера')
             print('Проверю закреплённый ключ и идентичность ноды до добавления канала. VPN/пользователи/SSH-служба не меняются.')
-            if prompt('Введите ID новой ноды для подтверждения: ') != node:continue
-            print(json.dumps(peer.register(node, address, port, key, expected, settings['node']), ensure_ascii=False))
+            if prompt('Для регистрации введите '+node+' · 0 — назад: ') != node:continue
+            peer.register(node, address, port, key, expected, settings['node'])
+            print('Нода зарегистрирована · '+console.node_label(node))
             from orbit_manual import membership_note
             try:
                 note=membership_note(node)
@@ -69,4 +91,5 @@ def main():
 
 if __name__ == '__main__':
     try:main()
-    except (KeyboardInterrupt, MainMenu):pass
+    except MainMenu:raise SystemExit(42)
+    except (EOFError,KeyboardInterrupt):pass

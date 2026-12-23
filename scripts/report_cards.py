@@ -1,6 +1,80 @@
 """Selected object cards instead of printing complete infrastructure dumps."""
 from datetime import datetime
 
+
+def report(ui,title,lines):
+    """Keep non-terminal output usable for scripts and recovery consoles."""
+    if ui.console.cursor_enabled():
+        text(ui,title,lines)
+    else:
+        for line in lines:ui.print(line)
+
+
+def diagnostic(ui,action,data):
+    """Show only the relevant fields. A successful RPC can report a failed check."""
+    if not isinstance(data,dict):return False
+    if action=='xray-dns-status' and 'sources' in data:
+        title='🌐 DNS серверного Xray'
+        lines=['Применяется на сервере. Настройки телефона и ОС задаются отдельно.']
+        for i,row in enumerate(data['sources'],1):
+            lines.append(str(i)+'. '+row['endpoint']+(' · путь скрыт' if row.get('path_hidden') else ''))
+        if not data['sources']:lines.append('Список источников в Xray пуст.')
+        def mode(value):
+            if value is None:return 'по умолчанию'
+            return 'включено' if value else 'выключено'
+        disabled=data.get('fallback_disabled')
+        lines+=['Резервирование · '+mode(None if disabled is None else not disabled),
+                'Параллельные запросы · '+mode(data.get('parallel'))]
+    elif action=='system-dns-status' and 'nameservers' in data:
+        title='🖥 DNS операционной системы'
+        lines=['Первым указан локальный DNS.' if data.get('own_first') else 'Локальный DNS не указан первым.',
+               'Под управлением DKBOX · '+ui.console.scalar(data.get('managed'))]
+        lines.extend(str(i)+'. '+host for i,host in enumerate(data['nameservers'],1))
+        if not data['nameservers']:lines.append('⚠ Адреса DNS не найдены.')
+        lines.append('Эти адреса использует сама нода. Для VPN-клиентов откройте «DNS подписок и мой доступ».')
+    elif action=='node-identity' and 'node' in data:
+        title='🌍 Нода '+data['node'].upper()
+        lines=['Координатор · '+data['primary'].upper(),'IPv4 · '+data['ipv4'],
+               'IPv6 · '+(', '.join(data['ipv6']) or 'нет адресов'),'Подключения · '+data['address']]
+        if data.get('dns_host'):lines.append('DoT · '+data['dns_host'])
+    elif action=='subscriber-dns-verify' and 'checks' in data:
+        title='🔑 Проверка личного DNS-доступа'
+        lines=['✅ Ключ опубликован в подписке' if data.get('published') else '⚠ Публикация ключа не подтверждена']
+        for check in data['checks']:
+            label=check['node'].upper()
+            lines.append('✅ '+label+' · ключ совпадает' if check['verified_now'] else '⚠ '+label+' · ключ не подтверждён')
+        lines.append('Проверено совпадение ключей. Ответ DNS проверяется отдельно.')
+    elif action=='maintenance-status' and 'operations' in data:
+        title='🛠 Последние операции со службами'
+        labels={'verified':'✅ Проверено','running':'⚠ Итог пока неизвестен',
+                'failed':'❌ Ошибка','failed_service_recovered':'⚠ Ошибка, служба восстановлена'}
+        lines=[labels.get(row['state'],'⚠ Требуется проверка')+' · '+row['service']+' · '+row['created']
+               for row in data['operations']]
+        if not lines:lines.append('Службы через этот раздел ещё не меняли.')
+    elif action in ('backup-create','backup-verify') and {'verified','files','bytes'}<=data.keys():
+        title='💾 Резервная копия'
+        lines=['✅ Архив проверен' if data['verified'] else '❌ Архив не прошёл проверку',
+               f"Файлов · {data['files']} · {data['bytes']/1048576:.1f} МБ"]
+        if data.get('id'):lines.append('Архив · '+data['id'])
+    elif 'configuration_modified' in data and isinstance(data.get('checks'),list):
+        title='🩺 Проверка ноды'
+        checks=data['checks']
+        passed=sum(bool(c['ok']) for c in checks)
+        lines=[f'Успешно · {passed} из {len(checks)}','Проверено · '+data['checked_at']]
+        for check in sorted(checks,key=lambda c:bool(c['ok'])):
+            lines.append(('✅ ' if check['ok'] else '❌ ')+check['label']+' · '+str(check['elapsed_ms'])+' мс')
+            details=check.get('details',{})
+            for name,label in (('profiles','Профилей'),('active','Защита активна'),('persistent','Автозапуск'),
+                               ('automatic_bans','Автоблокировки'),('local_doh','DoH'),('dot_tls','DoT')):
+                if name in details:lines.append(label+' · '+ui.console.scalar(details[name]))
+            if not check['ok']:
+                lines.append('Источник · '+check['source']+' · проверьте журнал службы')
+                if check.get('error_type'):lines.append('Ошибка · '+check['error_type'])
+        lines.append('Это локальные проверки. Вход с устройства и переключение резерва проверяются отдельно.')
+    else:return False
+    report(ui,title,lines)
+    return True
+
 def browse(ui,value,heading='Подробности'):
     """Large diagnostic results open one record at a time; no recursive dump."""
     excluded=ui.console.HIDDEN|{'download_sha256','final_url','download_url'}
@@ -33,7 +107,8 @@ def text(ui,heading,lines):
     import re
     clean=re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]','', '\n'.join(str(line) for line in lines))
     clean=''.join(c for c in clean if c.isprintable() or c in '\n\t')
-    try:original.UI().textbox(heading,clean)
+    from original_menu_bridge import TerminalUI
+    try:TerminalUI().textbox(heading,clean)
     except original.MainMenu:raise ui.MainMenu()
     finally:ui.console.entered()
 

@@ -52,7 +52,10 @@ def main(purpose,sender):
     election=purpose=='handover' and original=='handover-coordinator'
     candidate=purpose=='handover' and original=='handover-candidate-key'
     device=purpose=='handover' and original=='handover-device'
-    if not device and not candidate and not election and not parent and not recovery and not orbit_info and not dns_vote and original not in (purpose,purpose+'-check'):raise ValueError('Denied')
+    section=purpose=='console' and original in ('console-routes','console-cascades','console-priority')
+    video=purpose=='console' and re.fullmatch(r'console-(video|reserve)(?::([a-z0-9][a-z0-9-]{0,119}))?',original or '')
+    if video and video[1]=='reserve' and not video[2]:raise ValueError('Missing profile')
+    if not video and not section and not device and not candidate and not election and not parent and not recovery and not orbit_info and not dns_vote and original not in (purpose,purpose+'-check'):raise ValueError('Denied')
     c=settings()
     if election:
         if sys.stdin.isatty() or sys.stdout.isatty():raise ValueError('Terminal denied')
@@ -118,7 +121,15 @@ def main(purpose,sender):
     if s['frozen'] or c['node']!=s['state']['primary'] or not sys.stdin.isatty() or not sys.stdout.isatty():raise ValueError('Console unavailable')
     # Existing native management handlers operate on the coordinator, not on the
     # caller's secondary. Keep SSH_ORIGINAL_COMMAND to preserve local-admin gates.
-    return subprocess.run(['python3','/opt/dkbox2/scripts/dkbox2-menu.py']).returncode
+    if video:
+        extra=['reserve'] if video[1]=='reserve' else []
+        return subprocess.run(['python3','/opt/dkbox2/scripts/warp_priority.py',sender,video[2] or '',*extra],
+                              env=dict(os.environ,SSH_ORIGINAL_COMMAND='console')).returncode
+    cmd=['python3','/opt/dkbox2/scripts/dkbox2-menu.py']
+    if section:
+        # Same console permissions, including the local-only operation guards.
+        return subprocess.run(cmd+[original],env=dict(os.environ,SSH_ORIGINAL_COMMAND='console')).returncode
+    return subprocess.run(cmd).returncode
 
 
 if __name__=='__main__':

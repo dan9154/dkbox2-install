@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import secrets
 import shutil
+import sys
 import subprocess
 import datetime
 from node_config import load_node
@@ -45,8 +46,7 @@ def main():
       {'type':'field','domain':routing_policy()['FOREIGN_DOMAINS'],'outboundTag':'block'},
       {'type':'field','ip':routing_policy()['FOREIGN_IP'],'outboundTag':'block'}]}
     if node.get('routing_region','ru' if node['node']=='ru' else 'foreign')=='ru':
-        # Preserve the former direct-RU policy: Russian resources and YouTube;
-        # other foreign traffic needs a separately provisioned cascade.
+        # A fresh RU entry must never send recognized YouTube directly.
         c['dns']['servers'].insert(0,{'address':'https://77.88.8.8/dns-query','timeoutMs':3000})
         for rule in c['routing']['rules'][-2:]:
             rule['outboundTag']='direct'
@@ -54,6 +54,12 @@ def main():
           {'type':'field','network':'tcp','port':'443','ip':['1.1.1.1/32','8.8.8.8/32'],'outboundTag':'direct'},
           {'type':'field','domain':['geosite:youtube'],'outboundTag':'direct'},
           {'type':'field','network':'tcp,udp','outboundTag':'block'}])
+        if '--warp-video' in sys.argv[1:]:
+            from server_routing import prepare_fresh_ru
+            prepare_fresh_ru(c)
+        elif node.get('server_routing','ondemand')=='standard':
+            from server_routing import YOUTUBE
+            c['routing']['rules'][-2].update(domain=list(YOUTUBE),outboundTag='block')
     candidate=backup/'candidate.json';candidate.write_text(json.dumps(c,indent=2));candidate.chmod(0o600)
     env={**os.environ,'XRAY_LOCATION_ASSET':'/var/lib/dkbox2/geo/current'}
     run('/usr/local/lib/dkbox-xray/xray','run','-test','-c',str(candidate),env=env)
@@ -65,7 +71,8 @@ def main():
         compiled = backup/'effective.json'
         server_routing.render(candidate, compiled)
         run('/usr/local/lib/dkbox-xray/xray','run','-test','-c',str(compiled),env=env)
-        extra = server_routing.SERVICE
+        server_routing.provision_video6()
+        extra = server_routing.VIDEO6_CREDENTIAL+'\n'+server_routing.SERVICE
     import dual_links
     extra += dual_links.service('%t/dkbox-xray-routing/server.json' if extra else '%d/server.json')
     drop.write_text('[Service]\nEnvironment=XRAY_LOCATION_ASSET=/var/lib/dkbox2/geo/current\n'+extra)

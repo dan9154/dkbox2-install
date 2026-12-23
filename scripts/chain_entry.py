@@ -408,6 +408,12 @@ def handle(request):
     if not isinstance(request, dict):
         raise ValueError('Object required')
     action = request.get('action')
+    if action in ('reserve-list','reserve-plan','reserve-apply'):
+        import reserve_routes
+        with locked():return reserve_routes.entry(request)
+    if action in ('video-list','video-plan','video-apply'):
+        import warp_priority
+        with locked():return warp_priority.entry(request)
     expected = {'inventory': {'action'},'direct-profiles':{'action'},
                 'create': {'action', 'operation', 'entry', 'name', 'source', 'hops'},
                 'remove': {'action', 'operation', 'entry', 'name'},

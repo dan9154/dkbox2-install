@@ -89,10 +89,11 @@ def view(ui):
                 eligible=[s for s in operations if s['state'] in wanted]
                 if not eligible:ui.print('Нет подходящей операции.');continue
                 # Numeric choices, no UUID entry, and no silently selected unrelated update.
-                for index,item in enumerate(eligible,1):ui.print(str(index)+'. '+item['version']+' — '+LABELS[item['state']])
-                selected=ui.prompt('Номер обновления (0 — назад): ')
-                if not selected.isdigit() or not 1<=int(selected)<=len(eligible):continue
-                identifier=eligible[int(selected)-1]['id']
+                titles={'2':'Применить подготовленное обновление','3':'Подтвердить после проверки','4':'Откатить обновление'}
+                identifier=ui.select_items(titles[choice],[
+                    dict(id=item['id'],label=item['version']+' — '+LABELS[item['state']])
+                    for item in eligible])
+                if identifier is None:continue
                 if choice=='2':
                     import runtime_update
                     state=runtime_update.Updater().read(identifier)

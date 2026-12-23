@@ -97,6 +97,7 @@ def _install(with_slots=True):
     if warp_search.enabled_node():
      try:
       state['regional_search']=warp_search.install(provision=True)
+      warp_search.add_second()
      except Exception:
       state['regional_search']='requires_repair'
   state.update(state='ready' if state.get('regional_search')!='requires_repair' and state['common_healthy'] and all(r['state'] in ('preserved','installed','no_ipv6_route') for r in state['slots']) else 'incomplete',existing_preserved=existing,vpn_changed=False)

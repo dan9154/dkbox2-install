@@ -36,6 +36,7 @@ def targets(config,slots=()):
     result={}
     for out in config['outbounds']:
         tag=out['tag']
+        if tag.startswith('dkbox-domain-video6-'):continue
         if tag in ('direct','block'):
             result[tag]=tag
         elif out.get('protocol')=='vless' and re.fullmatch(r'[a-zA-Z0-9._-]{1,100}',tag):
@@ -78,7 +79,7 @@ def profiles(config,*,prepare=False):
     return labels
 
 
-def candidate(current,action,identifier,domains=None,target=None,own_zones=None,port='',network='',profile='',*,slots=()):
+def candidate(current,action,identifier,domains=None,target=None,own_zones=None,port='',network='',profile='',*,slots=(),reserve_all=False):
     from route_policy import addresses,filters,overlaps
     from route_geo import Contents
     if not re.fullmatch('[a-z][a-z0-9-]{0,40}',identifier):raise ValueError('Invalid rule ID')
@@ -107,7 +108,10 @@ def candidate(current,action,identifier,domains=None,target=None,own_zones=None,
     if target.startswith('dkbox-warp-slot-') and not any(o['tag']==target for o in result['outbounds']):
         import warp_slot_model
         result['outbounds'].append(warp_slot_model.outbound(warp_slot_model.family_from_tag(target)))
-    row=dict(type='field',ruleTag=tag,outboundTag=target,**addresses(domains,own_zones or []),**filters(port,network))
+    if reserve_all and (not profile or domains!=[] or target!='direct' or action!='add'):
+        raise ValueError('Общее резервирование доступно только внутри одного профиля')
+    match={} if reserve_all else addresses(domains,own_zones or [])
+    row=dict(type='field',ruleTag=tag,outboundTag=target,**match,**filters(port,network))
     if target in (RULE_REGION,WEB_REGION,WEB_AUTO):row['balancerTag']=row.pop('outboundTag')
     if profile:
         if not identifier.startswith('scope-') or profile not in (options:=profiles(current,prepare=True)):
@@ -143,11 +147,15 @@ def candidate(current,action,identifier,domains=None,target=None,own_zones=None,
     for pos,action_type in ru_policy(rules).values():
         if action_type=='block' or target!='block':
             boundary=max(boundary,pos+1)
+    if reserve_all:
+        # A profile default must not shadow custom routes, video, or site overrides.
+        while boundary<len(rules) and rules[boundary].get('ruleTag','').startswith((PREFIX,'dkbox-video-','dkbox-fail-')):
+            boundary+=1
     index=found[0] if found else boundary
     if index<boundary:raise ValueError('Старое правило выше системных правил. Удалите и создайте заново.')
     db=Contents()
     for i,r in enumerate(rules):
-        if i not in found and r.get('ruleTag','').startswith(PREFIX) and overlaps(r,row,db):
+        if i not in found and r.get('ruleTag','').startswith((PREFIX,'dkbox-video-','dkbox-fail-')) and overlaps(r,row,db):
             raise ValueError('Пересечение с правилом № '+str(i+1)+'. Измените его в пункте 1 или разделите условия')
     if found:rules[index]=row
     else:rules.insert(index,row)

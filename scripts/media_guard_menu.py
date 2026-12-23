@@ -48,5 +48,5 @@ def view(ui):
 
 
 if __name__=='__main__':
-    from setup_terminal import run
-    run(view)
+    from setup_terminal import run_operator
+    run_operator(view)

@@ -60,11 +60,24 @@ def _rollback(identifier):
     if current not in (meta['before'],meta['after']):raise RuntimeError('Configuration changed outside transaction; refusing stale rollback')
     original=(folder/'before.json').read_bytes()
     if digest(original)!=meta['before']:raise RuntimeError('Damaged configuration backup; refusing restoration')
-    if current==meta['before'] and not meta.get('files_started',True):
+    if not meta.get('files_started',True):
         meta['state']='rolled_back';atomic(folder/'state.json',json.dumps(meta).encode());return meta
-    validate(meta['kind'],folder/'before.json')
-    atomic(target,original,target.stat());validate(meta['kind'],target);activate(meta['kind'])
+    receipt=meta.get('meter')
+    if receipt:
+        import ingress_transition as accounting
+    if not meta.get('service_restored'):
+        validate(meta['kind'],folder/'before.json')
+        if receipt and current==meta['after']:
+            accounting.close_candidate(receipt)
+            if digest(target.read_bytes())!=current:raise RevisionConflict('Configuration changed during recovery')
+        atomic(target,original,target.stat());validate(meta['kind'],target);activate(meta['kind'])
+        if receipt:
+            # A broken recorder must never cause a restart loop during recovery.
+            meta['service_restored']=True
+            atomic(folder/'state.json',json.dumps(meta).encode())
     if digest(target.read_bytes())!=meta['before']:raise RuntimeError('Rollback verification failed')
+    if receipt:
+        accounting.verify(folder,receipt,'before')
     meta['state']='rolled_back';atomic(folder/'state.json',json.dumps(meta).encode())
     return meta
 
@@ -123,13 +136,25 @@ def apply(kind,candidate,expected_hash):
         atomic(folder/'before.json',original);atomic(folder/'candidate.json',data)
         validate(kind,folder/'candidate.json')
         meta={'kind':kind,'before':digest(original),'after':digest(data),'state':'prepared','deadline':time.time()+300,'files_started':False}
+        if kind=='xray':
+            import ingress_transition as accounting
+            receipt=accounting.stage(folder,json.loads(original),candidate)
+            if receipt:meta['meter']=receipt
         atomic(folder/'state.json',json.dumps(meta).encode())
         unit='dkbox2-config-'+identifier
         try:
             run(['systemd-run','--unit='+unit,'--on-active=5m','--timer-property=AccuracySec=1s','/usr/bin/python3',str(Path(__file__).resolve()),'rollback',identifier])
             run(['systemctl','is-active','--quiet',unit+'.timer'])
+            if meta.get('meter'):
+                accounting.sample(receipt,'before',receipt['epoch'])
+            if digest(target.read_bytes())!=meta['before']:
+                raise RevisionConflict('Configuration changed during verification')
+            if meta.get('meter'):
+                accounting.check_ready(receipt)
             meta['files_started']=True;atomic(folder/'state.json',json.dumps(meta).encode())
             atomic(target,data,target.stat());activate(kind)
+            if meta.get('meter'):
+                accounting.verify(folder,receipt,'after')
             if digest(target.read_bytes())!=meta['after']:raise RuntimeError('Applied file changed unexpectedly')
             if time.time()>=meta['deadline']:raise RuntimeError('Configuration verification exceeded recovery deadline')
             meta['state']='committed';atomic(folder/'state.json',json.dumps(meta).encode())

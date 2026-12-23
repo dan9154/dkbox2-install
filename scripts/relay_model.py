@@ -137,6 +137,9 @@ REGION_GROUPS={'ru':RULE_REGION,'web':WEB_REGION,'auto':WEB_AUTO}
 def domain_rule(token,mode='ru'):
     import warp_slot_model
     token=operation(token)
+    if mode=='video6':
+        from server_routing import video6_marker
+        return video6_marker(token)
     if mode not in DOMAIN_MODES:raise ValueError('Неизвестный выход')
     if mode=='node':return None
     rule=dict(type='field',ruleTag='dkbox-domain-relay-'+token,
@@ -151,13 +154,22 @@ def domain_owned(rule):
     return bool(m and any(rule==domain_rule(m[1],mode) for mode in REGION_GROUPS))
 
 
-def attach_domain(config,offer,mode='ru'):
+def attach_domain(config,offer,mode='ru',*,standby=False):
     import warp_profiles,warp_slot_model,warp_slots
     token=offer['operation']
     row=domain_rule(token,mode)
     if row is None:return
     rules=config['routing']['rules']
     if any(r.get('ruleTag')==row['ruleTag'] for r in rules):raise ValueError('Канал уже существует')
+    if mode=='video6':
+        from server_routing import compile_routes
+        if not standby or not warp_slots.status('ipv6-only').get('installed'):
+            raise ValueError('Для отдельного резерва YouTube нужен WARP IPv6')
+        if not rules or rules[0].get('inboundTag')!=['server-dns']:
+            raise ValueError('Нужно включить обработчик маршрутов IPOnDemand')
+        rules.insert(1,row)
+        compile_routes(config)
+        return
     if mode in REGION_GROUPS and not region_ready(config):
         raise ValueError('На выходной ноде нужен WARP с монитором резерва')
     # Preserve the same guard boundary as a managed cascade.
@@ -177,7 +189,8 @@ def attach_domain(config,offer,mode='ru'):
             config['outbounds'].append(slot)
     rules.insert(warp_profiles.boundary(rules),row)
     if mode in REGION_GROUPS:
-        first=region_first() if mode=='ru' else web_first(prefer_ru=mode=='web')
+        # A standby is eligible only after the entry has probed the entire path.
+        first=(19640 if standby else region_first()) if mode=='ru' else web_first(prefer_ru=mode=='web')
         region_group(config,True,first,key=REGION_GROUPS[mode])
 
 

@@ -70,7 +70,9 @@ def summary(action,d):
   c=d['cache']
   reserve=lambda protocol: ', '.join(dict.fromkeys(r['tag'].removeprefix('dot_reserve_').removeprefix('plain_reserve_') for r in d['sources'] if r['protocol']==protocol)) or 'не задан'
   return ['DoH: '+' → '.join(d['doh_order']), 'Резерв DoT: '+reserve('tls'),'Резерв DNS/53: '+reserve('udp'),f"Кеш: {c['size']} записей · TTL до {c['max_positive_ttl']} с",'Отрицательные ответы: '+value(c['cache_negative'])+' · '+str(c['max_negative_ttl'])+' с','Реклама: '+('блокируется' if d.get('ads_filter') else 'без фильтра' if d.get('ads_filter') is False else 'нужна проверка')+' · RU-DNS: '+value(d.get('ru_selection')),'Журнал: '+value(d['log']['level'])]
- if action=='xray-dns-status':return short_list(r['endpoint'] for r in d['sources'])+['Резервирование: '+('отключено' if d['fallback_disabled'] else 'включено')+' · параллельно: '+value(d['parallel'])]
+ if action=='xray-dns-status':
+  mode='по умолчанию' if d.get('fallback_disabled') is None else 'отключено' if d['fallback_disabled'] else 'включено'
+  return short_list(r['endpoint'] for r in d['sources'])+['Резервирование: '+mode+' · параллельно: '+value(d['parallel'])]
  if action=='system-dns-status':return ['Режим: '+('свой DNS первым' if d['own_first'] else 'внешние DNS'),'Адреса: '+' → '.join(d['nameservers']),'Управляется DKBOX: '+value(d['managed'])]
  if action=='guard-overview':
   g=d['guard_firewall'];return ['Firewall: '+('работает' if g['active'] else 'не работает'),'Автоблокировки: '+value(g['automatic_bans'])+' · автозапуск: '+value(g['persistent']), 'Блокировок: '+str(d['blocks']['total'])+' · исключений: '+str(g['trusted']), 'Сводка Guard: '+datetime.datetime.fromisoformat(d['generated_at']).astimezone().strftime('%d.%m %H:%M:%S')]
@@ -103,7 +105,50 @@ def summary(action,d):
  return lines[:6] or ['Записей пока нет']
 
 
-def overview(section,node,rpc,output):
+def service_lines(raw,details):
+ names={'dkbox-xray':'Xray','dkbox2-dns':'DNS','lampac':'Lampac','nginx':'Nginx',
+        'dkbox2-subscription':'Подписки','dkbox-guard-collect':'Сбор событий Guard',
+        'dkbox-guard-firewall':'Сетевые правила Guard','dkbox2-mtproto':'Telegram',
+        'dkbox-guard-collect.timer':'Guard · сбор по расписанию',
+        'dkbox-guard-audit.timer':'Guard · проверка защиты',
+        'dkbox-guard-update.timer':'Guard · обновление списков',
+        'dkbox2-guard-dns-observer.timer':'Guard · наблюдение за DNS',
+        'dkbox2-media-guard':'Защита Lampac и TorrServer','fail2ban':'Fail2ban',
+        'dkbox-guard-enforce':'Прежняя служба Guard',
+        'dkbox2-torrserver':'TorrServer','dkbox2-torrserver-guard':'Защита TorrServer'}
+ rows=[]
+ for block in re.split(r'\n\s*\n|\n(?=Id=)',raw.strip()):
+  fields=dict(line.split('=',1) for line in block.splitlines() if '=' in line)
+  if not fields.get('Id'):continue
+  key=fields['Id'].removesuffix('.service')
+  state=fields.get('ActiveState')
+  if key=='dkbox-guard-enforce' and fields.get('LoadState')=='not-found':
+   rows.append(('⚠ Старая версия проверки','Откройте Guard на самой ноде'))
+   continue
+  if fields.get('LoadState')=='not-found':label='⚪ Нет службы'
+  elif key=='dkbox-guard-collect' and fields.get('ExecMainStatus','0')!='0':label='❌ Ошибка сбора'
+  elif state=='active':label='✅ Работает'
+  elif state=='failed':label='❌ Ошибка'
+  elif state=='inactive' and key=='dkbox-guard-collect':label='⏱ Сейчас не выполняется'
+  elif state=='inactive':label='⚠ Остановлена'
+  elif state=='activating':label='⏳ Запускается'
+  else:label='⚠ Состояние неизвестно'
+  rows.append((label,names.get(key,key)))
+ if not rows:return ['⚠ Не удалось прочитать список служб.']
+ alerts=[name for label,name in rows if label.startswith(('❌','⚠'))]
+ total=sum(not label.startswith(('⚪','⏱')) for label,_ in rows)
+ active=sum(label.startswith('✅') for label,_ in rows)
+ icon='🔴' if any(label.startswith('❌') for label,_ in rows) else '⚠' if alerts or active!=total else '🟢'
+ result=[f'{icon} Службы · работают {active} из {total}' if total else '⚪ Нет постоянных служб в списке']
+ if alerts:result.append('Проверьте · '+', '.join(alerts))
+ if details:
+  result.extend(label+' · '+name for label,name in rows)
+  if any(label.startswith('⚪') for label,_ in rows):
+   result.append('Серым отмечены службы, которых нет в systemd этой ноды.')
+ return result
+
+
+def overview(section,node,rpc,output,details=False):
  sources=SOURCES.get(section,[])
  if not sources:return
  if section=='system_menu' and node is None:
@@ -122,11 +167,16 @@ def overview(section,node,rpc,output):
    raw=result.get('output','')
    try:data=json.loads(raw)
    except (ValueError,TypeError):data=raw
+   if action=='services' and isinstance(data,str) and (details or section=='main'):
+    for row in service_lines(data,details):output(row)
+    if not details:return
+    continue
    rows=summary(action,data)
    for row in rows:output(row)
   except (OSError,ValueError,KeyError,TypeError,RuntimeError,subprocess.SubprocessError) as error:
    output('⚠ '+console.ACTION_NAMES.get(action,'Раздел')+': состояние не получено; R — повторить')
- output('Состояние запрошено: '+datetime.datetime.now().strftime('%H:%M:%S'))
+ if details:output('Время проверки · '+datetime.datetime.now(datetime.timezone.utc).strftime('%H:%M:%S UTC'))
+ else:output('Состояние запрошено: '+datetime.datetime.now().strftime('%H:%M:%S'))
  output('')
 
 

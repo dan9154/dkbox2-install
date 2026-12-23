@@ -14,6 +14,27 @@ def prepare_acme_webroot(root):
         directory.mkdir(mode=0o755, parents=True, exist_ok=True)
         directory.chmod(0o755)
 
+def domain_only(ipv6):
+    # The named servers still own ACME, subscriptions and the transport paths.
+    # Neither a numeric Host nor an unknown/missing SNI selects a service.
+    v6 = '    listen [::]:80 default_server;\n' if ipv6 else ''
+    return ("""# DKBOX managed domain-only web listeners
+server {
+    listen 80 default_server;
+""" + v6 + r"""    server_name "" ~^[0-9.]+$ ~^\[;
+    return 444;
+}
+server {
+    listen 127.0.0.1:8443 ssl http2 default_server;
+    listen 127.0.0.1:18443 ssl http2 proxy_protocol default_server;
+    server_name "" ~^[0-9.]+$ ~^\[;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_reject_handshake on;
+    return 444;
+}
+""")
+
+
 def main():
     if os.geteuid() != 0: raise SystemExit('root required')
     for host in [NODE['site'], NODE['address'], *([NODE['dns_host']] if NODE.get('dns_host') else [])]:
@@ -25,6 +46,13 @@ def main():
     http=http.replace('__COVER_HOST__',NODE['site']).replace('__DIAL_HOSTS__',NODE['address']+(' '+NODE['dns_host'] if NODE.get('dns_host') else ''))
     if cfg.exists() and cfg.read_text()!=http:
         raise SystemExit('Existing cover config differs from the unfinished HTTP-only stage')
+    guard=cfg.with_name('00-dkbox2-domain-only.conf')
+    expected=domain_only(socket.has_ipv6 and pathlib.Path('/proc/net/if_inet6').exists())
+    if guard.is_symlink() or (guard.exists() and guard.read_text()!=expected):
+        raise SystemExit('Existing default web listener differs from DKBOX')
+    if not guard.exists():
+        with guard.open('x') as out:
+            out.write(expected)
     cfg.write_text(http)
     run('nginx','-t');run('systemctl','reload','nginx')
     domains=[value for host in [NODE['site'],NODE['address'],NODE.get('dns_host')] if host for value in ('-d',host)]

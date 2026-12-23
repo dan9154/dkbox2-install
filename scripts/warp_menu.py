@@ -122,9 +122,9 @@ def advanced(ui,node):
   p=ui.read_payload('warp-mode-plan',{'mode':s.get('outer_mode') if s.get('outer_mode') in ('ipv4-only','ipv6-only','auto') else 'auto'},node=node)
   if not p:return
   if not p['allowed']:
-   ui.print('Изменение соединения пока недоступно: механизм безопасного применения требует доработки.')
+   ui.print('Проверка не пройдена. Текущее соединение сохранено.')
    ui.print('Для назначения трафика используйте «Выбрать подключение» в меню WARP.')
-   ui.menu('1. Показать техническую причину\n0. Назад · M. Главное меню')
+   ui.menu('1. Почему нельзя применить изменения?\n0. Назад · M. Главное меню')
    choice=ui.prompt()
    if choice=='0':return
    if choice=='1':
@@ -145,26 +145,58 @@ def advanced(ui,node):
    ui.print('Сервер Cloudflare: '+p['from']+' → '+p['to'])
    ui.rpc('warp-apply',{'expected':p['expected'],'revision':p['draft_revision']},node=node,mutation=True)
 
+def regional_view(ui,node):
+ from operator_console import node_label
+ from report_cards import text
+ while True:
+  data=ui.read_payload('warp-region-report',node=node)
+  if not data:return
+  ui.title('🌍 WARP · '+node_label(node))
+  routes=data.get('routes')
+  if routes and routes['total']:
+   ui.print('Маршруты с предпочтением RU · '+str(routes['total']))
+   ui.print('🇷🇺 Выбран RU · '+str(routes['ru'])+' · с подтверждённо разными IPv4 и IPv6 · '+str(routes['backup']))
+   if routes['other']:ui.print('🌐 Временный выход в другом регионе · '+str(routes['other']))
+   if routes['unknown']:ui.print('⚠ Выход не подтверждён · '+str(routes['unknown']))
+  elif routes is None:ui.print('Нет свежей сводки по маршрутам.')
+  else:ui.print('Нет назначений с предпочтением RU в основном Xray.')
+  if 'ready_ru' in data:ui.print('▶ Местных выходов RU для YouTube · '+str(data['ready_ru']))
+  if data.get('search'):
+   ui.print('🔎 Поиск RU · '+data['search'])
+   if data.get('listener'):ui.print(data['listener'])
+   if data.get('protected'):ui.print(data['protected'])
+   elif data.get('retry_seconds'):ui.print('Повтор не раньше чем через '+str((data['retry_seconds']+59)//60)+' мин')
+  ui.menu('1. ▶ Какие выходы прошли проверку YouTube\n2. 🔄 Когда и почему менялся выход\n3. 📊 Адреса сейчас и стабильность за сутки\n4. ↻ Обновить сводку\n0. Назад · M. Главное меню')
+  action=ui.prompt()
+  if action=='1':
+   lines=[r['name']+' · '+r.get('country','—')+' · '+r['status']+
+         (' · '+str(r['age'])+' с назад' if 'age' in r else '') for r in data['checks']]
+   text(ui,'▶ Выходы этой ноды',lines+['','Проверяем ролик и комментарии. Регион определяет YouTube.',
+        'У каждого маршрута свой набор выходов. Резерв может находиться на другой ноде.'])
+  elif action=='2':
+   text(ui,'🔄 Смена выхода · UTC',data.get('history') or ['Переключений пока нет.'])
+  elif action=='3':
+   text(ui,'📊 Адреса сейчас · проверки за сутки',(data.get('totals') or ['Пока нет проверок.'])+
+        ['','Считаем проверки с начала наблюдения. Для обычных сайтов проверяем HTTPS через WARP.'])
+  elif action!='4':return
+
+
 def view(ui,node=None):
+ from operator_console import node_label
  while True:
   s=ui.read_payload('warp-status',node=node)
   if s is None:return
-  ui.title('☁ WARP · '+(node or 'эта нода').upper())
-  ui.print('WARP выводит выбранный трафик через сеть Cloudflare.')
+  ui.title('☁ WARP · '+node_label(node))
   if s['installed']:
-   ui.print('Служба: '+('🟢 запущена' if s['service']=='active' else '🔴 остановлена'))
-   ui.print('Режим: '+MODES.get(s.get('outer_mode'),'не задан'))
-   if s.get('outer_family'):ui.print('Сейчас соединение с Cloudflare: IPv'+str(s['outer_family']))
-   ui.print('DNS выхода WARP: '+{'fleet':'OxiDNS → другие ноды → Cloudflare → Google','slots-cloudflare':'Cloudflare','cloudflare':'Cloudflare 1.1.1.1','oxidns':'наш OxiDNS на этой ноде','custom':'отдельная конфигурация','system':'системный резолвер'}.get(s.get('dns_provider'),'не определён'))
-   ui.print('Это DNS выхода WARP; DNS VPN-клиентов настраивается отдельно.')
-   if s.get('payload_families'):ui.print('Адреса сайтов внутри WARP: '+', '.join('IPv'+str(f) for f in s['payload_families']))
+   status={'active':'🟢 Запущен','inactive':'⚪ Остановлен','failed':'🔴 Сбой службы'}.get(s.get('service'),'⚠ Статус неизвестен')
+   mode=MODES.get(s.get('outer_mode'),'').split(' — ')[0]
+   if s.get('outer_family'):mode+=(' → ' if mode else '')+'IPv'+str(s['outer_family'])
+   ui.print(status+(' · '+mode if mode else ''))
    y=(s.get('recovery') or {}).get('youtube')
-   if y and not s.get('stale'):ui.print('YouTube: '+('🟢 контрольные запросы проходят' if y.get('ok') else '🔴 запросы не проходят; сам туннель проверяется отдельно'))
-   ui.print('Доступ в Интернет и выходной IP — в пункте 2.')
-   if s.get('stale'):ui.print('⚠ Данные наблюдения устарели. Выполните проверку.')
+   if s.get('stale'):ui.print('⚠ Данные устарели · выберите «Проверить выходной IP»')
+   elif y:ui.print('🟢 YouTube отвечает' if y.get('ok') else '⚠ YouTube не прошёл проверку')
   else:ui.print('На этой ноде выход WARP ещё не установлен.')
-  ui.print('Для включения: выберите подключение, затем трафик.')
-  ui.menu('1. 🔀 Выбрать подключение и настроить WARP\n2. 🩺 Проверить WARP и узнать выходной IP\n3. 📌 Где назначен WARP / отключить\n4. 🌐 Режим: IPv4 / IPv6 / AUTO\n5. 📋 История соединения с Cloudflare\n6. ⚙️ Дополнительные настройки\n7. 🌐 Отдельные выходы IPv4 / IPv6 / AUTO\n8. 🔎 DNS WARP и резервы\n9. 📦 Установить WARP на эту ноду\n10. 🌍 Регион YouTube для новых назначений\n11. ▶ Проверки YouTube по выходам WARP\n0. Назад · M. Главное меню')
+  ui.menu('1. 🔀 Выбрать подключение\n2. 🩺 Проверить выходной IP\n3. 📌 Назначения и отключение\n4. 🌐 Режим ноды · IPv4/IPv6/AUTO\n5. 📋 История соединений\n6. ⚙️ Настройки туннеля\n7. 🔌 Выходы IPv4, IPv6 и AUTO\n8. 🔎 DNS WARP и резервы\n9. 📦 Установить WARP на ноду\n10. 🌍 Регион YouTube для новых назначений\n11. 🌍 Регион и переключения\n12. 📊 Подробности соединения\n13. 🛟 Резервы YouTube · все подключения\n0. Назад · M. Главное меню')
   choice=ui.prompt()
   if choice=='0':return
   if choice=='1':profiles(ui,node)
@@ -176,17 +208,22 @@ def view(ui,node=None):
   elif choice=='7':slots(ui,node)
   elif choice=='8':dns(ui,node)
   elif choice=='9':install(ui,node)
-  elif choice=='11':
-   data=ui.read_payload('warp-region-report',node=node)
-   if not data:continue
-   ui.title('▶ YouTube · проверки выходов WARP')
-   if data.get('search'):
-    ui.print('Поиск RU · '+data['search'])
-    if data.get('retry_seconds'):ui.print('Следующая попытка не раньше чем через '+str((data['retry_seconds']+59)//60)+' мин')
-   for r in data['checks']:
-    ui.print(r['name']+' · '+r.get('country','—')+' · '+r['status']+(' · '+str(r['age'])+' с назад' if 'age' in r else ''))
-   ui.print('Проверяем доступность ролика и комментариев. Выбранный маршрут смотрите в карточке каскада.')
-   ui.prompt('Enter — назад: ')
+  elif choice=='13':
+   import warp_priority
+   warp_priority.menu(ui,node)
+  elif choice=='12':
+   ui.title('📊 WARP · '+node_label(node))
+   if s['installed']:
+    ui.print('Режим ноды: '+MODES.get(s.get('outer_mode'),'не задан'))
+    if s.get('outer_family'):ui.print('До Cloudflare · IPv'+str(s['outer_family']))
+    if s.get('payload_families'):ui.print('Адреса сайтов внутри WARP: '+', '.join('IPv'+str(f) for f in s['payload_families']))
+    ui.print('DNS выхода WARP: '+{'fleet':'OxiDNS → другие ноды → Cloudflare → Google','slots-cloudflare':'Cloudflare','cloudflare':'Cloudflare 1.1.1.1','oxidns':'наш OxiDNS на этой ноде','custom':'отдельная конфигурация','system':'системный резолвер'}.get(s.get('dns_provider'),'не определён'))
+    ui.print('DNS подписок настраивается отдельно в разделе DNS.')
+    ui.print('Откройте «Выбрать подключение» и укажите, какой трафик пойдёт через WARP.')
+    if s.get('stale'):ui.print('⚠ Данные устарели. Выберите «Проверить выходной IP».')
+   else:ui.print('Выберите «Установить WARP на ноду».')
+   ui.prompt('Enter — назад · M — главное: ')
+  elif choice=='11':regional_view(ui,node)
   elif choice=='10':
    p=ui.read_payload('warp-region-default',node=node)
    if not p:continue
@@ -195,7 +232,7 @@ def view(ui,node=None):
    if value and value!=p['region']:
     ui.rpc('warp-region-default-set',{'region':value,'previous':p['region']},node=node,mutation=True)
 
-def profiles(ui,node=None,active_only=False,profile=None):
+def profiles(ui,node=None,active_only=False,profile=None,*,traffic=None):
  MODES=TRAFFIC
  while True:
   data=ui.read_payload('warp-profiles-list',node=node)
@@ -203,6 +240,8 @@ def profiles(ui,node=None,active_only=False,profile=None):
   ui.title('📌 Назначения WARP' if active_only else '🔀 Выберите подключение')
   ui.print('Настройка действует на выбранной ноде; трафик WARP выходит здесь в Интернет.')
   rows=[r for r in data['profiles'] if r['available'] and (not active_only or r['mode']!='off')]
+  if not active_only and profile is None:
+   rows.extend(r for r in data['profiles'] if not r['available'])
   if profile is not None:
    rows=[r for r in data['profiles'] if r['id']==profile]
    if rows and not rows[0]['available']:
@@ -216,11 +255,11 @@ def profiles(ui,node=None,active_only=False,profile=None):
                                           {'id':'cascade','label':'Каскад · WARP на входе'}])
    if not kind:return
    rows=[r for r in rows if bool(r.get('direct'))==(kind=='direct')]
-  selected=profile or ui.select_items('🔀 WARP · выберите подключение',[{'id':r['id'],'label':r['label']+' · '+(('WARP выключен' if r['mode']=='off' else MODES[r['mode']]) if r['available'] else 'нужна подготовка')} for r in rows])
+  selected=profile or ui.select_items('🔀 WARP · выберите подключение',[{'id':r['id'],'label':r['label']+' · '+(('WARP выключен' if r['mode']=='off' else MODES[r['mode']]) if r['available'] else 'недоступно · узнать причину')} for r in rows])
   if not selected:return
   row=next(r for r in rows if r['id']==selected)
   if not row['available']:
-   ui.print('⚠ '+row['reason']);ui.prompt('Enter — назад: ');continue
+   ui.print('⚠ '+row['label']+' · '+row['reason']);ui.prompt('Enter — назад: ');continue
   ui.title(row['label']);ui.print('Сейчас: '+('WARP выключен' if row['mode']=='off' else MODES[row['mode']]));ui.print('Учётных записей: '+str(row['accounts']))
   families={'node':'как у ноды','ipv4-only':'свой IPv4','ipv6-only':'свой IPv6','auto':'свой AUTO'}
   if row.get('region','auto')!='auto':ui.print('Регион · '+region_label(row['region']))
@@ -229,12 +268,14 @@ def profiles(ui,node=None,active_only=False,profile=None):
   options=[{'id':k,'label':v} for k,v in MODES.items()]
   if row.get('direct'):
    name=ui.console.node_label(node)
-   ui.print(f'Прямое подключение · телефон → {name}. Второй VPS нет.')
+   ui.print(f'Вход · {name}. Это базовые настройки WARP. Резервы YouTube имеют приоритет.')
    ui.print(f'Только YouTube · {name} → WARP → YouTube и Google Video. Остальное — по правилам {name}.')
    options.append({'id':'rule','label':'Отдельное правило для сайта, IP или категории'})
   else:
-   ui.print('WARP на входе завершает выбранный трафик здесь. Выходную ноду настраивайте в карточке каскада.')
-  mode=ui.select_items('Какой трафик направить через WARP?',options)
+   ui.print('Выбранный трафик выйдет через WARP входной ноды и не пойдёт дальше по каскаду. WARP на следующей ноде задаётся в карточке каскада.')
+  if traffic=='all':
+   ui.print('Весь разрешённый трафик через WARP на входе. Приоритетные правила YouTube сохраняются.')
+  mode=traffic or ui.select_items('Какой трафик направить через WARP?',options)
   if mode is None:return
   if mode=='rule':
    import route_menu
@@ -244,19 +285,26 @@ def profiles(ui,node=None,active_only=False,profile=None):
    if profile is not None:return
    continue
   family='node'
-  if mode!='off':
-   family=ui.select_items('Соединение с Cloudflare для этого профиля',[{'id':'node','label':'Как у ноды — общий туннель'},{'id':'ipv4-only','label':'Свой режим: IPv4'},{'id':'ipv6-only','label':'Свой режим: IPv6'},{'id':'auto','label':'Свой режим: AUTO'}])
+  if traffic=='all':
+   family='auto'
+   ui.print('WARP AUTO · переключение между IPv4 и IPv6 на этой ноде.')
+  elif mode!='off':
+   family=ui.select_items('Соединение с Cloudflare для этого профиля',[{'id':'node','label':'Следовать настройкам ноды'},{'id':'ipv4-only','label':'Свой режим: IPv4'},{'id':'ipv6-only','label':'Свой режим: IPv6'},{'id':'auto','label':'Свой режим: AUTO'}])
    if family is None:return
   params={'profile':selected,'mode':mode,**({'family':family} if family!='node' else {})}
   if mode!='off' and 'region' in row:
    region=region_choice(ui,mode,row['region'],suggest=data.get('region_default','auto'))
-   if not region:continue
+   if not region:
+    if traffic:return
+    continue
    params['region']=region
    ui.print('Регион: '+region_label(region))
   p=ui.read_payload('warp-profiles-plan',params,node=node)
-  if not p:continue
+  if not p:
+   if traffic:return
+   continue
   ui.print(p['scope'])
-  if p.get('slot_preparation_required'):ui.print('Будет подготовлен отдельный WARP-выход с собственной регистрацией. Общий туннель ноды не изменится.')
+  if p.get('slot_preparation_required'):ui.print('Будет подготовлен отдельный WARP-выход с собственной регистрацией. Настройки WARP остальных подключений сохранятся.')
   if not p['changed']:
    ui.print('✅ Этот режим уже установлен.');ui.prompt('Enter — назад: ')
    if profile is not None:return
@@ -266,7 +314,9 @@ def profiles(ui,node=None,active_only=False,profile=None):
   if ui.prompt()=='1':
    import json
    response=ui.rpc('warp-profiles-apply',{**params,'expected':p['expected']},node=node,mutation=True,display=False)
-   if response is None:continue
+   if response is None:
+    if profile is not None:return
+    continue
    if not response.get('ok'):
     ui.print('⚠ Применение не подтверждено. Проверьте историю операций и состояние ноды.')
    else:
@@ -278,7 +328,7 @@ def profiles(ui,node=None,active_only=False,profile=None):
     if transaction.get('transaction'):ui.print('Операция и резервная копия: '+transaction['transaction'])
     ui.print('Проверка сайта с устройства нужна отдельно: запуск службы не доказывает работу всего маршрута.')
    ui.prompt('Enter — назад к подключениям: ')
-   if profile is not None:return
+  if profile is not None:return
 
 
 def edit(ui,s,node):
@@ -288,8 +338,9 @@ def edit(ui,s,node):
   ui.print('Подготовка изменений. После сохранения нужно отдельно проверить и применить их.')
   ui.print('Режим: '+MODES[c['outer_mode']]);ui.print('IPv4 по порядку: '+', '.join(c['ipv4_endpoints']))
   ui.print('IPv6 по порядку: '+', '.join(c['ipv6_endpoints']))
-  ui.print('Лимит CPU: '+str(c['cpu_quota_percent'])+'% одного ядра')
-  ui.menu('1. Режим IPv4 / IPv6\n2. Порядок адресов IPv4\n3. Лимит CPU (пока только черновик)\n4. Сохранить черновик\n5. Порядок адресов IPv6\n0. Назад без сохранения')
+  ui.print('Лимит CPU в плане · '+str(c['cpu_quota_percent'])+'% одного ядра')
+  ui.print('Этот раздел не меняет лимит CPU сервера. Если значения не совпадают, применить план нельзя.')
+  ui.menu('1. Режим IPv4, IPv6 или AUTO\n2. Порядок адресов IPv4\n3. Лимит CPU · только для подготовки\n4. Сохранить без применения\n5. Порядок адресов IPv6\n0. Назад без сохранения')
   choice=ui.prompt()
   if choice=='0':return
   if choice=='1':
@@ -304,7 +355,7 @@ def edit(ui,s,node):
     try:c=warp_settings.validate(candidate)
     except ValueError as e:ui.print(str(e))
   elif choice=='3':
-   raw=ui.prompt('От 10 до 100% одного ядра (пусто — оставить): ')
+   raw=ui.prompt('Укажите действующий лимит CPU · 10–100% одного ядра · Enter — оставить: ')
    if raw.isdecimal() and 10<=int(raw)<=100:c['cpu_quota_percent']=int(raw)
    elif raw:ui.print('Нужно число от 10 до 100.')
   elif choice=='4':

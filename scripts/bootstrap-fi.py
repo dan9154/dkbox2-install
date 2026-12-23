@@ -19,6 +19,7 @@ def run(*args):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--apply',action='store_true')
+    parser.add_argument('--warp-video',action='store_true')
     parser.add_argument('--config',type=Path,required=True,help='Configuration for this fresh node')
     args=parser.parse_args()
     source=args.config.resolve()
@@ -75,7 +76,7 @@ def main():
     run(sys.executable,str(ROOT/'scripts/update-geodata.py'))
     emit('policy',completed=7,total=9)
     try:
-        run(sys.executable,str(ROOT/'scripts/apply-node-policy.py'))
+        run(sys.executable,str(ROOT/'scripts/apply-node-policy.py'),*(['--warp-video'] if args.warp_video else []))
     except Exception:
         subprocess.run(['systemctl','disable','--now','dkbox-xray'])
         raise

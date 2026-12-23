@@ -87,8 +87,8 @@ def show(ui):
 def main():
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise SystemExit('Откройте доступы в интерактивной SSH-сессии; перенаправление в журнал запрещено.')
-    from setup_terminal import run
-    run(show)
+    from setup_terminal import run_operator
+    run_operator(show)
 
 
 if __name__ == '__main__':

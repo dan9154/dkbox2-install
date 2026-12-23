@@ -9,10 +9,12 @@ FAMILIES={'ip4':'IPv4','ipv4':'IPv4','v4':'IPv4','ip6':'IPv6','ipv6':'IPv6',
 def metadata(profile):
     """Allowlisted presentation fields only; never export credentials."""
     managed=profile.get('managed_route',{})
+    test=profile.get('warp_test',{})
+    if not isinstance(test,dict):test={}
     route=profile.get('cascade','').split('-')
-    entry=managed.get('entry') or (route[0] if len(route)>=3 else profile['address'].split('.')[0])
+    entry=managed.get('entry') or (route[0] if len(route)>=3 else test.get('entry') or profile['address'].split('.')[0])
     relay=managed.get('relay',{})
-    exit_node=relay.get('exit') or (route[1] if len(route)>=3 else '')
+    exit_node=relay.get('exit') or (route[1] if len(route)>=3 else test.get('exit'))
     from node_identity import label as node_label
     node=lambda n:node_label(n,profile.get('node_countries'))
     direction=node(entry)+(' → '+node(exit_node) if exit_node else ' → '+str(managed.get('label','прямое')))
@@ -28,8 +30,6 @@ def metadata(profile):
     if outgoing:outgoing=outgoing.replace('XHTTP TLS ML-KEM','XHTTP ML-KEM')
     # Collapse identical legs only; retain both transports in mixed cascades.
     label=incoming+(' → '+outgoing if outgoing and outgoing!=incoming else '')
-    test=profile.get('warp_test',{})
-    if not isinstance(test,dict):test={}
     from warp_test_templates import MODES
     label=test.get('transport') or label
     number=7 if test.get('mode')=='youtube-region-ru' else test.get('number')
@@ -58,6 +58,13 @@ def brief(row,context=False):
 
 def choose(ui,heading,rows,intro='',footer=(),page_size=6):
     """Every visible action has a number, including paging. IDs stay internal."""
+    if hasattr(ui,'record_option') and ui.console.interactive():
+        # Keep arbitrary internal keys (including tuples) out of the picker.
+        records=[dict(id=str(i),label=label) for i,(_,label) in enumerate(rows)]
+        actions={str(i):label for i,(_,label) in enumerate(footer)}
+        choice=ui.select_items(heading,records,actions=actions,intro=intro)
+        if choice is None:return None
+        return footer[int(choice[1:])][0] if choice.startswith('@') else rows[int(choice)][0]
     page=0
     while True:
         ui.title(heading)
@@ -112,12 +119,12 @@ def edit(ui,name,profiles,original):
         current=[r for r in rows if r['id'] in selected]
         summary=['Сейчас в подписке: '+str(len(original))+' · в плане: '+str(len(selected))]
         summary.extend(('＋ ' if r['id'] in added else '• ')+brief(r) for r in current[:4])
-        if len(current)>4:summary.append('… ещё '+str(len(current)-4)+' (пункт 2)')
+        if len(current)>4:summary.append('… ещё '+str(len(current)-4)+' · «Просмотреть или убрать выбранные»')
         if not current:summary.append('Подключения не выбраны.')
         summary.append('Добавить: '+str(len(added))+' · убрать: '+str(len(removed)))
         summary.append('Изменения ещё не сохранены.' if added or removed else 'Сохранённых назначений не меняли.')
         action=choose(ui,'🔀 Подключения · '+name,[('add','➕ Добавить подключения'),
-            ('remove','➖ Просмотреть / убрать выбранные'),('save','✅ Проверить и сохранить'),
+            ('remove','➖ Просмотреть или убрать выбранные'),('save','✅ Проверить и сохранить'),
             ('reset','↩ Сбросить изменения')],intro='\n'.join(summary))
         if action is None:
             if not added and not removed:return None

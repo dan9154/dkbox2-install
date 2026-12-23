@@ -6,6 +6,7 @@ import subprocess
 import uuid
 import tempfile
 from cluster_fence import guarded
+from operator_console import output as print
 
 CONFIG=Path('/etc/dkbox2/cluster-console.json')
 
@@ -36,7 +37,7 @@ def sync(c):
 
 def sync_snapshot(c):
     status=local(c,'status');state=status['state']
-    if status['frozen'] or state['primary']!=c['node']:raise ValueError('Синхронизацию запускает доступная главная нода')
+    if status['frozen'] or state['primary']!=c['node']:raise ValueError('Синхронизацию запускает действующий координатор')
     snapshot=local(c,'export');operation=uuid.uuid4().hex;results=[]
     for node in snapshot['state']['members']:
         if node==c['node']:continue
@@ -56,7 +57,7 @@ def sync_snapshot(c):
 @guarded(coordinator=True)
 def publish(c):
     status=local(c,'status')
-    if status['frozen'] or status['state']['primary']!=c['node']:raise ValueError('Подготовка выполняется на главной')
+    if status['frozen'] or status['state']['primary']!=c['node']:raise ValueError('Подготовку запустите на координаторе')
     with tempfile.TemporaryDirectory(prefix='subscription-export-',dir=Path(c['database']).parent) as folder:
         path=Path(folder)/'bundle.json'
         p=subprocess.run(['python3',str(Path(__file__).with_name('subscription_replica_export.py')),str(path)],capture_output=True,timeout=120)
@@ -68,6 +69,22 @@ def publish(c):
             if recent(c) and local(c,'export')['bundle']==bundle:return
         local(c,'publish',{'id':uuid.uuid4().hex,'expected':status['state'],'bundle':bundle})
         if enabled(c):return sync_snapshot(c)
+
+
+def open_section(section):
+    """Only jump into the confirmed coordinator's existing interactive menu."""
+    if section not in ('routes','cascades','priority'):raise ValueError('Раздел недоступен')
+    c=settings()
+    status=local(c,'status')
+    state=status['state']
+    primary=state['primary']
+    if status['frozen'] or not {primary,c['node']}<=set(state['members']):
+        raise ValueError('Состав нод меняется. Откройте раздел после завершения переноса.')
+    if primary==c['node']:raise ValueError('Управление перешло сюда. Откройте главное меню заново.')
+    cmd=remote_args(c,primary,'console')
+    cmd[-1]='console-'+section
+    if subprocess.run(cmd).returncode:
+        raise ValueError('Сеанс с '+primary.upper()+' не завершён штатно. Проверьте раздел «Координатор и копии подписок» и версии меню. Действия не повторялись.')
 
 
 def open_console(c):
@@ -91,7 +108,7 @@ def open_console(c):
                     print('Управление перешло сюда. Нажмите M для обновления меню.')
                     return
                 if subprocess.run(remote_args(c,target,'console')).returncode==0:return
-            raise ValueError('Новый координатор пока не подтверждён. Состояние доступно в пункте 1.')
+            raise ValueError('Новый координатор пока не подтверждён. Откройте «Координатор и версия данных».')
         raise ValueError('Нет доступа к координатору. Автоматические выборы выключены.')
 
 
@@ -117,28 +134,46 @@ def prepare_transfer(c,target):
 def view(ui):
     c=settings()
     while True:
-        ui.title('🌐 Управление схемой и реплики подписок')
-        ui.menu('1. Координатор и версия данных\n2. Управлять всей схемой\n3. Передать текущую подписку резервным адаптерам\n4. Журнал репликации\n5. Подготовить актуальные подписки\n6. Подготовить архив для переноса главной роли\n7. Подписки · доступность и DNS\n8. Перенести главную роль\n9. Продолжить или отменить перенос\n10. Восстановить изменения пользователей\n0. Назад · M. Главное меню')
+        ui.title('🌐 Координатор и копии подписок')
+        here=False
+        try:
+            status=local(c,'status')
+            state=status['state']
+            here=state['primary']==c['node']
+            print('Вы на '+c['node'].upper()+' · координатор '+state['primary'].upper())
+            print('Участники · '+' · '.join(n.upper() for n in state['members']))
+            if status['frozen']:print('⚠ Перенос роли. Изменения временно приостановлены.')
+            elif here:print('Пользователи и каскады доступны в главном меню этой ноды.')
+            else:print('Для изменения пользователей и каскадов откройте консоль координатора.')
+        except (ValueError,OSError,KeyError,TypeError,subprocess.SubprocessError):
+            print('⚠ Не удалось проверить текущего координатора.')
+        console_label='Вернуться в главное меню' if here else 'Открыть консоль координатора'
+        ui.menu('1. 📊 Координатор и версия данных\n2. 🖥️ '+console_label+'\n3. 📤 Разослать копии подписок\n4. 📋 История передачи копий\n5. 📦 Собрать новые подписки\n6. 💾 Архив для переноса роли\n7. 🌐 Доступность подписок и DNS\n8. 🔀 Перенести роль координатора\n9. 🛠️ Продолжить или отменить перенос\n10. ↩️ Восстановить операции пользователей\n0. Назад · M. Главное меню')
         choice=ui.prompt()
         if choice=='0':return
         if choice=='1':
             from cluster_election import summary
             print(summary(c,local(c,'status')))
-        elif choice=='2':open_console(c)
+        elif choice=='2':
+            if here:return
+            open_console(c)
         elif choice=='3':
-            if ui.prompt('Передать уже подготовленную версию? Введите да: ').lower()=='да':
+            print('Другие ноды получат последнюю подготовленную версию. Чтобы включить свежие изменения, сначала выберите «Собрать новые подписки».')
+            if ui.prompt('Разослать копии? да · 0 — назад: ').lower()=='да':
                 for node,ok in sync(c):print(node, '— подтверждено' if ok else '— нет подтверждения; повторите после восстановления связи')
         elif choice=='4':
-            for e in local(c,'audit'):print(e['at'],{'replica':'Принята подписка','handover-decided':'Записан перенос роли'}.get(e['kind'],'Операция'), '· версия',e['revision'])
+            events=local(c,'audit')
+            if not events:print('История передачи копий пуста.')
+            for e in events:print(e['at'],{'replica':'Принята подписка','handover-decided':'Записан перенос роли'}.get(e['kind'],'Операция'), '· версия',e['revision'])
         elif choice=='5':
-            if ui.prompt('Подготовить новую версию подписок? Введите да: ').lower()=='да':publish(c);print('Версия подготовлена. Передайте её резервным адаптерам пунктом 3.')
+            if ui.prompt('Подготовить новую версию подписок? Введите да: ').lower()=='да':publish(c);print('Версия подготовлена. Выберите «Разослать копии подписок», чтобы передать её другим нодам.')
         elif choice=='6':
             state=local(c,'status')['state']
-            target=ui.select_items('Будущая главная нода',[{'id':n,'label':n.upper()} for n in state['members'] if n!=state['primary']])
+            target=ui.select_items('Для какого координатора собрать архив?',[{'id':n,'label':n.upper()} for n in state['members'] if n!=state['primary']])
             if target:
                 print('Это подготовка приватного архива. Роли, VPN и доступы не переключаются.')
                 if ui.prompt('Подготовить архив? Введите да: ').lower()=='да':
-                    result=prepare_transfer(c,target);print('Архив:',result['archive'],'· файлов:',result['files']);print('Для переноса используйте пункт 8; он отдельно проверит готовность всех участников.')
+                    result=prepare_transfer(c,target);print('Архив:',result['archive'],'· файлов:',result['files']);print('Для смены координатора выберите «Перенести роль координатора». Сначала будет проверена готовность всех нод.')
         elif choice=='7':
             from orbit_authority import PUBLIC
             if PUBLIC.is_file():
@@ -176,13 +211,13 @@ def view(ui):
                 continue
             from cluster_transfer_rpc import run
             state=local(c,'status')['state']
-            if c['node']!=state['primary']:print('Откройте меню текущей главной через пункт 2.');continue
-            target=ui.select_items('Новая главная нода',[{'id':n,'label':n.upper()} for n in state['members'] if n!=state['primary']])
+            if c['node']!=state['primary']:print('Выберите «Открыть консоль координатора».');continue
+            target=ui.select_items('Кому передать управление?',[{'id':n,'label':n.upper()} for n in state['members'] if n!=state['primary']])
             if target:
                 print('Перенос управления:',state['primary'].upper(),'→',target.upper())
                 print('Запись настроек будет временно приостановлена. VPN не перезапускается. Конфликты реестров остановят перенос без их перезаписи.')
                 if ui.prompt('Начать проверяемый перенос? Введите да: ').lower()=='да':
-                    result=run(c,target=target);print('Перенос подтверждён; главная:',result['primary'].upper())
+                    result=run(c,target=target);print('Управление передано ноде',result['primary'].upper())
         elif choice=='10':
             from cluster_users import recover
             if ui.prompt('Продолжить проверку и восстановление операций пользователей? Введите да: ').lower()=='да':

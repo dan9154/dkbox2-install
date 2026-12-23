@@ -500,26 +500,36 @@ def summary(opts):
 
 
 def editor(ui,opts=None,used=0):
+    import operator_console as console
     new=opts is None
     opts=deepcopy(opts) if opts else dict(devices=0,ip=0,budget=None)
     while True:
-        ui.print('Ограничения VPN · на все подключения пользователя')
-        for i,line in enumerate(summary(opts),1):ui.print(str(i)+'. '+line)
-        if not opts['devices']:ui.print('4. Автоосвобождение · сначала задайте места в п. 1')
-        ui.print('5. Снять все ограничения')
-        if opts['budget']:ui.print('6. Убрать только пакет')
-        if opts['devices']:ui.print('Для получения подписки нужен идентификатор приложения.')
+        lines=list(summary(opts))
+        if not opts['devices']:lines.append('Автоосвобождение · сначала ограничьте число мест')
+        lines.append('Снять все ограничения')
+        if opts['budget']:lines.append('Убрать только пакет')
+        if opts['devices']:ui.print('Для обновления подписки нужен идентификатор устройства от приложения. Разные приложения на одном телефоне могут занять несколько мест.')
         toggle='7' if opts['budget'] else '6'
         if opts['ip']:
-            ui.print(toggle+'. IPv6 · '+('включён отдельный лимит' if opts.get('ip_dual') else 'только наблюдение'))
+            lines.append('IPv6 · '+('отдельный лимит на сети /64' if opts.get('ip_dual') else 'только наблюдение'))
         if opts['budget']:ui.print('Учёт с первого замера. При неполном учёте запрета нет.')
-        action=ui.prompt('Enter — '+('дальше' if new else 'к проверке')+' · 0 — назад · пункт ')
+        if console.cursor_enabled():
+            options=[(str(i),line) for i,line in enumerate(lines,1)]
+            options.append(('A','Дальше' if new else 'Проверить изменения'))
+            action=console.cursor('Лимиты · все подключения пользователя',options,shortcuts=('A',))
+            console.entered()
+            if action=='M':raise ui.MainMenu()
+            if action=='A':return opts
+        else:
+            ui.print('Ограничения VPN · на все подключения пользователя')
+            for i,line in enumerate(lines,1):ui.print(str(i)+'. '+line)
+            action=ui.prompt('Enter — '+('дальше' if new else 'к проверке')+' · 0 — назад · пункт ')
         if action=='0':return None
         if not action:return opts
         try:
             if action in ('1','2'):
                 key='devices' if action=='1' else 'ip'
-                text='Мест для приложений' if key=='devices' else (
+                text='Мест для регистрации устройств' if key=='devices' else (
                     'Лимит отдельно для IPv4 и сетей IPv6' if opts.get('ip_dual') else 'Одновременных адресов IPv4')
                 raw=ui.prompt(text+' · 1–128 · 0 — без ограничения · Enter — назад ')
                 if not raw:continue
@@ -533,6 +543,9 @@ def editor(ui,opts=None,used=0):
                 if key=='ip' and not int(raw):opts.pop('ip_dual',None)
                 opts[key]=int(raw)
             elif action=='3':opts['budget']=budget_form(ui)
+            elif action=='4' and not opts['devices']:
+                ui.print('Сначала выберите «Места для устройств» и укажите число мест. Затем задайте срок освобождения.')
+                continue
             elif action=='4' and opts['devices']:
                 ui.print('Срок для каждого места с последнего обновления в приложении.')
                 ui.print('Просмотр страницы и трафик VPN срок не продлевают.')
@@ -545,7 +558,7 @@ def editor(ui,opts=None,used=0):
                 else:opts.pop('idle_days',None)
             elif action==toggle and opts['ip']:
                 limit=opts['ip']
-                ui.print(f'При включении — до {limit} IPv4 и отдельно до {limit} сетей IPv6.')
+                ui.print(f'Действуют два отдельных лимита. До {limit} адресов IPv4 и до {limit} сетей IPv6 при включении.')
                 ui.print('Одна сеть IPv6 (/64) занимает одно место по IP.')
                 ui.print('Телефон сменил адрес в этой сети — место то же.')
                 ui.print('Два телефона в одной /64 тоже считаются вместе.')
@@ -557,7 +570,7 @@ def editor(ui,opts=None,used=0):
                 ui.print('Место освободится — на проверке снимем запрет.')
                 ui.print('При выборе наблюдения IPv6 не ограничивается.')
                 ui.print('Лимит IPv4 работает отдельно.')
-                which=ui.prompt('1 — включить · 2 — только наблюдение IPv6 · Enter — назад ')
+                which=ui.prompt('1 — ограничить сети IPv6 · 2 — только наблюдение IPv6 · Enter — назад ')
                 if which=='1':opts['ip_dual']=True
                 elif which=='2':opts.pop('ip_dual',None)
             elif action=='5':opts=dict(devices=0,ip=0,budget=None)
@@ -615,7 +628,7 @@ def menu(ui,user):
         ui.print(describe(rows))
         ui.print('Сервер видит выдачу, импорт проверяется в приложении.')
         if not matches(rows,q['before']):
-            ui.print('Нет общей сверки. Откройте раздел через управление всей схемой.')
+            ui.print('Нет общей сверки. Откройте «Координатор и копии подписок» → консоль координатора.')
         elif user.get('role')=='owner':
             ui.print(f'Проверено нод · {len(nodes)}. Владелец без ограничения мест.')
         else:

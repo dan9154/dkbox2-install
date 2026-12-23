@@ -46,7 +46,8 @@ def build_plan(mode,config,role,primary,dns=False,management_ips=(),lampac=None,
     guard=[sys.executable,str(ROOT/'scripts/install-native-web-guard.py'),'--apply']
     for address in management_ips:guard.extend(['--management-ip',address])
     plan=[
-        [sys.executable,str(ROOT/'scripts/bootstrap-fi.py'),'--config',str(config),'--apply'],
+        [sys.executable,str(ROOT/'scripts/bootstrap-fi.py'),'--config',str(config),'--apply',
+         *(['--warp-video'] if warp else [])],
         [sys.executable,str(ROOT/'scripts/configure-fresh-transports.py')],
         management,
         [sys.executable,str(ROOT/'scripts/configure-web-realip.py'),'--apply'],
@@ -205,6 +206,7 @@ def main():
         source=json.loads(a.config.read_text())['node'] if a.config else json.loads((ROOT/'config/node.json').read_text())['node']
         inventory_targets(json.loads(a.link_inventory.read_text()),source)
         plan.append([sys.executable,str(ROOT/'scripts/install-link-monitor.py'),'--inventory',str(a.link_inventory.resolve()),'--node',source])
+    plan.append([sys.executable,str(ROOT/'scripts/ssh_routes_manager.py'),'install'])
     if a.config:
         os.environ['DKBOX_NODE_CONFIG']=str(a.config.resolve())
         from node_config import load_node

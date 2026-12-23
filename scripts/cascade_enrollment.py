@@ -221,7 +221,10 @@ def filter_warp(ui,value):
     if preset in ('base','all'):
         choices.sort(key=lambda c:c['id']!=preset)
         choices[0]['label']+=' · выбор при установке'
-    mode=ui.select_items('☁ WARP · какие транспорты добавить?',choices)
+    ordinary=len(value['items'])-len(rows)
+    if not ordinary:choices=[c for c in choices if c['id']!='off']
+    mode=ui.select_items('☁ Добавить варианты WARP?',
+        choices,intro='Обычных каскадов в наборе · '+str(ordinary)+'. Для WARP выберите транспорты, затем схемы. Состав можно проверить до создания.')
     if not mode:return False
     if mode=='base':pairs={p for p in pairs if p[0]==p[1] or p in MIXED}
     if mode=='pick':
@@ -236,42 +239,86 @@ def filter_warp(ui,value):
         if not available:
             ui.print('Нет новых совместимых пар.');return False
         options=[{'id':str(i),'label':str(i)+' · '+(DESCRIPTIONS[i-1] if i!=7 else 'YouTube с предпочтением RU, зарубежный WARP → WARP входа')} for i in NUMBERS if i in available]
-        numbers=ui.select_items('Схемы WARP',options,True,[r['id'] for r in options])
+        numbers=ui.select_items('Схемы WARP',options,True,[],intro='Отметьте нужные схемы и сохраните выбор. Каждая схема добавится для всех выбранных совместимых пар.')
         if not numbers:return False
     value['items']=[r for r in value['items'] if 'warp_template' not in r['spec'] or
                     (tuple(r['spec']['warp_template']['pair']) in pairs and str(r['metadata']['number']) in numbers)]
     return True
 
 
+def pick_warp(ui,value):
+    from warp_test_templates import TRANSPORTS
+    available={}
+    for item in value['items']:
+        spec=item['spec']
+        if 'warp_template' not in spec:continue
+        key=(spec['entry'],spec['hops'][0]['node'])
+        available.setdefault(key,[]).append(item)
+    if not available:
+        ui.print('Нет новых совместимых схем WARP. Проверьте уже созданные каскады и доступность WARP.');return False
+    paths=sorted(available)
+    while True:
+        index=ui.select_items('☁ Где создать каскад WARP?',
+            [{'id':str(i),'label':' → '.join(ui.console.node_label(n) for n in pair)} for i,pair in enumerate(paths)],
+            intro='Российский вход → зарубежный выход. Дальше выберите одну схему и транспорт. Существующие варианты пропущены.')
+        if index is None:return False
+        pair=paths[int(index)]
+        left,right=(n.upper() for n in pair)
+        rows=available[pair]
+        labels={1:f'YouTube через WARP {left}, резерв {right}',
+                2:f'Только YouTube через WARP {right}',
+                3:f'YouTube через WARP {left}, остальное через WARP {right}',
+                4:f'Между нодами WARP, весь выход через WARP {right}',
+                5:f'Между нодами WARP, выход с {right} без WARP',
+                6:f'Между нодами WARP, только YouTube через WARP {right}',
+                7:f'YouTube через WARP {right} с предпочтением региона RU, резерв {left}'}
+        route=left+' → '+right
+        while True:
+            numbers=sorted({r['metadata']['number'] for r in rows})
+            selected=ui.select_items('☁ '+route+' · куда пойдёт трафик?',
+                [{'id':str(n),'label':'Схема '+str(n)+' · '+labels[n]} for n in numbers],
+                intro='Между нодами WARP только в схемах 4–6. В схемах 1, 2, 6 и 7 остальные сайты выходят с '+right+' без WARP. Исключения сохраняются.')
+            if selected is None:break
+            variants=[r for r in rows if r['metadata']['number']==int(selected)]
+            if value.get('legacy'):
+                value['items']=variants
+                return True
+            pairs=[r['spec']['warp_template']['pair'] for r in variants]
+            sources=list(dict.fromkeys(pair[0] for pair in pairs))
+            while True:
+                source=ui.select_items('🔌 Устройство → '+left,
+                    [{'id':k,'label':TRANSPORTS[k]} for k in sources],
+                    intro=route+' · схема '+selected+'. Выберите транспорт для приложения. Между серверами можно использовать другой.')
+                if source is None:break
+                choices=[{'id':str(i),'label':TRANSPORTS[r]} for i,(l,r) in enumerate(pairs) if l==source]
+                picks=ui.select_items('🔌 '+route+' · схема '+selected,choices,True,[],
+                    intro='Вход · '+TRANSPORTS[source]+'. Отметьте транспорт между серверами и сохраните выбор. Каждый отмеченный вариант создаст отдельный каскад.')
+                if picks:
+                    value['items']=[variants[int(i)] for i in picks]
+                    return True
+
+
 def menu(ui,new_node=None,*,warp_only=False):
-    ui.title('🔀 Автоматическое создание каскадов')
-    ui.print('Российские входы → зарубежные выходы. Шесть одинаковых транспортов и смешанные XHTTP TLS → REALITY / ML-KEM. IPv4, доступный IPv6 и AUTO IPv6→IPv4. Без RU↔RU и тройных цепочек. WARP · схемы 1–7, любые доступные пары транспортов. Только подписка владельца, личные назначения сохраняются.')
+    from operator_console import waiting_call
+    ui.title('☁ Создание каскада WARP' if warp_only else '🔁 Недостающие каскады для ноды')
     settings=json.loads(SETTINGS.read_text()) if SETTINGS.exists() else {'enabled':False}
     if new_node and not settings['enabled']:
         if not ui.yes_no('Создавать этот набор при добавлении новых нод? да/нет',True):return
         tx.atomic(SETTINGS,json.dumps({'enabled':True}).encode())
     if new_node is None:
         nodes=chains.inventory()['nodes']
-        new_node=ui.select_items('Для какой добавленной ноды создать недостающие каскады?',[{'id':n,'label':ui.console.node_label(n)} for n in nodes])
-        if new_node is None:return
-    value=preview([new_node])
-    if warp_only:
-        options={}
-        for item in value['items']:
-            spec=item['spec']
-            if 'warp_template' not in spec:continue
-            direction=spec['entry']+' → '+spec['hops'][0]['node']
-            options.setdefault(direction,[]).append(item)
-        if not options:
-            ui.print('Нет новых совместимых схем WARP. Проверьте доступность выходов WARP и существующие каскады.');return
-        direction=ui.select_items('Направление WARP',[{'id':k,'label':k.upper()} for k in options])
-        if not direction:return
-        value['items']=options[direction]
+        if not warp_only:
+            new_node=ui.select_items('🔁 Для какой ноды собрать набор?',[{'id':n,'label':ui.console.node_label(n)} for n in nodes],
+                intro='Российская нода станет входом, зарубежная — выходом. Добавятся недостающие пары транспортов и доступные варианты IP. Для одного каскада используйте пункт 1.')
+            if new_node is None:return
+    scope=[new_node] if new_node else nodes
+    value=waiting_call(lambda:preview(scope),'Проверяю транспорты и WARP на нодах')
+    if warp_only and not pick_warp(ui,value):return
     if value.get('legacy'):
         ui.print('Сначала обновите управление всех нод. Пока доступны только XHTTP TLS и схемы 1–6.')
         for item in value['items']:
             if 'warp_template' in item['spec']:item['spec']['warp_template'].pop('pair',None)
-    elif not filter_warp(ui,value):return
+    elif not warp_only and not filter_warp(ui,value):return
     groups={}
     for item in value['items']:
         s=item['spec'];h=s['hops'][0];groups.setdefault((s['entry'],h['node']),[]).append(item)
@@ -279,7 +326,8 @@ def menu(ui,new_node=None,*,warp_only=False):
         families='/'.join(FAMILIES[f] for f in FAMILIES if f in {i['spec']['hops'][0]['family'] for i in items})
         ui.print(ui.console.node_label(entry)+' → '+ui.console.node_label(exit)+': '+str(len(items))+' подключений · '+families)
     tests=[i for i in value['items'] if 'warp_template' in i['spec']]
-    ui.print(f"Всего новых {len(value['items'])}, из них WARP {len(tests)}. Пропущено {len(value['skipped'])}.")
+    ui.print(f"К созданию · {len(value['items'])}, из них WARP · {len(tests)}.")
+    if not warp_only and value['skipped']:ui.print('Недоступных вариантов · '+str(len(value['skipped'])))
     if value['items']:
         ui.print('На прямых участках IPv4 и IPv6 задают предпочтение. Резерв требует второго подтверждённого адреса и поддержки на входе. У WARP свой режим.')
     if len(tests)>12:
@@ -298,11 +346,13 @@ def menu(ui,new_node=None,*,warp_only=False):
         if item.get('region_skipped'):ui.print('  ⚠ Регион ноды пропущен — нет пары выходов или свежей проверки')
         if item['spec'].get('region'):ui.print('  🌍 YouTube · '+item['spec']['region'][-2:])
         if item.get('no_local_reserve'):ui.print('  ⚠ На выходе нет исправного запасного WARP IPv6')
-    for s in value['skipped']:
-        if 'transport' not in s:ui.print(f"{s['entry']} → {s['exit']} · WARP {s.get('number','')}: {s['reason']}")
-    if not value['items']:return
+    for reason in dict.fromkeys(s['reason'] for s in value['skipped'] if 'transport' not in s):
+        if not warp_only:ui.print('Пропущено · '+reason)
+    if not value['items']:
+        ui.print('Нет новых совместимых вариантов. Существующие каскады сохранены.');return
     ui.print('⚠ Xray входной и выходной ноды перезапускается для каждого каскада. Проверю выход, HTTPS, UDP и для WARP — YouTube. При ошибке до приёмки текущий каскад откатится. После приёмки при сбое резерва пакет остановится до повторной проверки.')
-    if not ui.yes_no('Создать и проверить показанный набор сейчас? да/нет',False):return
+    ui.print('Публикация в подписке владельца. Назначения другим пользователям сохранятся.')
+    if not ui.yes_no('Создать каскады ('+str(len(value['items']))+') с перезапуском Xray? да/нет',False):return
     token=prepare(value);ui.print('Операция: '+token)
     try:
         result=run(token,ui.print)

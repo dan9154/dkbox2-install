@@ -15,7 +15,7 @@ import cluster_native as native
 
 METHODS={'status','preflight','freeze','export_native','stage_native','decision','decide','adopt','apply_native','ready','activate','finish','cancel','resume_driver'}
 USER_METHODS={'user_rekey_policy','user_inventory','user_prepare','user_apply','user_rollback','user_commit'}
-METHODS |= USER_METHODS | {'self_reissue'}
+METHODS |= USER_METHODS | {'self_reissue','ssh_route_port'}
 
 
 def describe_error(error):
@@ -86,6 +86,10 @@ def dispatch(c,sender,request):
     if not isinstance(args,list) or not isinstance(kwargs,dict):raise ValueError('Invalid arguments')
     p=local_participant(c,sender);state=menu.local(c,'status')['state']
     if sender not in state['members']:raise ValueError('Unknown peer')
+    if method=='ssh_route_port':
+        if len(args)!=1 or kwargs or sender==c['node']:raise ValueError('Invalid port announcement')
+        from ssh_routes_manager import receive
+        return receive(sender,args[0])
     if method=='self_reissue':
         from reissue_gateway import coordinate
         if kwargs or len(args)!=2:raise ValueError('Invalid self-service request')

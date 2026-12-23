@@ -19,7 +19,7 @@ def inventory(config,catalog,node,published=None):
     users=validate(json.loads(registry.read_text()))['users'] if registry.exists() else []
     try:policy.extend_subscription(native.SUBSCRIPTION.read_text());supported=True
     except ValueError:supported=False
-    return {'profiles':connection_view.inventory(config,catalog if published is None else published,node,users),
+    return {'profiles':connection_view.inventory(config,catalog if published is None else published,node,users,local=catalog),
             'sources':[{**row,'label':policy.source_label(catalog[row['id']],node)} for row in policy.sources(config,catalog,node)],
             'destinations':policy.destinations(config),
             'managed':[{'id':c['managed_route']['id'],'label':policy.managed_title(c),'kind':c['managed_route']['kind']} for c in catalog.values() if c.get('managed_route')],

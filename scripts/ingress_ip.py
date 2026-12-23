@@ -310,10 +310,9 @@ def paired_config(original,site):
     return cfg,site
 
 
-def runtime_overlay(path,ports):
-    """Enable only already reviewed, paired ports on an ephemeral startup copy."""
-    import os,json,tempfile
-    cfg=json.loads(path.read_bytes())
+def render_overlay(cfg,ports):
+    """Render the startup overlay in memory, including during preflight."""
+    cfg=copy.deepcopy(cfg)
     cfg.setdefault('stats',{})
     cfg.setdefault('policy',{}).setdefault('levels',{}).setdefault('0',{}).update(
         statsUserOnline=True,statsUserUplink=True,statsUserDownlink=True)
@@ -328,6 +327,13 @@ def runtime_overlay(path,ports):
         if inbound.get('port') not in ports or inbound.get('protocol')!='vless':continue
         label=next((x['email'] for x in inbound['settings']['clients'] if x.get('email')),None)
         if label:cfg,_=candidate(cfg,{label})
+    return cfg
+
+
+def runtime_overlay(path,ports):
+    """Enable only already reviewed, paired ports on an ephemeral startup copy."""
+    import os,json,tempfile
+    cfg=render_overlay(json.loads(path.read_bytes()),ports)
     with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as f:
         f.write(json.dumps(cfg,separators=(',',':')).encode())
         f.flush()

@@ -23,6 +23,12 @@ def main():
     args=parser.parse_args()
     # Fail before touching services if a distribution missed a routing dependency.
     from route_diagnostic import diagnose,egress,links
+    from ingress_transition import stage,verify
+    if not callable(stage) or not callable(verify):
+        raise RuntimeError('Не найдена защита учёта при изменении Xray')
+    observation=Path('/var/lib/dkbox2-ingress-observation')
+    if (observation/'approved.json').is_file() and not (observation/'ingress_recorder.py').is_file():
+        raise RuntimeError('Карта учёта есть, но отсутствует сборщик трафика')
     from warp_profiles import load_catalog as warp_catalog
     from warp_menu import profiles as select_warp
     from route_activity import summarize
@@ -113,8 +119,8 @@ def main():
             shutil.copyfile(ROOT/'templates'/(unit+ext),Path('/etc/systemd/system')/(unit+ext))
     subprocess.run(['systemctl','daemon-reload'],check=True)
     subprocess.run(['systemctl','enable','--now','dkbox2-account-sync.timer'],check=True)
-    if Path('/var/lib/dkbox2-ingress-observation/approved.json').is_file():
-        subprocess.run(['systemctl','enable','dkbox2-ingress-sample.timer'],check=True)
+    if (observation/'approved.json').is_file():
+        subprocess.run(['systemctl','enable','--now','dkbox2-ingress-sample.timer'],check=True)
         if Path('/var/lib/dkbox2-ingress-observation/warp-tests.json').is_file():
             subprocess.run(['systemctl','enable','--now','dkbox2-ingress-warp.timer'],check=True)
         if Path('/var/lib/dkbox2-ingress-observation/auxiliary.json').is_file():

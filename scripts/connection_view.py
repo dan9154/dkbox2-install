@@ -15,8 +15,22 @@ def display_catalog(path):
     return loader(path) if callable(loader) else load_catalog(path)
 
 
-def inventory(config,catalog,node,users):
+def inventory(config,catalog,node,users,*,local=None):
     from connection_codec import profile_title
+    # Older subscription handlers list only the pilot. Augment the view, never
+    # the published catalogue, and only for unambiguous active direct profiles.
+    supplement={}
+    if local:
+        from collections import Counter
+        listeners=Counter(c.get('id') for i in config.get('inbounds',[]) if i.get('protocol')=='vless'
+                          for c in i.get('settings',{}).get('clients',[]))
+        published={p.get('uuid') for p in catalog.values()}
+        for key,p in local.items():
+            if key in catalog or p.get('uuid') in published or p.get('address')!=node['address']:continue
+            if not p.get('uuid') or listeners[p['uuid']]!=1:continue
+            if p.get('cascade') or p.get('managed_route') or p.get('warp_test'):continue
+            supplement[key]=p
+        catalog={**catalog,**supplement}
     rows=[]
     for key,profile in catalog.items():
         if profile.get('address')!=node['address']:continue
@@ -25,8 +39,11 @@ def inventory(config,catalog,node,users):
         if match and (type(match.get('port')) is not int or not 1<=match['port']<=65535):match=None
         assigned=[{'id':u['id'],'name':u['name'],'enabled':u['enabled']} for u in users if key in u['assignments']]
         info=metadata(profile)
+        test=profile.get('warp_test')
+        separate=isinstance(test,dict) and test.get('entry') and test.get('exit')
         rows.append({'id':key,'title':profile_title(profile),'menu':info,
-            'kind':'cascade' if profile.get('cascade') or profile.get('managed_route',{}).get('kind')=='cascade' else 'direct',
+            **({'server_only':True} if key in supplement else {}),
+            'kind':'cascade' if separate or profile.get('cascade') or profile.get('managed_route',{}).get('kind')=='cascade' else 'direct',
             'address':profile['address'],'port':profile.get('port',443),
             'security':'REALITY' if profile.get('transport','raw') in ('raw','xhttp-reality') else 'TLS',
             'configured':match is not None,'assigned_users':assigned,

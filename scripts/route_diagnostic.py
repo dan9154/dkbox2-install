@@ -15,7 +15,16 @@ import route_activity
 from route_policy import addresses,filters,trace
 
 MAIN='dkbox-xray'
-UNITS={MAIN:'Основное ядро','dkbox2-ondemand-t8':'ТЕСТ 8','dkbox2-t8-green':'ТЕСТ 8 · дополнительное ядро DE'}
+UNITS={MAIN:'Основные подключения','dkbox2-ondemand-t7':'ТЕСТ 7',
+       'dkbox2-ondemand-t8':'ТЕСТ 8','dkbox2-t8-green':'ТЕСТ 8 · запасной выход',
+       'dkbox-warp-tests':'ТЕСТЫ 1–3','dkbox-warp-interhop-tests':'ТЕСТЫ 4–5',
+       'dkbox-warp-interhop-youtube':'ТЕСТ 6'}
+# Historical shared listeners. A service alone is insufficient to identify a
+# profile. Only the public test number crosses the management interface.
+TEST_IDENTITIES={
+    'dkbox-warp-tests':{'1':'warp-ru-youtube@dkbox','2':'warp-de-youtube@dkbox','3':'warp-both@dkbox'},
+    'dkbox-warp-interhop-tests':{'4':'interhop-warp@dkbox','5':'interhop-direct@dkbox'},
+    'dkbox-warp-interhop-youtube':{'6':'interhop-youtube@dkbox'}}
 CONFIGS={'/run/dkbox-xray-pairs/config.json','/run/dkbox-xray-routing/server.json',
          '/etc/dkbox-xray/server.json'}
 PAIR=re.compile(r'^\s*\[([A-Za-z0-9._-]{1,140})\s+(?:->|>>|==>)\s+([A-Za-z0-9._-]{1,140})\]')
@@ -23,6 +32,16 @@ PAIR=re.compile(r'^\s*\[([A-Za-z0-9._-]{1,140})\s+(?:->|>>|==>)\s+([A-Za-z0-9._-
 
 def validate(params):
     if params=={'op':'list'}:
+        return
+    if params.get('op') in ('forecast','forecast-next'):
+        values=dict(params)
+        if values['op']=='forecast-next':
+            if values.pop('unit',None) not in UNITS:raise ValueError('Неизвестный выход')
+            values['op']='next'
+        else:
+            values['op']='trace'
+        validate(values)
+        if params['query'].startswith(('geosite:','geoip:')):raise ValueError('Нужен адрес сайта')
         return
     if params.get('op')=='egress':
         if (set(params)!={'op','peer','nonce','checks'}
@@ -45,7 +64,7 @@ def validate(params):
     if (set(params)!={'op','unit','profile','query','network','port'} or params['op']!='trace'
             or any(not isinstance(v,str) for v in params.values()) or params['unit'] not in UNITS
             or not re.fullmatch('[a-z0-9-]{0,120}',params['profile'])
-            or (params['unit']!=MAIN and params['profile'])
+            or (params['unit']!=MAIN and params['profile'] not in TEST_IDENTITIES.get(params['unit'],{'':None}))
             or params['network'] not in ('tcp','udp') or not params['port'].isdigit()
             or len(params['query'])>253 or any(x in params['query'] for x in ('/','full:'))):
         raise ValueError('Укажите одно имя или IP, порт и протокол')
@@ -54,6 +73,7 @@ def validate(params):
 
 
 def process(unit):
+    if unit not in UNITS:raise ValueError('Неизвестная служба')
     result=subprocess.run(['systemctl','show','-p','MainPID','--value',unit],capture_output=True,timeout=4)
     if result.returncode or not result.stdout.strip().isdigit() or int(result.stdout)<=0:
         raise ValueError('Ядро недоступно. Обновите список.')
@@ -61,7 +81,9 @@ def process(unit):
     args=(Path('/proc')/str(pid)/'cmdline').read_bytes().decode().split('\0')
     files=[args[i+1] for i,v in enumerate(args[:-1]) if v in ('-c','-config','--config')]
     allowed=CONFIGS.copy() if unit==MAIN else set()
-    allowed.add('/run/credentials/'+unit+'.service/server.json')
+    filename='config.json' if unit in TEST_IDENTITIES else 'server.json'
+    allowed.add('/run/credentials/'+unit+'.service/'+filename)
+    if unit=='dkbox2-ondemand-t7':allowed.add('/run/dkbox2-ondemand-t7-pairs/config.json')
     if len(files)!=1 or files[0] not in allowed:
         raise ValueError('Не удалось подтвердить путь конфигурации запущенного ядра')
     return pid,Path(files[0])
@@ -372,6 +394,29 @@ def egress(config,params):
             if len(rows)==1 and all(rows[0]) and labels[rows[0][0]]==1}
 
 
+def paired_path(config,tag,nodes):
+    """Follow only an unambiguous, configured pair. Never infer the active IP."""
+    import dual_links
+    outs={o.get('tag'):o for o in config['outbounds']}
+    routing=config['routing']
+    if outs.get(tag,{}).get('protocol')=='loopback':
+        entry=outs[tag].get('settings',{}).get('inboundTag')
+        groups=[r.get('balancerTag') for r in routing['rules'] if entry and r.get('inboundTag')==[entry]]
+        if len(groups)!=1:return
+        tag=groups[0]
+    if not tag or not tag.startswith(dual_links.PREFIX):return
+    group=next((b for b in routing.get('balancers',[]) if b.get('tag')==tag),{})
+    selectors=group.get('selector',[])
+    if len(selectors)!=1:return
+    selected=[o for k,o in outs.items() if k and k.startswith(selectors[0])]
+    if len(selected)!=1:return
+    main=selected[0]
+    backup=outs.get(group.get('fallbackTag'),{})
+    a,b=dual_links.endpoint(main),dual_links.endpoint(backup)
+    if not a or not b or not nodes.get(a) or nodes.get(a)!=nodes.get(b) or a.version==b.version:return
+    return 'До '+nodes[a].upper()+' · IPv'+str(a.version)+', резерв IPv'+str(b.version)
+
+
 def destination(config,tag,nodes=None):
     out=next((x for x in config['outbounds'] if x.get('tag')==tag),{})
     if out.get('protocol')=='vless':
@@ -381,28 +426,30 @@ def destination(config,tag,nodes=None):
         for mode in ('auto','ipv4-only','ipv6-only','node'):
             if out==outbound(mode):
                 return 'WARP этой ноды · '+('по настройкам ноды' if mode=='node' else mode.upper())
+    path=paired_path(config,tag,nodes or {})
+    if path:return path
     if out.get('protocol')=='loopback':
-        return 'Повторный выбор маршрута · '+tag
+        return 'Передача на следующий этап внутри ноды'
     if out.get('protocol')=='wireguard' and tag=='t8-wire':
         return 'WARP этой ноды'
     if any(b.get('tag')==tag for b in config['routing'].get('balancers',[])):
-        return 'Группа выходов · '+tag
+        return 'Автовыбор выхода на ноде'
     return tag
 
 
-def scope_rules(config,inventory,emails):
+def scope_rules(config,inventory,emails,entries=None):
     rows=inventory(config)
-    if not emails:
+    if not emails and not entries:
         return rows
-    inbound={i.get('tag') for i in config['inbounds'] for c in i.get('settings',{}).get('clients',[])
+    inbound=entries or {i.get('tag') for i in config['inbounds'] for c in i.get('settings',{}).get('clients',[])
              if c.get('email') in emails}
     result=[]
     for row,r in zip(rows,config['routing']['rules']):
         if r.get('inboundTag') and inbound and not inbound.intersection(r['inboundTag']):
             continue
-        if r.get('user') and not emails.intersection(r['user']):
+        if r.get('user') and emails and not emails.intersection(r['user']):
             continue
-        if (not r.get('user') or emails.issubset(r['user'])) and (
+        if (not r.get('user') or (emails and emails.issubset(r['user']))) and (
                 not r.get('inboundTag') or (inbound and inbound.issubset(r['inboundTag']))):
             row['users']=0
             row['conditional']=bool(set(r)-{'type','ruleTag','domain','ip','outboundTag','balancerTag',
@@ -418,7 +465,10 @@ def diagnose(config,params,inventory,emails=(),*,since=0,pid=None,entry=None):
     try:query=str(ipaddress.ip_address(query))
     except ValueError:pass
     proto=params['network'].upper()+'/'+params['port']
-    rows=scope_rules(config,inventory,set(emails))
+    entries=None
+    if params['op']=='trace' and params['unit']!=MAIN:
+        entries={i['tag'] for i in config['inbounds'] if i.get('protocol')=='vless' and i.get('tag')}
+    rows=scope_rules(config,inventory,set(emails),entries)
     data=dict(strategy=config['routing'].get('domainStrategy','AsIs'),rules=[],events=[],
               limited=False,source='',categories=[])
     if any(x.startswith(('geosite:','geoip:')) for row in rows for x in row['domain']+row['ip']):
@@ -432,7 +482,21 @@ def diagnose(config,params,inventory,emails=(),*,since=0,pid=None,entry=None):
     hits=trace(rows,query,params['port'],params['network'],categories=data['categories'])
     data['count']=len(hits)
     for number,target,uncertain in hits[:12]:
-        data['rules'].append(dict(number=number,target=destination(config,target,nodes),uncertain=uncertain))
+        match=dict(number=number,target=destination(config,target,nodes),uncertain=uncertain)
+        if uncertain:
+            row=config['routing']['rules'][number-1]
+            ips=set(row.get('ip',[]))
+            if ips=={'0.0.0.0/0','::/0'} and not row.get('domain') and not row.get('protocol'):
+                match['condition']='resolved'
+            elif 'geoip:private' in ips:match['condition']='private'
+            elif 'geoip:ru' in ips:match['condition']='ru_ip'
+            elif ips:match['condition']='ip'
+            elif row.get('protocol')==['bittorrent']:match['condition']='torrent'
+            elif 'geosite:youtube' in row.get('domain',[]):match['condition']='youtube'
+            elif 'geosite:category-ru' in row.get('domain',[]):match['condition']='ru_site'
+            elif row.get('domain'):match['condition']='category'
+            else:match['condition']='other'
+        data['rules'].append(match)
     try:
         events,data['source'],data['limited']=route_activity.sources(
             15,query,config=config,unit=params['unit'],parser=observed,pid=pid)
@@ -446,6 +510,7 @@ def diagnose(config,params,inventory,emails=(),*,since=0,pid=None,entry=None):
     for event in events:
         if not event:continue
         ts,host,transport,identity,inbound,tag=event
+        if entries and inbound not in entries:continue
         if entry and (entry!=inbound or abs(ts-int(params['stamp']))>5):
             continue
         if (ts<since or host!=query or transport!=proto or tag not in valid
@@ -462,20 +527,272 @@ def diagnose(config,params,inventory,emails=(),*,since=0,pid=None,entry=None):
     return data
 
 
+def test_connections(unit,config,nodes,catalog=None):
+    """Distinguish a client's incoming cascade from an exit-side listener."""
+    import dual_links
+    clients=[c for i in config['inbounds'] if i.get('protocol')=='vless'
+             for c in i.get('settings',{}).get('clients',[])]
+    destinations={nodes.get(dual_links.endpoint(o)) for o in config['outbounds'] if o.get('protocol')=='vless'}
+    if not clients:return []
+    if len(destinations)>1 or None in destinations:return []
+    peer=next(iter(destinations),'')
+    def item(key,number,client):
+        row=dict(profile=key,peer=peer,number=number)
+        if catalog and peer and client.get('id'):
+            matches=[k for k,p in catalog.items() if p.get('uuid')==client['id'] and
+                     re.fullmatch('cascade-(?:ondemand|warp-test)-[a-z0-9-]+-client',k)]
+            if len(matches)==1:row['connection']=matches[0]
+        return row
+    if unit in TEST_IDENTITIES:
+        if not peer:return []
+        return [item(k,int(k),selected[0]) for k,identity in TEST_IDENTITIES[unit].items()
+                if len(selected:=[c for c in clients if c.get('email')==identity])==1]
+    if len(clients)!=1:return []
+    return [item('',7 if unit=='dkbox2-ondemand-t7' else 8,clients[0])]
+
+
+# Re-run scoped routing rules without giving a second Xray any real outbound,
+# subscription, DNS server or listener. A private PID namespace also takes down
+# the whole subprocess tree if the management request times out.
+_REPLAY = r"""
+import ipaddress,json,os,select,socket,struct,subprocess,sys,time
+if os.readlink('/proc/self/ns/net')==sys.argv[1] or os.getpid()!=1:
+    raise RuntimeError('isolation')
+subprocess.run(['ip','link','set','lo','up'],check=True)
+cfg,host,port,network=json.load(sys.stdin)
+udp=network=='udp'
+listeners=[]
+for i in range(len(cfg['outbounds'])):
+    sock=socket.socket(socket.AF_INET,socket.SOCK_DGRAM if udp else socket.SOCK_STREAM)
+    sock.bind(('127.0.0.1',16900+i))
+    if not udp:sock.listen()
+    listeners.append(sock)
+proc=subprocess.Popen([sys.argv[2],'run','-c','stdin:'],stdin=subprocess.PIPE,
+                      stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+try:
+    proc.stdin.write(json.dumps(cfg).encode())
+    proc.stdin.close()
+    for _ in range(150):
+        if proc.poll() is not None:raise RuntimeError('startup')
+        try:
+            s=socket.create_connection(('127.0.0.1',16888),.2)
+            break
+        except OSError:time.sleep(.02)
+    else:raise RuntimeError('timeout')
+    s.settimeout(2)
+    s.sendall(b'\x05\x01\x00')
+    if s.recv(2,socket.MSG_WAITALL)!=b'\x05\x00':raise RuntimeError('socks')
+    try:
+        addr=ipaddress.ip_address(host)
+        dst=bytes([1 if addr.version==4 else 4])+addr.packed
+    except ValueError:
+        dst=bytes([3,len(host)])+host.encode('ascii')
+    dst+=struct.pack('!H',port)
+    s.sendall(bytes([5,3 if udp else 1,0])+(b'\x01'+bytes(6) if udp else dst))
+    reply=s.recv(10,socket.MSG_WAITALL)
+    if reply[:4]!=bytes([5,0,0,1]):raise RuntimeError('socks')
+    if udp:
+        u=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+        u.sendto(bytes(3)+dst+b'check',('127.0.0.1',int.from_bytes(reply[-2:],'big')))
+    else:s.sendall(b'check')
+    chosen,=select.select(listeners,[],[],3)[0]
+    print(listeners.index(chosen))
+finally:
+    if proc.poll() is None:proc.kill()
+    proc.wait()
+"""
+
+
+def forecast_addresses(host):
+    try:return [str(ipaddress.ip_address(host))]
+    except ValueError:pass
+    if not re.fullmatch('[a-z0-9.-]+',host) or '.' not in host:
+        raise ValueError('domain')
+    import sys
+    code=("import json,socket,sys; print(json.dumps(sorted({r[4][0] for r in "
+          "socket.getaddrinfo(sys.argv[1]+'.',None,0,socket.SOCK_STREAM)})))")
+    result=subprocess.run([sys.executable,'-I','-B','-c',code,host],timeout=4,capture_output=True,check=True)
+    records=json.loads(result.stdout)
+    if not 1<=len(records)<=32:raise ValueError('dns')
+    return [str(ipaddress.ip_address(v)) for v in records]
+
+
+def replay_config(config,entry,emails,host,records):
+    selected=[]
+    rules=[]
+    # Distinguish rules of individual users behind the same subscription profile.
+    for number,rule in enumerate(config['routing']['rules'],1):
+        if rule.get('inboundTag') and entry not in rule['inboundTag']:continue
+        if rule.get('user'):
+            overlap=emails.intersection(rule['user'])
+            if not overlap:continue
+            if overlap!=emails:raise ValueError('personal')
+        if rule.get('protocol')==['bittorrent']:continue
+        if set(rule)-{'type','ruleTag','inboundTag','user','port','network','ip','domain','outboundTag','balancerTag'}:
+            raise ValueError('context')
+        item={k:rule[k] for k in ('domain','ip','port','network') if k in rule}
+        if not item:break
+        selected.append(number)
+        rules.append(dict(item,type='field',outboundTag='r'+str(len(selected))))
+    else:number=0
+    if len(rules)>480:raise ValueError('size')
+    hosts={} if records==[host] else {host:records}
+    mock=dict(log=dict(loglevel='none'),dns=dict(hosts=hosts,servers=['localhost']),
+              inbounds=[dict(protocol='socks',tag='probe',listen='127.0.0.1',port=16888,
+                             settings=dict(udp=True,auth='noauth',ip='127.0.0.1'))],
+              outbounds=[dict(protocol='freedom',tag='r'+str(i),settings=dict(redirect='127.0.0.1:'+str(16900+i)))
+                         for i in range(len(selected)+1)],
+              routing=dict(domainStrategy=config['routing'].get('domainStrategy','AsIs'),rules=rules))
+    return mock,[number,*selected]
+
+
+def replay_rule(mock,numbers,host,port,network):
+    import os,sys,route_geo
+    cmd=['unshare','--net','--pid','--fork','--kill-child',sys.executable,'-I','-B','-c',_REPLAY,
+         os.readlink('/proc/self/ns/net'),'/usr/local/lib/dkbox-xray/xray']
+    result=subprocess.run(cmd,input=json.dumps([mock,host,int(port),network]).encode(),
+                          env=dict(os.environ,XRAY_LOCATION_ASSET=str(route_geo.ROOT),GOMAXPROCS='1'),
+                          timeout=9,check=True,capture_output=True)
+    return numbers[int(result.stdout)]
+
+
+def forecast_target(config,number,params,nodes):
+    import dual_links
+    raw=config['routing']['rules'][number-1] if number else {'outboundTag':config['outbounds'][0]['tag']}
+    tag=raw.get('outboundTag') or raw.get('balancerTag')
+    outs={o.get('tag'):o for o in config['outbounds']}
+    result=dict(number=number,kind='unknown')
+    if not tag:return result
+    groups={b['tag']:b for b in config['routing'].get('balancers',[])}
+    if tag in groups:
+        group=groups[tag]
+        options=[k for k in outs if k and any(k.startswith(s) for s in group.get('selector',[]))]
+        if group.get('fallbackTag'):options.append(group['fallbackTag'])
+        if len(set(options))==1:tag=options[0]
+    out=outs.get(tag,{})
+    pair=paired_path(config,tag,nodes)
+    if pair:
+        if out.get('protocol')=='loopback':
+            entry=out['settings']['inboundTag']
+            tag,=[r['balancerTag'] for r in config['routing']['rules']
+                  if r.get('inboundTag')==[entry] and r.get('balancerTag')]
+        group=groups[tag]
+        out,=[o for k,o in outs.items() if k and k.startswith(group['selector'][0])]
+        backup=outs[group['fallbackTag']]
+        if out['settings']['vnext'][0]['users']!=backup['settings']['vnext'][0]['users']:return result
+        result['link']=pair
+    if out.get('protocol')=='vless':
+        peer=nodes.get(dual_links.endpoint(out))
+        users=out['settings']['vnext'][0]['users']
+        if not peer or len(users)!=1:return result
+        req=dict(op='forecast-next',peer=peer,unit=params['unit'],stamp=str(int(time.time())),
+                 nonce=secrets.token_hex(16),query=params['query'],port=params['port'],network=params['network'])
+        req['match']=forecast_proof(users[0]['id'],req)
+        result.update(kind='hop',next=req)
+    elif out.get('protocol')=='blackhole':result['kind']='block'
+    elif (exit_kind(config,raw)=='warp' or
+          (params['unit'] in ('dkbox2-ondemand-t8','dkbox2-t8-green') and
+           out.get('protocol')=='wireguard' and out.get('tag')=='t8-wire')):
+        result['kind']='warp'
+    elif (out.get('protocol')=='freedom' and out.get('tag')=='direct' and not out.get('proxySettings')
+          and not out.get('settings',{}).get('redirect') and not out.get('streamSettings',{}).get('sockopt',{}).get('dialerProxy')):
+        result['kind']='direct'
+    return result
+
+
+def forecast_proof(identifier,params):
+    return proof(identifier,dict(params,query='forecast|'+params['unit']+'|'+params['query']))
+
+
+def forecast_binding(config,params,profiles):
+    clients=[(i.get('tag'),c) for i in config['inbounds'] if i.get('protocol')=='vless'
+             for c in i.get('settings',{}).get('clients',[])]
+    unit=params['unit']
+    if params['op']=='forecast-next':
+        matches=[(tag,c.get('email')) for tag,c in clients if c.get('id') and
+                 hmac.compare_digest(forecast_proof(c['id'],params),params['match'])]
+        if len(matches)!=1 or not all(matches[0]):raise ValueError('link')
+        tag,email=matches[0]
+        if sum(c.get('email')==email for _,c in clients)!=1:raise ValueError('label')
+        return tag,{email}
+    if unit==MAIN:
+        emails=set(profiles(config)[params['profile']][1])
+    elif unit in TEST_IDENTITIES:
+        emails={TEST_IDENTITIES[unit][params['profile']]}
+    else:
+        if len(clients)!=1:raise ValueError('scope')
+        emails={clients[0][1].get('email')}
+    if not emails or not all(emails):raise ValueError('scope')
+    tag,={t for t,c in clients if c.get('email') in emails}
+    if not tag or any(sum(c.get('email')==e for _,c in clients)!=1 for e in emails):
+        raise ValueError('scope')
+    return tag,emails
+
+
+def forecast(params,profiles):
+    local=json.loads(Path('/etc/dkbox2/management.json').read_bytes())['node']
+    unit=params['unit']
+    units=[unit]
+    if params['op']=='forecast-next':
+        if params['peer']!=local or not -5<=time.time()-int(params['stamp'])<=90:
+            return dict(error='Переход устарел или адресован другой ноде.')
+        if unit=='dkbox2-ondemand-t8':units.append('dkbox2-t8-green')
+    frames=[]
+    for name in units:
+        try:
+            config,pid,stamp=read_config(name)
+            tag,emails=forecast_binding(config,params,profiles)
+        except (ValueError,TypeError,KeyError,OSError,subprocess.SubprocessError):
+            return dict(error='Не удалось однозначно связать вход с профилем на '+local.upper()+'.')
+        frames.append((name,config,pid,stamp,tag,emails))
+    host=params['query'].lower().rstrip('.')
+    try:records=forecast_addresses(host)
+    except (ValueError,OSError,subprocess.SubprocessError):
+        return dict(error='DNS ноды '+local.upper()+' не дал однозначного ответа. Выход не определён.')
+    rows=[]
+    for name,config,pid,stamp,tag,emails in frames:
+        try:mock,numbers=replay_config(config,tag,emails,host,records)
+        except ValueError:return dict(error='Для выбора нужны данные клиента или условия реального сеанса.')
+        try:number=replay_rule(mock,numbers,host,params['port'],params['network'])
+        except (ValueError,IndexError,OSError,subprocess.SubprocessError):
+            return dict(error='Недоступна изолированная проверка на '+local.upper()+'.')
+        rows.append(forecast_target(config,number,params,peers()))
+    for name,_,pid,stamp,_,_ in frames:
+        current,path=process(name)
+        if current!=pid or path.stat().st_mtime!=stamp:
+            return dict(error='Правила изменились. Повторите расчёт.')
+    return dict(node=local,rows=rows,addresses=len(records),literal=records==[host],stamp=int(frames[0][3]))
+
+
 def run(params,profiles,inventory):
     validate(params)
     try:
+        if params['op'] in ('forecast','forecast-next'):
+            try:return forecast(params,profiles)
+            except (TypeError,KeyError,IndexError,ValueError,OSError,subprocess.SubprocessError):
+                return dict(error='Не удалось проверить настройки этого подключения.')
         if params['op']=='list':
-            cores={}
+            cores={};tests={};nodes=peers();catalog=None
             for unit,name in UNITS.items():
-                try:process(unit)
+                try:
+                    if unit==MAIN:process(unit)
+                    else:
+                        config=read_config(unit)[0]
+                        if catalog is None:
+                            import native_connections
+                            from connection_view import display_catalog
+                            try:catalog=display_catalog(native_connections.CONFIG)
+                            except (OSError,ValueError,KeyError):catalog={}
+                        rows=test_connections(unit,config,nodes,catalog)
+                        if not rows:continue
+                        tests[unit]=rows
                 except (ValueError,OSError,subprocess.SubprocessError):continue
                 cores[unit]=name
             labels={}
             if MAIN in cores:
                 config,_,_=read_config(MAIN)
                 labels={k:v[0] for k,v in profiles(config).items()}
-            return dict(cores=cores,profiles=labels)
+            return dict(cores=cores,profiles=labels,tests=tests)
         if params['op']=='egress':
             config,pid,stamp=read_config(MAIN)
             policies=egress(config,params)
@@ -493,7 +810,15 @@ def run(params,profiles,inventory):
             except (KeyError,OSError,ValueError,TypeError):
                 return {'error':'Не удалось сопоставить вход второй ноды. Обновите проверку на первой ноде.'}
             emails=[email]
-        if params['profile']:
+        if unit!=MAIN:
+            if not any(r['profile']==params['profile'] for r in test_connections(unit,config,peers())):
+                raise ValueError('Состав подключений изменился')
+            if unit in TEST_IDENTITIES:
+                emails=[TEST_IDENTITIES[unit][params['profile']]]
+            else:
+                emails=[c['email'] for i in config['inbounds'] if i.get('protocol')=='vless'
+                        for c in i.get('settings',{}).get('clients',[]) if c.get('email')]
+        elif params['profile']:
             item=profiles(config).get(params['profile'])
             if not item:raise ValueError('Профиль больше не привязан к этому ядру')
             emails=item[1]
@@ -502,6 +827,7 @@ def run(params,profiles,inventory):
         if current!=pid or path.stat().st_mtime!=stamp:
             raise ValueError('Ядро перезапущено. Повторите проверку.')
         data['stamp']=int(stamp)
+        data['can_forecast']=True
         return data
     except (OSError,ValueError,subprocess.SubprocessError):
         return {'error':'Не удалось проверить запущенное ядро и привязку профиля. Обновите список.'}

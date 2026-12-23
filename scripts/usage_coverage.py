@@ -1,6 +1,7 @@
 """Read-only coverage of issued profiles. Never infer activity from assignment."""
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -57,6 +58,10 @@ def local_map(base):
         if seen & plan.keys():
             raise ValueError('Duplicate entry')
         seen.update(plan)
+        missing=sum(not 0<=now-stamps.get((source,uid),0)<=900 for uid in set(plan.values()))
+        if missing:
+            logging.warning('Учёт трафика: у %d пользователей нет свежего замера за 15 минут. '
+                            'Проверьте таймеры dkbox2-ingress-* и карту входов.',missing)
         result.update((key,uid) for key,uid in plan.items()
                       if 0<=now-stamps.get((source,uid),0)<=900)
     return validate(result)
