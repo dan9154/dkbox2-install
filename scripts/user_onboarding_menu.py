@@ -17,7 +17,7 @@ def service_nodes(ui,inventory,kind):
     while True:
         rows=[{'id':r['node'],'label':('✅ ' if r['node'] in chosen else '＋ ' if r[kind] else '⚪ ')+ui.console.node_label(r['node'])+' · '+service_status(r,kind)} for r in inventory]
         picked=ui.select_items(name+' • ноды для доступа',rows,
-            actions={'done':'✅ Продолжить с выбранными нодами'},
+            actions={'done':'▶ Продолжить с выбранными нодами'},
             intro='Можно выбрать несколько нод.\nНоды VPN и других услуг выбираются отдельно.')
         if picked is None:return None
         if picked=='@done':
@@ -133,7 +133,7 @@ def create(ui):
     confirmed=False
     try:
         ui.title('✅ Проверить и создать • '+name)
-        ui.print('VPN: '+(str(len(profiles))+' подключений; включится после проверки' if profiles else 'не выдаётся'))
+        ui.print(f'Подключений VPN · {len(profiles)}. Доступ откроется после проверки.' if profiles else 'Пользователь без VPN.')
         if limits:
             for line in device_limits.summary(limits):ui.print(line)
         for index,service in enumerate(services):

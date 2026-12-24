@@ -12,10 +12,11 @@ import pathlib
 import secrets
 import shutil
 import socket
-import ssl
 import subprocess
 import tempfile
 import uuid
+
+from cover_tls import wait_for_cover
 
 BASE = pathlib.Path('/etc/dkbox-xray')
 BIN = pathlib.Path('/usr/local/lib/dkbox-xray/xray')
@@ -44,12 +45,7 @@ def main():
     target_host, port = a.target.rsplit(':', 1)
     if target_host != '127.0.0.1' or int(port) == 443:
         raise SystemExit('Mask target must be local 127.0.0.1 on a dedicated TLS port')
-    ctx = ssl.create_default_context()
-    ctx.set_alpn_protocols(['h2', 'http/1.1'])
-    with socket.create_connection((target_host, int(port)), 10) as s:
-        with ctx.wrap_socket(s, server_hostname=a.sni) as tls:
-            if tls.version() != 'TLSv1.3' or tls.selected_alpn_protocol() != 'h2':
-                raise SystemExit('Target must pass verified TLS1.3/h2 preflight')
+    wait_for_cover(a.sni, port=int(port))
     spec = importlib.util.spec_from_file_location('core', pathlib.Path(__file__).with_name('xray_release.py'))
     core = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(core)

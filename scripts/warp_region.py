@@ -61,6 +61,9 @@ def change(config,profile,value,*,stage=False,first=19640):
         warp_region_pool.detach(result,key)
         prim=next(o for o in outs if o['tag']==key+'-primary')
         row,bal,pair=parts(key,source['user'],old.startswith('youtube-'),prim['settings']['servers'][0]['port'])
+        if old=='youtube-RU' and dict(tag=key,selector=[key+'-closed'],strategy={'type':'random'}) in routing.get('balancers',[]):
+            bal['selector']=[key+'-closed']
+            pair.append(dict(tag=key+'-closed',protocol='blackhole'))
         if ([r for r in rules if r.get('ruleTag')==key or r.get('balancerTag')==key or r.get('outboundTag','').startswith(key)]!=[row]
             or [b for b in routing['balancers'] if b['tag']==key]!=[bal]
             or {o['tag'] for o in outs if o['tag'].startswith(key)}!={o['tag'] for o in pair}
@@ -91,7 +94,20 @@ def change(config,profile,value,*,stage=False,first=19640):
     if value.startswith('youtube-') or value=='all-RU':
         import warp_region_pool
         warp_region_pool.attach(result,key)
+        # Search listeners are dynamic. Never pin one to the startup config:
+        # only the observer may select it after verifying the live handler.
+        live=first is None and value=='youtube-RU' and warp_region_pool.live_ports()
+        if live:
+            import json,time,warp_reserve_health as health
+            samples=json.loads(health.STATE.read_bytes()).get('api_checks',{})
+            if ('HandlerService' in api['services'] and
+                    warp_region_pool.confirmed(samples,time.time(),'RU',live)):
+                bal['selector']=[key+'-closed']
+                outs.append(dict(tag=key+'-closed',protocol='blackhole'))
+                return result
         warp_region_pool.seed(result,key,value[-2:],required=first is None)
+        if first is None and not warp_region_pool.starting_port(result,bal):
+            raise ValueError('Нет подтверждённого начального выхода YouTube')
     return result
 
 def prepare(config,profile,value,*,stage=False):
@@ -100,14 +116,15 @@ def prepare(config,profile,value,*,stage=False):
     if value=='auto' or current(config,profile)==value:return change(config,profile,value,stage=stage)
     tx.run(['systemctl','is-active','--quiet','dkbox2-warp-reserve-health.timer'])
     families=['ipv4-only','ipv6-only']
-    if not all(warp_slots.status(k).get('installed') for k in families):
-        raise ValueError('Для сравнения установите оба выхода WARP — IPv4 и IPv6')
+    installed=[warp_slots.PORTS[k] for k in families if warp_slots.status(k).get('installed')]
+    if not installed or (len(installed)<2 and value!='youtube-RU'):
+        raise ValueError('Проверьте установленные выходы WARP для выбранного режима')
     import json,time,warp_health
     try:samples=json.loads(health.STATE.read_bytes())['api_checks']
     except (OSError,ValueError,KeyError):samples={}
     now=time.time()
     choices=[]
-    for port in (19640,19660):
+    for port in installed:
         sample=health.local_sample(samples,str(port),now)
         if not warp_health.fresh_api(sample,now):
             import subprocess

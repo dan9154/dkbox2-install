@@ -219,12 +219,19 @@ def build(request, root=Path('/')):
         if not path.exists(): continue
         name = str(path.relative_to(root)).replace('\\', '/')
         old = read(name)
+        if (path.name=='dkbox-direct-'+node+'.conf' and
+                old.startswith(b'[Service]\n# DKBOX direct enrollment\n')):
+            # An orphaned source in LoadCredential prevents the next start.
+            if any(not l.startswith('LoadCredential=direct-'+node+'-') for l in old.decode().splitlines()[2:]):
+                raise ValueError('Mixed local direct profile declarations')
+            changes[name]=None
+            continue
         lines = old.decode().splitlines(keepends=True)
         new = ''.join(line for line in lines if not (
             line.strip().startswith('LoadCredential=') and
             line.strip().split('=',1)[1].split(':',1)[0] in removed_names)).encode()
         if new != old: changes[name] = new
-    if removed or hosts_name in changes or dns_name in changes or 'opt/dkbox2/scripts/dns_policy.py' in changes:
+    if any(n.endswith('/dkbox-direct-'+node+'.conf') for n in changes) or removed or hosts_name in changes or dns_name in changes or 'opt/dkbox2/scripts/dns_policy.py' in changes:
         services.append('dkbox2-subscription.service')
     return {'node':local['node'], 'target':node, 'identity':identity, 'records':rows, 'changes':changes, 'readset':readset,
             'services':list(dict.fromkeys(services)), 'removed_profiles':removed,

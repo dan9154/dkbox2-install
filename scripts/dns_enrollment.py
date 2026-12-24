@@ -145,7 +145,7 @@ def refresh_subscriptions(op):
 
 def apply(op):
     state=read(op)
-    if state['state']!='prepared' or source()[1]!=state['source']:raise ValueError('DNS-пользователи изменились; повторите предпросмотр')
+    if state['state']!='prepared' or source()[1]!=state['source']:raise ValueError('Данные DNS изменились. Отмените сохранённый план и подготовьте новый.')
     tx.run(['systemctl','is-active','--quiet','dkbox2-dns-enrollment-recovery.timer'])
     state['state']='applying';save(op,state)
     try:
@@ -187,17 +187,60 @@ def _menu(ui,node=None):
             op=ui.select_items('Незавершённое подключение DNS',[{'id':p.parent.name,'label':json.loads(p.read_text())['node']} for p in pending])
             if not op:return
             state=read(op)
-            if state['state']=='complete':return op
-            if state['state']=='committing':finish(op);return op
-            if state['state']!='prepared':rollback(op);return
+            phase=state['state']
+            if phase!='prepared':ui.print('DNS · '+state['node'].upper())
+            if phase=='complete':
+                ui.print('Настройки уже применены. Осталось передать подписки.')
+                if ui.confirm_operation('Повторить отправку подписок на ноды'):return op
+                return
+            if phase=='committing':
+                ui.print('Решение о применении записано. Можно только завершить синхронизацию.')
+                if not ui.confirm_operation('Завершить применение DNS и обновить подписки'):return
+                finish(op)
+                return op
+            if phase in ('applying','needs_recovery'):
+                ui.print('Применение не завершилось. Возврат прежних настроек может прервать соединения.')
+                if not ui.confirm_operation('Вернуть предыдущие настройки DNS на нодах'):return
+                restored=rollback(op)
+                if restored['state']=='rolled_back':ui.print('Прежние настройки DNS восстановлены.')
+                else:ui.print('Откат не подтверждён на нодах · '+', '.join(restored['unresolved']))
+                return
+            if phase not in ('prepared','preparing'):
+                raise ValueError('Неизвестный этап синхронизации DNS. Проверьте журнал.')
+            # Neither state can have issued an apply. Leave the node snapshots
+            # untouched and retire only the local plan under both locks.
+            if phase=='preparing':
+                ui.print('Подготовка была прервана до применения настроек.')
+                action='discard'
+            else:
+                action=ui.select_items('План DNS · '+state['node'].upper(),[
+                    {'id':'review','label':'📋 Проверить подготовленный план'},
+                    {'id':'discard','label':'↩ Отменить план DNS'}])
+            if action=='discard':
+                ui.print('DNS и подписки останутся без изменений.')
+                if ui.confirm_operation('Удалить сохранённый план DNS'):
+                    state.update(state='rolled_back',cancelled_before_apply=True)
+                    save(op,state)
+                    ui.print('План отменён. Можно подготовить новый.')
+                return
+            if action!='review':return
         else:
             node=node or ui.select_items('Подключить DNS ноды',[{'id':n,'label':n.upper()} for n in peers()])
             if not node:return
             ui.print('Проверяю DNS нод и готовлю резервные копии. Настройки пока не меняются.')
             op,state=prepare(node)
-        ui.print('Добавить DNS '+state['node'].upper()+' в резервы серверов и подписки. Действующие ключи, Direct-правила и публичные резервы сохраняются.')
-        ui.print('Будут перезагружены настройки Nginx и подписок. Перезапуск Xray: '+', '.join(n.upper() for n,p in state['plans'].items() if p['xray_restart']))
-        if not ui.confirm_operation('Применить DNS-резервы; возможны короткие переподключения VPN'):return
+        restarts=[n.upper() for n,p in state['plans'].items() if p['xray_restart']]
+        ui.print('Добавить DNS '+state['node'].upper()+' в резервы нод и подписки.')
+        ui.print('Ноды · '+', '.join(n.upper() for n in state['plans']))
+        ui.print('Сохранятся ключи, прямые маршруты и публичные резервы.')
+        ui.print('Обновятся настройки Nginx. Адаптеры подписок перезапустятся.')
+        if restarts:
+            ui.print('⚠ Перезапуск Xray · '+', '.join(restarts))
+            ui.print('Возможен короткий обрыв VPN.')
+        else:ui.print('Xray продолжит работу без перезапуска.')
+        if not ui.confirm_operation('Применить резервы DNS'):
+            ui.print('DNS не изменён. План сохранён. Откройте этот пункт снова для проверки или отмены плана.')
+            return
         apply(op);return op
 
 

@@ -1391,10 +1391,16 @@ def parse_cidr_lines(data: bytes, label: str) -> list[str]:
         text = data.decode("utf-8-sig")
     except UnicodeDecodeError as error:
         raise ValueError(f"{label}: список должен быть UTF-8") from error
-    values = []
+    values = {}
     for number, raw in enumerate(text.splitlines(), 1):
         line = raw.split("#", 1)[0].strip()
         if not line:
+            continue
+        # IPsum occasionally prefixes the feed with cached-source notices.
+        # Only allow this complete message before the first network.
+        if (label == "ipsum-level-3" and not values and "#" not in raw
+                and re.fullmatch(r"\[!\] feed '[A-Za-z0-9_.-]{1,80}' returned 0 indicators; "
+                                 r"using the [0-9]+ it had [0-9]+(?:\.[0-9]+)? day\(s\) ago", line)):
             continue
         try:
             network = ipaddress.ip_network(line, strict=False)
@@ -1402,10 +1408,8 @@ def parse_cidr_lines(data: bytes, label: str) -> list[str]:
             raise ValueError(f"{label}:{number}: некорректный CIDR") from error
         if network.prefixlen == 0:
             raise ValueError(f"{label}:{number}: сеть /0 запрещена")
-        value = str(network)
-        if value not in values:
-            values.append(value)
-    return values
+        values[str(network)] = None
+    return list(values)
 
 
 def update_lists(policy: dict, state_root: pathlib.Path, fetch: Callable[[str], tuple[bytes, str]] = default_fetch) -> dict:

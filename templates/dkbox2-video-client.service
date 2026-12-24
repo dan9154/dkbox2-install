@@ -1,0 +1,16 @@
+[Unit]
+Description=DKBOX YouTube profile playback and comments check
+After=network-online.target dkbox-xray.service
+ConditionPathExists=/etc/dkbox-xray/server.json
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B /opt/dkbox2/scripts/warp_client_feedback.py
+UMask=0077
+Nice=10
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/dkbox2
+PrivateTmp=yes
+TimeoutStartSec=90s
+MemoryMax=160M

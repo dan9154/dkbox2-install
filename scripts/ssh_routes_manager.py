@@ -1,6 +1,7 @@
 """Publish the local SSH destination list and update the main Xray without a restart."""
 import copy
 import fcntl
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -252,10 +253,34 @@ def refresh(extra, path=routes.RUNTIME, engine=None):
     return 'updated'
 
 
+def private_cluster(node):
+    def private(value):
+        return any(ipaddress.IPv4Address(value) in ipaddress.IPv4Network(prefix)
+                   for prefix in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16'))
+    if node.get('ipv6') or not private(node['ipv4']):
+        return False
+    if not os.path.lexists(ROOT/'cluster-console.json'):
+        return True
+    import cluster_menu as menu
+    c=menu.settings()
+    if c['node']!=node['node']:raise ValueError('Incorrect cluster identity')
+    members=set(menu.local(c,'status')['state']['members'])
+    peers=peer_ports(trusted(Path(c['ssh_config'])))
+    return c['node'] in members and all(n in peers and private(peers[n]['hostname'])
+                                        for n in members-{c['node']})
+
+
 def sync(publish=True):
     STATE.mkdir(exist_ok=True,parents=True,mode=0o700)
     with (STATE/'lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
+        # Private-only guests have no address to advertise. Existing rules or
+        # an explicit link inventory must always pass through normal review.
+        node=json.loads(trusted(LOCAL))
+        if (not any(os.path.lexists(p) for p in (routes.FILE, ROOT/'link-inventory.json'))
+                and private_cluster(node)):
+            print('SSH: нет публичного адреса для исключений, частный адрес не опубликован',flush=True)
+            return 'private-only'
         table,c,others,notice=inventory()
         encoded=json.dumps(table,sort_keys=True).encode()
         if not routes.FILE.exists() or trusted(routes.FILE).encode()!=encoded:

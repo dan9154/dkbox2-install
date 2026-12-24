@@ -111,6 +111,8 @@ def inventory():
     config = json.loads((native.CONFIG / 'server.json').read_bytes())
     catalog = policy.load_catalog(native.CONFIG)
     return {'ok': True, 'node': node['node'],
+            'cascade_pairs':node.get('cascade_pairs','base'),
+            'cascade_ip':node.get('cascade_ip','available'),
             'routing_region':node.get('routing_region','ru' if node['node']=='ru' else 'foreign'),
             'users': [{'id':u['id'],'label':u['name'],'enabled':u['enabled']} for u in (json.loads((USERS/'registry.json').read_text()).get('users',[]) if (USERS/'registry.json').exists() else [])],
             'sources': [{**source, 'label': policy.source_label(catalog[source['id']], node)}
@@ -411,6 +413,9 @@ def handle(request):
     if action in ('reserve-list','reserve-plan','reserve-apply'):
         import reserve_routes
         with locked():return reserve_routes.entry(request)
+    if action in ('name-list','name-set'):
+        import warp_names
+        with locked():return warp_names.entry(request)
     if action in ('video-list','video-plan','video-apply'):
         import warp_priority
         with locked():return warp_priority.entry(request)

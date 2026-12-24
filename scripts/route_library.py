@@ -194,7 +194,7 @@ def categories(ui,node):
         options={'new':'➕ Создать категорию'}
         if state['undo']:
             options['undo']='↩ Отменить последнее изменение библиотеки'
-        options.update({r['id']:r['name']+' · '+str(len(r['values']))+' адресов' for r in state['rows']})
+        options.update({r['id']:r['name']+' · адресов в списке '+str(len(r['values'])) for r in state['rows']})
         key=choose(ui,'Мои категории сервисов',options)
         if not key:
             return

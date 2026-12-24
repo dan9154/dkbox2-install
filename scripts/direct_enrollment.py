@@ -65,6 +65,61 @@ def preview(node):
     return plan(node,chains.entry_call(node,{'action':'direct-profiles'}),load_catalog(Path('/etc/dkbox-xray')))
 
 
+def sync_local(node, names, catalog, backup, root=Path('/'), run=tx.run):
+    """Expose just these peer profiles to the original owner's local adapter."""
+    import re
+    unit='dkbox2-subscription.service'
+    system=root/'etc/systemd/system'
+    source=root/'etc/dkbox-xray'
+    # Never publish a transferred owner's credentials to another local link.
+    if (catalog!=root/'var/lib/dkbox2/users/catalog' or
+            not (system/unit).is_file() or
+            (catalog.parent/'owner-subscription.json').exists()):
+        return False
+    policy.identifier(node)
+    allowed=re.compile(r'direct-'+re.escape(node)+r'-(?:raw|xhttp|xhttp-reality|mlkem|grpc|ws)-client')
+    paths=[]
+    for name in sorted(set(names)):
+        if not allowed.fullmatch(name):continue
+        path=catalog/(name+'.json')
+        if not path.exists():continue
+        if catalog.is_symlink() or path.is_symlink() or not path.is_file():
+            raise ValueError('Unsafe direct profile')
+        profile=json.loads(path.read_bytes())
+        if profile.get('cascade') or profile.get('managed_route') or key(node,profile)!=name:
+            raise ValueError('Unexpected direct profile')
+        if (source/path.name).exists():continue
+        paths.append(path)
+    if not paths:return False
+    folder=system/(unit+'.d')
+    if folder.is_symlink():raise ValueError('Unsafe subscription drop-in directory')
+    folder.mkdir(exist_ok=True,mode=0o755)
+    target=folder/('dkbox-direct-'+node+'.conf')
+    if target.is_symlink():raise ValueError('Unexpected subscription drop-in')
+    before=target.read_bytes() if target.exists() else None
+    prefix=b'[Service]\n# DKBOX direct enrollment\n'
+    data=prefix+''.join('LoadCredential='+p.name+':/'+p.relative_to(root).as_posix()+'\n' for p in paths).encode()
+    if data==before:return False
+    if before and (not before.startswith(prefix) or
+                   not set(before.splitlines())<=set(data.splitlines())):
+        raise ValueError('Existing profile declarations require review')
+    if before is not None:tx.atomic(backup/'local-direct.before',before)
+    def reload():
+        run(['systemctl','daemon-reload'])
+        run(['systemctl','restart',unit])
+        run(['systemctl','is-active','--quiet',unit])
+    tx.atomic(target,data)
+    try:
+        reload()
+    except Exception:
+        if target.read_bytes()!=data:raise ValueError('Subscription drop-in changed concurrently')
+        if before is None:target.unlink()
+        else:tx.atomic(target,before)
+        reload()
+        raise
+    return True
+
+
 def run(node):
     import fcntl
     from cluster_fence import access
@@ -103,6 +158,7 @@ def run(node):
         # A published revision is never undone locally after a lost reply. The
         # menu can repeat this idempotent operation and synchronize all replicas.
         try:
+            state['local_refreshed']=sync_local(node,state['added']+state['present'],cluster_users.CATALOG,folder)
             c=cluster_menu.settings();cluster_menu.publish(c);results=cluster_menu.sync(c)
             if not all(ok for _,ok in results):raise ValueError('Не все реплики подтвердили подписку; повторите синхронизацию')
         except BaseException:
@@ -127,5 +183,6 @@ def menu(ui,node=None):
     ui.print('Прямые подключения: новых '+str(len(value['additions']))+', уже опубликовано '+str(len(value['present'])))
     ui.print('Только общая подписка владельца. Действующие доступы и назначения пользователей сохраняются; перезапуска VPN нет.')
     if manual and not ui.confirm_operation('Опубликовать подключения '+node.upper()+' для владельца'):return
+    ui.print('При добавлении прямых профилей обновится локальная служба подписок. Действующие VPN-сеансы сохранятся.')
     result=run(node)
     ui.print('Подписка опубликована. Добавлено: '+str(result['added'])+'. Реплики подтвердили: '+str(result['replicas']))

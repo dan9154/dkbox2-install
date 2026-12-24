@@ -221,6 +221,17 @@ def route_summary(ui,entry,hops,policies):
  ui.print('Перед подтверждением проверьте маршрут.')
 
 
+def stage_label(ui,node,index,total,choice,reason=None):
+ from warp_menu import MODES
+ role='Вход' if index==0 else 'Выход' if index==total-1 else 'Ступень '+str(index+1)
+ prefix=ui.console.node_label(node)+' · '+role+' · '
+ if reason is not None or not choice:return prefix+(reason or 'Нет данных о WARP')
+ state=STATUS_TRAFFIC[choice['traffic']]
+ if choice['traffic']!='off':
+  state+=' · '+('как у ноды' if choice['family']=='node' else MODES[choice['family']])
+ return prefix+state
+
+
 def stage_choice(ui,node,current):
  from warp_menu import TRAFFIC
  traffic=ui.select_items('☁ '+ui.console.node_label(node)+' · какой трафик?', [{'id':k,'label':v} for k,v in TRAFFIC.items()])
@@ -234,12 +245,11 @@ def stage_choice(ui,node,current):
 
 def creation_policies(ui,nodes):
  values={n:{'traffic':'off','family':'node'} for n in nodes}
- labels={'off':'WARP выключен','youtube':'YouTube через WARP','all':'весь разрешённый трафик через WARP'}
  while True:
   ui.title('☁ WARP по ступеням · '+' → '.join(n.upper() for n in nodes))
   ui.print('Выход через WARP завершает маршрут этого трафика. Остальное идёт дальше по каскаду. Независимые выходы IPv4/IPv6/AUTO должны быть подготовлены на выбранной ноде.')
   warn_duplicate_youtube(ui,nodes,values)
-  picked=ui.select_items('☁ Выход в интернет · '+' → '.join(n.upper() for n in nodes),[{'id':'stage:'+n,'label':ui.console.node_label(n)+' · '+labels[values[n]['traffic']]} for n in nodes]+[{'id':'done','label':'✅ Продолжить с этими настройками'}],
+  picked=ui.select_items('☁ Выход в интернет · '+' → '.join(n.upper() for n in nodes),[{'id':'stage:'+n,'label':stage_label(ui,n,i,len(nodes),values[n])} for i,n in enumerate(nodes)]+[{'id':'done','label':'▶ Продолжить с этими настройками'}],
    intro='Трафик выходит на первой выбранной для него ноде. Остальное идёт дальше. Для обычного каскада оставьте WARP выключенным.')
   if picked is None:return None
   if picked=='done':return values
@@ -424,7 +434,6 @@ def stages(ui,operation=None):
    if action!='edit':continue
    editing=True
   ui.title('☁ Настройки WARP · '+heading)
-  from warp_menu import TRAFFIC,MODES
   rows=data['stages']
   for row in rows:
    if row.get('next_node'):ui.print(row['node'].upper()+' → '+row['next_node'].upper()+': '+LINK_LABELS[row.get('via_warp','off')])
@@ -439,7 +448,7 @@ def stages(ui,operation=None):
   region_options=[]
   if mode in ('youtube','all'):
    region_options=[{'id':'geo-exit','label':'🌍 Регион выхода '+end['node'].upper()+' · '+region_label(end.get('region','auto'),default)}]
-  selected=ui.select_items('Какую ступень изменить?',[{'id':r['node'],'label':ui.console.node_label(r['node'])+' · '+(STATUS_TRAFFIC[r['choice']['traffic']]+' · '+('как у ноды' if r['choice']['family']=='node' else MODES[r['choice']['family']]) if r['available'] else r['reason'])} for r in rows]+region_options+[{'id':'reserve','label':'🛟 Резерв YouTube на следующую ступень: '+('включён' if active else 'выключен')},{'id':'local-reserve','label':'🛟 Резерв WARP на выходной ноде: '+('включён' if rows[-1].get('reserve') else 'выключен')}])
+  selected=ui.select_items('Какую ступень изменить?',[{'id':r['node'],'label':stage_label(ui,r['node'],i,len(rows),r['choice'] if r['available'] else None,None if r['available'] else r['reason'])} for i,r in enumerate(rows)]+region_options+[{'id':'reserve','label':'🛟 Резерв YouTube на следующую ступень: '+('включён' if active else 'выключен')},{'id':'local-reserve','label':'🛟 Резерв WARP на выходной ноде: '+('включён' if rows[-1].get('reserve') else 'выключен')}])
   if selected is None:editing=False;continue
   if selected=='geo-exit':
    if default=='RU':ui.print('Схема 7 сохраняет приоритет RU между нодами. Здесь выбирается регион только внутри выходной ноды.')
@@ -763,7 +772,7 @@ def configure(ui,nodes,local):
 
 def view(ui):
  while True:
-  ui.title('🔀 Каскады')
+  ui.title('🔀 Каскады',section='cascades_home')
   ui.menu('1. ➕ Создать один каскад вручную\n2. ⚙️ Выбрать и настроить каскад\n3. 📋 Изменения и удаление каскадов\n4. 🧭 Путь трафика, WARP и резервы\n5. 🔁 Добавить недостающие каскады для ноды\n6. ☁ Создать каскады WARP по схеме 1–7\n0. Назад · M. Главное меню')
   choice=ui.prompt()
   if choice=='0':return
@@ -803,7 +812,6 @@ def youtube(ui,identifier,node):
 
 def existing_stages(ui,entry,profile):
  """Edit the actual existing route; no user-selected exit or hidden writes."""
- from warp_menu import TRAFFIC,MODES
  data=ui.read_payload('warp-existing-resolve',{'entry':entry,'profile':profile})
  if not data:return
  nodes=[entry,data['exit']]
@@ -812,10 +820,10 @@ def existing_stages(ui,entry,profile):
  while True:
   ui.title('☁ WARP · '+' → '.join(ui.console.node_label(n) for n in nodes))
   ui.print('Только этот каскад. При выборе WARP на входе трафик выйдет через WARP '+ui.console.node_label(entry)+'. Остальные запросы идут дальше по правилам каскада.')
-  rows=[{'id':n,'label':ui.console.node_label(n)+' · '+TRAFFIC[values[n]['traffic']]+' · '+('как у ноды' if values[n]['family']=='node' else MODES[values[n]['family']])} for n in nodes]
+  rows=[{'id':n,'label':stage_label(ui,n,i,len(nodes),values[n])} for i,n in enumerate(nodes)]
   warn_duplicate_youtube(ui,nodes,values,reserve)
   rows.append({'id':'reserve','label':'🛟 Резерв YouTube '+nodes[0].upper()+' WARP → '+nodes[1].upper()+' WARP: '+('включён' if reserve else 'выключен')})
-  selected=ui.select_items('Настройки ступеней',rows+[{'id':'apply','label':'✅ Применить изменения'},{'id':'reset','label':'↩ Сбросить изменения'}],intro='Изменения вступят в силу только после применения и подтверждения.')
+  selected=ui.select_items('Настройки ступеней',rows+[{'id':'apply','label':'💾 Применить изменения'},{'id':'reset','label':'↩ Сбросить изменения'}],intro='Изменения вступят в силу только после применения и подтверждения.')
   if selected is None:return
   if selected=='reset':values={n:dict(v) for n,v in original.items()};reserve=False;continue
   if selected=='reserve':
@@ -837,7 +845,7 @@ def existing_stages(ui,entry,profile):
   if fresh['expected']!=data['expected'] or fresh['exit']!=data['exit']:
    ui.print('Каскад изменился. Откройте настройки заново.');return
   ui.print('Будут изменены только настройки этого каскада:')
-  for n in nodes:ui.print(ui.console.node_label(n)+': '+TRAFFIC[values[n]['traffic']]+'; '+('как у ноды' if values[n]['family']=='node' else MODES[values[n]['family']]))
+  for i,n in enumerate(nodes):ui.print(stage_label(ui,n,i,len(nodes),values[n]))
   ui.print('⚠ Для первого независимого изменения будет подготовлен отдельный межсерверный доступ и перезапущен Xray обеих нод. Активные соединения могут прерваться. Клиентские UUID и подписки сохраняются. После проверки подтвердите результат за 5 минут; иначе откат.')
   ui.rpc('warp-existing-adopt',{'entry':entry,'profile':profile,'exit':data['exit'],'expected':data['expected'],'choices':values,**({'reserve':True} if reserve else {})},mutation=True)
   return

@@ -315,10 +315,10 @@ def selection(tag):
     return parts[1] if len(parts)==2 else None
 
 
-def reload_rules(routing,current):
+def reload_rules(routing,current,*,existing=None):
     # Replacing a table resets Xray's manual balancer selections. Read them
     # before the change, then restore only cleared overrides, never newer ones.
-    balancers=[b['tag'] for b in routing.get('balancers',[])]
+    balancers=[b['tag'] for b in (routing.get('balancers',[]) if existing is None else existing)]
     with tempfile.TemporaryDirectory(dir=HEARTBEAT.parent) as tmp:
         folder=Path(tmp)
         route_assets(routing,folder)

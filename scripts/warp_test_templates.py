@@ -113,7 +113,7 @@ def enrollment(entry,exit,left,right,source,target,existing,*,pair=DEFAULT,regio
             continue
         if pair==DEFAULT and [exit,row['metadata']['mode']] in a.get('tests',[]):continue
         reason=None
-        extra=b.get('regional_extra_ready') and {'ipv4-only','ipv6-only'}<=set(b.get('installed',remote)) and bool(remote.intersection({'ipv4-only','ipv6-only'}))
+        extra=b.get('regional_extra_ready') and bool(remote.intersection(b.get('installed',remote),{'ipv4-only','ipv6-only'}))
         if number in (1,3,4,5,6,7) and not select(available):reason='нет исправного WARP на входе'
         elif number!=5 and not select(remote):reason='нет исправного WARP на выходе'
         elif number==7 and regional and 'regional_ready' in b and not remote.intersection(b['regional_ready']) and not extra:

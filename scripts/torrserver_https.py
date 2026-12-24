@@ -29,7 +29,7 @@ def render(node,port):
     # compatible format before using it, independent of include ordering.
     log=b'log_format dkbox_ts_source "$remote_addr $realip_remote_addr $proxy_protocol_addr $status";\n'
     return log+acme(node,redirect=True)+('''server {
-    listen 127.0.0.1:PORT ssl proxy_protocol;
+    listen 127.0.0.1:PORT ssl http2 proxy_protocol;
     server_name HOSTNAME;
     ssl_certificate CERT/fullchain.pem;
     ssl_certificate_key CERT/privkey.pem;

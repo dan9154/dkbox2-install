@@ -244,6 +244,24 @@ def view(ui):
                 continue
             selected=ui.select_items('Переносы с этой ноды',[{'id':r[0],'label':json.loads(r[1])['previous']['primary'].upper()+' → '+json.loads(r[1])['target'].upper()+' · '+{'created':'подготовка','freezing':'проверка и блокировка','deciding':'запись решения','decided':'решение записано','activating':'активация','complete':'завершён','aborting':'отмена'}.get(r[2],'требуется проверка')} for r in rows])
             if selected:
-                action=ui.prompt('1 — продолжить; 2 — отменить до решения; 0 — назад: ')
-                if action in ('1','2'):
-                    result=run(c,ident=selected,cancel=action=='2');print('Отменён' if result['phase']=='aborted' else 'Перенос подтверждён')
+                phase=next(r[2] for r in rows if r[0]==selected)
+                # A decision reply may have been lost. The same operation must
+                # finish forward. A complete row may still need final acknowledgements.
+                if phase in ('deciding','decided','activating','complete'):
+                    print('Отмена недоступна. Решение могло быть записано.' if phase=='deciding'
+                          else 'Роль передана. Можно повторить завершение на нодах.' if phase=='complete'
+                          else 'Решение записано. Доступно только продолжение переноса.')
+                    if not ui.confirm_operation('Проверить и завершить перенос'):continue
+                    cancel=False
+                elif phase=='aborting':
+                    if not ui.confirm_operation('Завершить начатую отмену переноса'):continue
+                    cancel=True
+                elif phase in ('created','freezing'):
+                    action=ui.prompt('1 — продолжить; 2 — отменить до решения; 0 — назад: ')
+                    if action not in ('1','2'):continue
+                    cancel=action=='2'
+                else:
+                    print('Этап переноса не распознан. Проверьте журнал.')
+                    continue
+                result=run(c,ident=selected,cancel=cancel)
+                print('Перенос отменён' if result['phase']=='aborted' else 'Перенос подтверждён')

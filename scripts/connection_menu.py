@@ -7,7 +7,7 @@ def technical(ui,node=None):
         data=ui.read_payload('xray-settings',node=node)
         if data is None:return
         kind=choose(ui,'🔧 Техническая диагностика Xray',
-            [('inbounds','Внутренние входы'),('outbounds','Выходы'),('balancers','AUTO-группы'),('dns','DNS ядра')],
+            [('inbounds','Внутренние входы'),('outbounds','Выходы'),('balancers','AUTO-группы'),('dns','DNS серверного Xray')],
             intro='Выберите объект. Полная конфигурация не выводится.')
         if kind is None:return
         rows=data[kind]
@@ -68,7 +68,7 @@ def card_actions(kind, separate=False):
     if separate:
         return [('trace','🔎 Проверить путь до сайта'),('users','👥 Пользователи'),('details','🔧 Технические сведения')]
     actions=[('warp','🧭 Схема трафика и WARP по ступеням' if kind=='cascade' else '☁ Настройки WARP'),
-             ('reserve','🛟 Резервирование'),('routes','🧭 Маршрутизация'),
+             ('reserve','🛟 Резервы YouTube и сайтов'),('routes','🧭 Маршрутизация'),
              ('users','👥 Пользователи')]
     if kind=='cascade':actions.append(('add-users','➕ Добавить пользователей'))
     return actions+[('check','🩺 Проверить подключение'),('details','🔧 Технические сведения')]
@@ -78,11 +78,11 @@ def reserve_menu(ui,identifier,node,heading):
     import warp_priority
     while True:
         picked=choose(ui,'🛟 Резервирование · '+heading,[
-            ('video','▶ YouTube · порядок нод и текущий выход'),
+            ('video','▶ YouTube · выход и резервы'),
             ('ordered','🛟 Сайты, сервисы и весь трафик · порядок выходов'),
             ('site','🌐 Сайт или категория · правило с WARP AUTO'),
             ('all','☁ Весь разрешённый трафик · режим WARP')],
-            intro='Порядок выходов переключает ноды. WARP AUTO переключает IPv4 и IPv6 на входной ноде. Только для выбранного подключения.')
+            intro='Только этот профиль. Пункты 1–2 меняют порядок нод. Пункты 3–4 используют IPv4 и IPv6 одной ноды.')
         if not picked:return
         if picked=='video':
             warp_priority.menu(ui,node,profile=identifier)

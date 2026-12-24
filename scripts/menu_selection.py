@@ -69,7 +69,8 @@ def select(ui, heading, items, multiple=False, selected=(), actions=None, intro=
         if multiple and selected:choices.append(('clear',None,'➖ Снять весь выбор'))
         if continuous:
             answer=console.cursor(heading,[(str(i),v) for i,(_,_,v) in enumerate(choices,1)],
-                                  initial=previous,search=local_search)
+                                  initial=previous,search=local_search,
+                                  done=str(len(visible)+1) if multiple else None)
             console.entered()
             if answer=='M':raise ui.MainMenu()
             previous=answer

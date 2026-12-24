@@ -142,7 +142,7 @@ def regional_probe(port, *, ephemeral=False, remote=False, address=None):
         result['page_kbps']=data['page_kbps']
     if reason=='login_required' and data.get('bot_check'):
         result['bot_check']=True
-    if data.get('rejection') and code in (403,429):
+    if data.get('rejection') and (code in (403,429) or reason=='redirect'):
         result['rejection']=data['rejection']
     return result
 
@@ -211,6 +211,18 @@ def page_rate(metrics):
     return None
 
 
+def challenge_redirect(target):
+    # Classify only the first response. Do not follow, store or echo its URL.
+    from urllib.parse import urlsplit
+    try:
+        dest=urlsplit(target)
+        return (dest.scheme=='https' and dest.username is None and dest.port in (None,443)
+                and dest.hostname in ('www.google.com','google.com','sorry.google.com','www.youtube.com')
+                and (dest.path=='/sorry' or dest.path.startswith('/sorry/')))
+    except ValueError:
+        return False
+
+
 def diagnose(port, video, *, remote=False, address=None):
     import re, subprocess as sp
     if video not in ('aqz-KE-bpKQ', 'jNQXAC9IVRw'):
@@ -234,16 +246,20 @@ def diagnose(port, video, *, remote=False, address=None):
         # Reuse the existing capped GET. No extra URL, requests or data budget.
         get=base.copy()
         idx=get.index('-w')+1
-        get[idx]+=' %{size_download} %{time_starttransfer} %{time_total}'
+        get[idx]+=' %{size_download} %{time_starttransfer} %{time_total} %{redirect_url}'
         p=sp.run(get+['https://www.youtube.com/watch?v='+video+'&hl=en'],capture_output=True,timeout=limit+2)
         page,_,trailer=p.stdout.decode(errors='replace').rpartition('\n')
         code,_,metrics=trailer.partition(' ')
         report.update(http=int(code),ms=round(1000*(time.monotonic()-start)))
         if p.returncode:
             report['failure']='page_timeout' if p.returncode==28 else 'page_transfer_failed'
+        fields=metrics.split(maxsplit=3)
         if code!='200' or p.returncode:
+            if (not p.returncode and code in ('301','302','303','307','308')
+                    and len(fields)==4 and challenge_redirect(fields[3])):
+                report['rejection']='automated_queries'
             return report
-        rate=page_rate(metrics.split())
+        rate=page_rate(fields[:3])
         if rate:report['page_kbps']=rate
         gl=re.search(r'"GL"\s*:\s*"([A-Z]{2})"',page)
         play=re.search(r'"playabilityStatus":\{"status":"([A-Z_]{1,32})"',page)

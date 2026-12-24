@@ -52,6 +52,21 @@ def probe(profile, expected_ipv4, core='/usr/local/lib/dkbox-xray/xray', assets=
 
 
 def probe_config(original, expected_ipv4, core='/usr/local/lib/dkbox-xray/xray', assets='/var/lib/dkbox2/geo/current'):
+    # A tunnel can reset the first TLS handshake just after both cores start.
+    # Retry the complete probe once, with a new client and the same target.
+    started=time.monotonic()
+    try:
+        return _probe_once(original, expected_ipv4, core, assets)
+    except subprocess.CalledProcessError as error:
+        if (error.returncode!=35 or not error.cmd or error.cmd[0]!='curl'
+                or time.monotonic()-started>8):
+            raise
+    time.sleep(3)
+    result=_probe_once(original, expected_ipv4, core, assets)
+    return {**result, 'attempts':2, 'seconds':round(time.monotonic()-started,3)}
+
+
+def _probe_once(original, expected_ipv4, core, assets):
     expected=str(ipaddress.IPv4Address(expected_ipv4))
     config=copy.deepcopy(original)
     with socket.socket() as sock:

@@ -157,6 +157,8 @@ def address_checks(config,rows,checks,prior,now,*,budget=2):
                 record['retry_'+family]=retry
                 continue
             ttl=45 if key in pending and playable(last) else 180
+            if last.get('reason')=='redirect' and last.get('rejection')=='automated_queries':
+                ttl=probe_delay(last,True,False)
             if not last or now-last['checked_at']>=ttl:
                 due.append((record.get('attempt_'+family,last.get('checked_at',0)),key,family))
     if not due or budget<=0:return matrix
@@ -193,10 +195,14 @@ def address_checks(config,rows,checks,prior,now,*,budget=2):
         for family in ('v4','v6'):
             origin=source(key,family)
             sample=record.get(family,{})
-            if (origin and prior.get(key,{}).get('egress',{}).get(family)==origin[1]
-                    and (sample.get('http_code')==429 or
-                    (sample.get('http_code')==403 and sample.get('rejection')=='automated_queries'))
-                    and 0<=now-sample['checked_at']<180):
+            if not origin or prior.get(key,{}).get('egress',{}).get(family)!=origin[1]:continue
+            rejection=sample.get('rejection')=='automated_queries'
+            delay=0
+            if sample.get('http_code')==429 or (sample.get('http_code')==403 and rejection):
+                delay=180
+            elif sample.get('reason')=='redirect' and rejection:
+                delay=probe_delay(sample,True,False)
+            if delay and 0<=now-sample['checked_at']<delay:
                 suppressed.add(origin)
     tasks=[]
     scheduled=set()
@@ -424,7 +430,8 @@ def video_choice(row,previous,value,target,checks,paths,now):
     from warp_reserve_health import local_sample
     import warp_region_pool as pool
     if (not row.get('video_check') or row.get('priority') or 'automatic' in value
-            or value.get('status') in ('rate_limit','waiting','both_unhealthy')):
+            or value.get('status') in ('rate_limit','waiting')
+            or value.get('status')=='both_unhealthy' and not row.get('entry_search')):
         return value,target
     primary=str(row['port'])
     fallback=row['fallback_key']
@@ -440,9 +447,43 @@ def video_choice(row,previous,value,target,checks,paths,now):
     for key in routes:
         probe=local_sample(checks,key,now)
         if not warp_health.fresh_api(probe,now) or not playable(probe):continue
-        if key not in (primary,fallback) and (
-                probe.get('successes',0)<2 or not pool.current_sample(int(key),probe)):continue
-        probes[key]=evidence(probe,paths.get(key,{}),now)
+        observed=evidence(probe,paths.get(key,{}),now)
+        if key not in (primary,fallback):
+            if key=='19660':
+                if not row.get('entry_search') or not ipv6_ru(key,observed):continue
+            elif probe.get('successes',0)<2 or not pool.current_sample(int(key),probe):continue
+        probes[key]=observed
+    # A cascade has a remote peer instead of a second local SOCKS port.
+    # Respect the peer-first policy of scheme 7. On enrolled entry-first
+    # profiles, prefer a confirmed RU spare over a foreign-region peer.
+    entry=row.get('region')=='entry'
+    peer=probes.get(fallback)
+    if row.get('entry_search') and (not peer or entry and peer['modes']['name']!='RU'):
+        base=probes.get(primary) or peer
+        def eligible(k):
+            s=probes[k]
+            if k in (primary,fallback) or s['modes']['name']!='RU':return False
+            if entry and peer and (not s['failures']<=peer['failures'] or
+                                   not peer['modes'].keys()<=s['modes'].keys()):return False
+            if base and (not s['failures']<=base['failures'] or
+                         not base['modes'].keys()<=s['modes'].keys()):return False
+            if s['region']=='RU':return True
+            # A redirect and a login challenge both fail literal IPv4.
+            # Only break that tie by name, never replace playable IPv4.
+            return (s['failures']=={'v4'} and s['modes'].get('v6','RU')=='RU'
+                    and paths.get(k,{}).get('v4',{}).get('reason') in ('login_required','redirect'))
+        backups=[k for k in probes if eligible(k)]
+        if backups:
+            best=min(backups,key=lambda k:(probes[k]['failed'],k!=active,quality_rank(row,k),k))
+            chosen=probes[best]
+            if (not base or base['modes']['name']!='RU' or chosen['failed']<base['failed']
+                    or best==active and chosen['failed']==base['failed']):
+                value.update(status='regional',forced=False,count=0,selected_port=int(best),
+                             selected_region=chosen['region'],modes=chosen['modes'],
+                             ready_ru=sum(s['region']=='RU' for s in probes.values()),
+                             quality=quality_summary(row,best))
+                return value,routes[best]
+        if value.get('status')=='both_unhealthy':return value,target
     # Keep manual overrides and emergency domain failover authoritative.
     if active not in probes:
         if normal in probes:
@@ -788,10 +829,170 @@ def open_remote(profile,*,universal=False):
         raise ValueError('Не удалось открыть резервы. Проверьте версии меню на нодах.')
 
 
+def exit_name(key, node):
+    peer=node_name(key)
+    return (node if peer==HERE else peer).upper()
+
+
+def exit_blocks(sequence):
+    """Collapse adjacent AUTO + IPv6 only. Preserve custom and IPv6-first orders."""
+    blocks=[]
+    for key in order(sequence):
+        if blocks and blocks[-1]==[node_name(key)] and key.endswith('@6'):
+            blocks[-1].append(key)
+        else:
+            blocks.append([key])
+    return blocks
+
+
+def block_title(block, node):
+    mode='AUTO + резерв IPv6' if len(block)==2 else 'только IPv6' if block[0].endswith('@6') else 'AUTO'
+    return exit_name(block[0],node)+' · '+mode
+
+
+def priority_lines(sequence,node,active=None):
+    if not sequence:return ['По правилам подключения']
+    return [('▶ ' if active in block else '· ')+block_title(block,node)
+            for block in exit_blocks(sequence)]
+
+
+def exit_summary(current,node):
+    seq=current.get('sequence',[])
+    active=current.get('active')
+    if not seq:return ['Отдельный порядок для YouTube не задан.']
+    if active not in seq:
+        return ['⛔ Все выходы недоступны' if current.get('status')=='unavailable'
+                else '⚠ Нет свежего подтверждения выхода']
+    mode='IPv6' if active.endswith('@6') else 'AUTO'
+    return ['Выбран WARP '+exit_name(active,node)+' · '+mode,
+            'Регион YouTube · '+(current.get('region') or 'не подтверждён')]
+
+
+def priority_details(ui,current,node):
+    from report_cards import text
+    lines=exit_summary(current,node)
+    modes=current.get('modes') or {}
+    for key,label in (('name','По имени'),('v4','По IPv4'),('v6','По IPv6')):
+        result=modes.get(key)
+        value={'failed':'проверка не прошла','?':'регион неизвестен',None:'нет свежей проверки',
+               'login':'YouTube требует входа','comments':'нет ответа с комментариями',
+               '403':'доступ запрещён (403)','429':'слишком много запросов (429)'}.get(result,result)
+        lines.append(label+' · '+str(value))
+    quality=current.get('quality') or {}
+    if current.get('active') and quality:
+        lines.append(f"За 30 мин · успешно {quality['ok']} из {quality['total']} проверок")
+        if quality.get('median_ms'):
+            lines.append(f"Страница и комментарии · медиана {quality['median_ms']} мс")
+        if quality.get('median_kbps'):
+            lines.append(f"Загрузка страницы · {quality['median_kbps']/1000:.2f} Мбит/с "
+                         f"по {quality['speed_samples']} замерам")
+        if quality.get('challenged'):
+            labels={'name':'по имени','v4':'IPv4','v6':'IPv6'}
+            lines.append('Повторный запрос входа · '+', '.join(labels[m] for m in quality['challenged'] if m in labels))
+    lines+=['','Это проверки плеера и комментариев с ноды. На устройстве результат может отличаться.',
+            'Исправный выход с регионом RU сохраняется. При смене важны доступность, регион RU, надёжность и время ответа.',
+            'При равных условиях важен порядок списка. Перейти с другого региона на RU можно после двух новых проверок.',
+            'Резерв IPv6 работает только для YouTube на порту 443 при подтверждённом регионе RU.',
+            'Если все выходы откажут, остановится только YouTube.']
+    text(ui,'▶ YouTube · как выбирается выход',lines)
+
+
+def move_block(sequence,source,destination):
+    blocks=exit_blocks(sequence)
+    block=blocks.pop(source)
+    blocks.insert(destination,block)
+    return [key for group in blocks for key in group]
+
+
+def priority_editor(ui,node,names,profile,info):
+    import route_menu
+    from cluster_fence import access
+    old=info['policies'].get(profile,{}).get('sequence',[])
+    sequence=old[:]
+    while True:
+        blocks=exit_blocks(sequence)
+        changed=sequence!=old
+        heading='После сохранения' if changed else 'Приоритет сверху вниз'
+        lines=[info['profiles'][profile],heading,*priority_lines(sequence,node)]
+        actions={}
+        if changed:actions['review']='💾 Проверить и применить' if sequence else 'Проверить отключение резервов'
+        if len(blocks)>1:actions['move']='↕ Изменить приоритет ноды'
+        available={p:exit_name(p,node)+(' · входная нода' if p==HERE else '')
+                   for p in [HERE,*[name for name in names if name!=node]]
+                   if p not in sequence and p+'@6' not in sequence}
+        if available and len(set(map(node_name,sequence)))<MAX_NODES:
+            actions['add']='➕ Добавить ноду' if sequence else '➕ Выбрать первый выход'
+        if sequence:
+            actions['mode']='⚙ AUTO и резерв IPv6 для ноды'
+            if with_ipv6(sequence)!=sequence:
+                actions['v6']='Добавить IPv6 ко всем выходам AUTO'
+            actions['remove']='➖ Убрать выход'
+            actions['clear']='Отключить отдельный порядок YouTube'
+        if changed:actions['reset']='↩ Отменить правки'
+        selected=route_menu.choose(ui,'▶ YouTube · настройка',actions,intro='\n'.join(lines))
+        if not selected:return 'back'
+        if selected=='reset':sequence=old[:]
+        elif selected=='clear':sequence=[]
+        elif selected=='v6':sequence=with_ipv6(sequence)
+        elif selected in ('move','remove','mode','add'):
+            if selected=='add':
+                peer=route_menu.choose(ui,'На какой ноде использовать WARP?',available)
+                if peer is None:continue
+                idx=len(blocks)
+            else:
+                options={str(i):block_title(b,node) for i,b in enumerate(blocks)}
+                choice=route_menu.choose(ui,'Выберите выход',options)
+                if choice is None:continue
+                idx=int(choice)
+                peer=node_name(blocks[idx][0])
+                if selected=='remove':
+                    blocks.pop(idx)
+                    sequence=[key for b in blocks for key in b]
+                    continue
+                if selected=='move':
+                    dest=route_menu.choose(ui,'На какое место поставить '+exit_name(peer,node)+'?',
+                                           {k:'Место '+str(int(k)+1)+' · сейчас '+v for k,v in options.items() if k!=choice},
+                                           intro='AUTO и его соседний резерв IPv6 перемещаются вместе.')
+                    if dest is not None:sequence=move_block(sequence,idx,int(dest))
+                    continue
+            available_keys={peer,peer+'@6'}-set(sequence)
+            if selected=='mode':available_keys.update(blocks[idx])
+            modes={'pair':([peer,peer+'@6'],'AUTO + отдельный резерв IPv6'),
+                   'auto':([peer],'AUTO'), 'v6':([peer+'@6'],'Только IPv6')}
+            choices={k:label for k,(keys,label) in modes.items() if set(keys)<=available_keys}
+            hint='AUTO выбирает рабочий выход. Для отдельного IPv6 нужен регион RU у YouTube.'
+            if peer!=HERE and 'channels' in info and not {peer,peer+'@6'}.intersection(info['channels']):
+                choices.pop('pair',None)
+                hint='Пока нет каналов. Сначала сохраните AUTO, затем можно добавить резерв IPv6.'
+            mode=route_menu.choose(ui,'WARP · '+exit_name(peer,node),choices,intro=hint)
+            if mode is None:continue
+            blocks[idx:idx+1]=[modes[mode][0]]
+            sequence=order([key for b in blocks for key in b])
+        elif selected=='review' and changed:
+            missing=[p for p in sequence if p not in LOCAL_CHOICES and p not in info.get('channels',sequence)]
+            double=[exit_name(p,node) for p in missing if p+'@6' in missing]
+            if double:
+                ui.print('На '+', '.join(double)+' нет обоих каналов. Сначала сохраните AUTO, затем добавьте IPv6.')
+                ui.prompt('Enter — к настройке: ')
+                continue
+            def confirm(todo):
+                servers=', '.join(n.upper() for n in [*map(node_name,todo),node])
+                ui.print(info['profiles'][profile])
+                ui.print('Только YouTube · для всех пользователей этого подключения')
+                ui.print('Сейчас\n'+'\n'.join(priority_lines(old,node)))
+                ui.print('После сохранения\n'+'\n'.join(priority_lines(sequence,node)))
+                if not sequence:ui.print('Вернутся прежние правила. Общие каналы сохранятся.')
+                return ui.yes_no('Перезапустить Xray на '+servers+'? Активные соединения прервутся.',default=False)
+            result=coordinate(node,profile,sequence,info,confirm,write_guard=lambda:access(coordinator=True))
+            ui.print({'applied':'Готово. Выход выберет монитор после проверки YouTube.',
+                      'cancelled':'Отменено.','unchanged':'Ничего не изменилось.'}[result])
+            ui.prompt('Enter — назад: ')
+            return result
+
+
 def menu(ui,node=None,profile=None):
     import chain_management as chain
     import route_menu,relay_management
-    from cluster_fence import access
     role=(ui.routing_role() if hasattr(ui,'routing_role') else
           json.loads(relay_management.ROLE.read_bytes()))
     if role.get('role')!='primary':
@@ -813,88 +1014,30 @@ def menu(ui,node=None,profile=None):
         ui.prompt('Enter — назад: ')
         return
     if not profile:return
-    current=info['policies'].get(profile,{})
-    sequence=current.get('sequence',[])[:]
-    labels={HERE:node.upper(),**{n:n.upper() for n in names if n!=node}}
-    labels.update({n+'@6':label+' · только YouTube по IPv6' for n,label in list(labels.items())})
-    def path(seq):
-        return '   '.join(str(i)+'. '+labels.get(n,n.upper()) for i,n in enumerate(seq,1)) or 'По правилам подключения'
     while True:
-        active=current.get('active')
-        text=[info['profiles'][profile],'Вход · '+node.upper(),'Порядок выходов WARP',path(current.get('sequence',[]))]
-        if active:
-            text.append('По проверке · WARP '+labels.get(active,active))
-            quality=current.get('quality') or {}
-            if quality:
-                text.append(f"За последние 30 мин · успешно {quality['ok']} из {quality['total']} последних проверок")
-                if quality.get('median_ms') is not None:
-                    text.append(f"Страница и комментарии · медиана {quality['median_ms']} мс")
-                if quality.get('median_kbps'):
-                    text.append(f"Загрузка страницы · {quality['median_kbps']/1000:.2f} Мбит/с "
-                                f"по {quality['speed_samples']} замерам")
-                if quality.get('challenged'):
-                    names={'name':'по имени','v4':'IPv4','v6':'IPv6'}
-                    text.append('Повторный запрос входа · '+', '.join(names[m] for m in quality['challenged'] if m in names))
-            modes=current.get('modes') or {}
-            if modes:
-                for key,label in (('name','По имени'),('v4','По IPv4'),('v6','По IPv6')):
-                    result=modes.get(key)
-                    value={'failed':'проверка не прошла','?':'регион неизвестен',None:'нет свежей проверки',
-                           'login':'YouTube требует входа','comments':'нет ответа с комментариями',
-                           '403':'доступ запрещён (403)','429':'слишком много запросов (429)'}.get(result,result)
-                    text.append(label+' · '+value)
-                if len(set(modes.values()))>1:text.append('⚠ Результаты проверок различаются.')
-            else:text.append('Регион · '+str(current.get('region') or '—'))
-        elif current:text.append('Все выходы недоступны' if current.get('status')=='unavailable' else 'Нет свежей проверки')
-        if active and modes.get('v4')=='login' and modes.get('name')==modes.get('v6')=='RU':
-            text.append('Регион RU работает по имени и IPv6. По IPv4 по-прежнему нужен вход.')
-        if any(n.endswith('@6') for n in sequence):
-            text+=['Отдельный резерв IPv6 · только YouTube на порту 443.',
-                   'Нужны имя сайта, IPv6 и регион RU. Без успешной проверки канал не выбирается.']
-        if sequence!=current.get('sequence',[]):text.extend(['После сохранения',path(sequence)])
-        text+=['Проверяем плеер и комментарии с ноды. Адреса у клиента могут отличаться.',
-               'Сначала выходы без сбоев, среди них предпочтителен регион RU.',
-               'Рабочий выход RU сохраняется. При замене учитываем надёжность и время ответа.',
-               'При равных условиях выбираем первый по списку.',
-               'С другого региона переходим на RU после двух новых проверок.',
-               'При полном отказе остановится только YouTube.']
-        choices={'add':'➕ Выбрать следующий выход','undo':'↩ Убрать последний выход',
-                 'clear':'Очистить список','review':'Проверить и применить' if sequence else 'Проверить отключение резервов'}
-        if with_ipv6(sequence)!=sequence:
-            choices={'v6':'Добавить резерв IPv6 сразу после каждой ноды',**choices}
-        if len(sequence)>1:choices={'first':'⬆ Поставить выход первым',**choices}
-        selected=ui.select_items('▶ YouTube · порядок выходов',
-                                 [dict(id=k,label=v) for k,v in choices.items()],intro='\n'.join(text))
-        if not selected:return
-        if selected=='v6':sequence=with_ipv6(sequence)
-        elif selected=='first':
-            top=route_menu.choose(ui,'Какой выход проверять первым?',{n:labels[n] for n in sequence if n in labels})
-            if top in sequence:sequence.remove(top);sequence.insert(0,top)
-        elif selected=='clear':sequence=[]
-        elif selected=='undo':
-            if sequence:sequence.pop()
-        elif selected=='add':
-            options={p:('На входе · ' if p in LOCAL_CHOICES else 'Через '+node.upper()+' · ')+'WARP '+label
-                     for p,label in labels.items() if p not in sequence
-                     and len(set(map(node_name,[*sequence,p])))<=MAX_NODES}
-            if not options:
-                ui.print('Нет свободных выходов.');continue
-            peer=route_menu.choose(ui,'Выберите выход № '+str(len(sequence)+1),options)
-            if peer:sequence.append(peer)
-        elif selected=='review':
-            def confirm(todo):
-                todo=[node_name(p) for p in todo]
-                ui.print('Только YouTube · '+path(sequence))
-                if not sequence:ui.print('Вернутся прежние правила. Общие каналы сохранятся.')
-                ui.print('⚠ Перезапуск Xray и обрыв активных сеансов · '+', '.join(n.upper() for n in [*todo,node]))
-                return ui.yes_no('Перезапустить Xray на '+', '.join(n.upper() for n in [*todo,node])+
-                                 '? Активные соединения прервутся.',default=False)
-            result=coordinate(node,profile,sequence,info,confirm,
-                              write_guard=lambda:access(coordinator=True))
-            ui.print({'applied':'Готово. Выход выберет монитор после проверки YouTube.',
-                      'cancelled':'Отменено.','unchanged':'Ничего не изменилось.'}[result])
-            ui.prompt('Enter — назад: ')
-            return
+        current=info['policies'].get(profile,{})
+        sequence=current.get('sequence',[])
+        lines=[info['profiles'][profile]]
+        if sequence:
+            lines+=['При равном качестве · сверху вниз',*priority_lines(sequence,node,current.get('active'))]
+        lines+=exit_summary(current,node)
+        choices={'edit':'⚙ Изменить выходы' if sequence else '➕ Настроить выходы YouTube',
+                 'refresh':'🔄 Обновить сведения','details':'🔎 Проверки и выбор выхода'}
+        if sequence:choices['names']='⚡ Оптимизация YouTube'
+        action=route_menu.choose(ui,'▶ YouTube · вход '+node.upper(),choices,intro='\n'.join(lines))
+        if not action:return
+        if action=='names':
+            import warp_names
+            warp_names.menu(ui,node,profile)
+            continue
+        if action=='details':
+            priority_details(ui,current,node)
+            continue
+        if action=='edit':
+            if priority_editor(ui,node,names,profile,info) in ('back','cancelled'):continue
+        info=waiting_call(lambda:chain.entry_call(node,{'action':'video-list'}),'Обновляю выходы · '+node.upper())
+        if info.get('node')!=node or profile not in info['profiles']:
+            raise ValueError('Подключение изменилось. Откройте его заново.')
 
 
 if __name__=='__main__':

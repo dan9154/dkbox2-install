@@ -240,8 +240,7 @@ def entry(request):
         for tag, item in read(config).items():
             if tag.startswith(prefix(profile)):
                 current = state.get('groups', {}).get(tag, {})
-                if current.get('applied'):
-                    item.update(active=current.get('active'), status=current.get('status'))
+                attach_status(item, current)
                 items.append(item)
         return dict(ok=True, node=node['node'], revision=revision, channels=sorted(existing),
                     profile=profile, title=names[profile][0], items=items)
@@ -437,6 +436,22 @@ def monitor(config, raw, state, old):
                                              active=value.get('active'),applied=value['applied']))
             state['transitions'] = state['transitions'][-96:]
 
+def attach_status(item, current):
+    if not current.get('applied'):
+        return
+    if current.get('status') == 'unavailable':
+        item.update(status='unavailable', ready=0)
+        return
+    for key, via, target in paths(item):
+        if current.get('active') != key or current.get('route') != target:
+            continue
+        item.update(active=key, status='primary' if key == item['order'][0] else 'reserve',
+                    ready=current.get('ready'), pending=bool(current.get('pending')))
+        if via in ('ipv4-only', 'ipv6-only'):
+            item['family'] = 'IPv4' if via == 'ipv4-only' else 'IPv6'
+        return
+
+
 def label(key, entry):
     peer, mode = split(key)
     return (entry if peer == LOCAL else peer).upper() + ' · ' + MODES[mode]
@@ -453,6 +468,37 @@ def describe(match):
             first = title + first[len(prefix_text):]
             break
     return first + (' и ещё '+str(len(values)-1) if len(values)>1 else '')
+
+
+def selected(item, name):
+    key = item.get('active')
+    if key in item['order']:
+        n = item['order'].index(key)
+        role = 'Резерв '+str(n) if n else 'Основной'
+        family = ' · '+item['family'] if item.get('family') in ('IPv4','IPv6') else ''
+        return role+' · '+label(key, name)+family
+    if item.get('status') == 'unavailable':
+        return 'Нет выхода · трафик по правилу остановлен'
+    return 'Нет свежего подтверждения от Xray'
+
+
+def details(info, item):
+    name = info['node']
+    lines = [info['title'], describe(item['match']), 'По последней проверке',
+             selected(item, name)]
+    if item.get('pending'):
+        lines.append('Для возврата нужна ещё одна успешная проверка.')
+    if item.get('ready') is not None:
+        lines.append(f"Доступно выходов · {item['ready']} из {len(item['order'])}")
+    lines.append('Проверяем интернет'+(' и HTTPS · '+item['host'] if item['host'] else ''))
+    for i, key in enumerate(item['order']):
+        lines.append(('Основной' if not i else 'Резерв '+str(i))+' · '+label(key, name))
+    if len(item['order']) == 1:
+        lines.append('Резерв не задан.')
+    else:
+        lines.append('При отказе выбираем первый доступный сверху. Возврат после двух отдельных успешных проверок.')
+    lines.append('Если выхода нет, трафик по этому правилу остановится.')
+    return '\n'.join(lines)
 
 
 def pick_item(ui, title, labels, intro=None):
@@ -508,9 +554,8 @@ def edit(ui, info, values, old=None):
             lines.extend(v.removeprefix('domain:') for v in match['domain' if 'domain' in match else 'ip'])
         lines.append('Проверка · '+('HTTPS · '+host if host else 'доступ в интернет'))
         if old:
-            active = old.get('active')
-            lines.append('Сейчас · '+(label(active, name) if active else
-                         'все выходы недоступны' if old.get('status') == 'unavailable' else 'нет свежих данных'))
+            lines.append('До изменений · '+selected(old, name))
+        lines.append('Новый порядок' if old else 'Порядок выходов')
         lines += [('Основной · ' if i == 0 else 'Резерв '+str(i)+' · ')+label(k, name)
                   for i,k in enumerate(seq)]
         lines += ['Используется один выход за раз. Возврат после двух успешных проверок.',
@@ -602,24 +647,37 @@ def menu(ui, node, profile):
             raise ValueError('Откройте нужную ноду через общее меню')
         return video.open_remote(profile, universal=True)
     name = node or role['node']
+    viewing = None
     while True:
         info = waiting_call(lambda:chain.entry_call(name,dict(action='reserve-list',profile=profile)),
                             'Проверяю резервы · '+name.upper())
         if info['node'] != name or info['profile'] != profile:
             raise ValueError('Профиль изменился. Откройте карточку заново')
         items = {x['tag']: x for x in info['items']}
-        choices = {'new':'➕ Сайт, сервис, категория или IP'}
-        if not any(not i['match'] for i in items.values()):
-            choices['all'] = '➕ Весь разрешённый трафик'
-        for tag,item in items.items():
-            state = label(item['active'],name) if item.get('active') else (
-                'нет выхода' if item.get('status') == 'unavailable' else 'ожидает проверки')
-            choices[tag] = describe(item['match'])+' → '+state
-        choice = pick_item(ui,'🛟 Выходы и резервы · '+name.upper(), choices,
-                        intro=info['title']+'\nВыберите готовое правило для изменения или удаления. '
-                              'Отдельные правила важнее общего. Для YouTube есть собственная проверка.')
-        if not choice:
-            return
+        if viewing in items:
+            action = pick_item(ui, '🛟 Резерв · '+name.upper(),
+                               {'refresh':'🔄 Обновить сведения',
+                                'edit':'⚙ Изменить или удалить правило'}, intro=details(info,items[viewing]))
+            if action == 'refresh':
+                continue
+            choice, viewing = viewing, None
+            if action != 'edit':
+                continue
+        else:
+            viewing = None
+            choices = {'new':'➕ Сайт, сервис, категория или IP'}
+            if not any(not i['match'] for i in items.values()):
+                choices['all'] = '➕ Весь разрешённый трафик'
+            for tag,item in items.items():
+                choices[tag] = describe(item['match'])+' → '+selected(item,name)
+            choice = pick_item(ui,'🛟 Выходы и резервы · '+name.upper(), choices,
+                               intro=info['title']+'\nОткройте правило, чтобы увидеть выход и порядок резервов. '
+                                     'Отдельные правила важнее общего. Для YouTube есть собственная проверка.')
+            if not choice:
+                return
+            if choice in items:
+                viewing = choice
+                continue
         try:
             if choice in items:
                 item = items[choice]

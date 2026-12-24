@@ -90,7 +90,7 @@ def choose(ui,heading,rows,intro='',footer=(),page_size=6):
 
 
 def add(ui,rows,selected):
-    home=[('__home__','✅ К назначениям')]
+    home=[('__home__','↩ К назначениям')]
     while True:
         directions=list(dict.fromkeys(r['direction'] for r in rows))
         direction=choose(ui,'➕ Добавить · направление',[(d,d+' · '+str(sum(r['id'] not in selected for r in rows if r['direction']==d))+' доступно') for d in directions],footer=home)
@@ -124,7 +124,7 @@ def edit(ui,name,profiles,original):
         summary.append('Добавить: '+str(len(added))+' · убрать: '+str(len(removed)))
         summary.append('Изменения ещё не сохранены.' if added or removed else 'Сохранённых назначений не меняли.')
         action=choose(ui,'🔀 Подключения · '+name,[('add','➕ Добавить подключения'),
-            ('remove','➖ Просмотреть или убрать выбранные'),('save','✅ Проверить и сохранить'),
+            ('remove','➖ Просмотреть или убрать выбранные'),('save','💾 Проверить и сохранить'),
             ('reset','↩ Сбросить изменения')],intro='\n'.join(summary))
         if action is None:
             if not added and not removed:return None

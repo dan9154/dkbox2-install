@@ -21,3 +21,22 @@ def candidate(config):
     rule = {'matches': 'qname $lampac_origins', 'exec': '$lampac_resolve_path'}
     dispatch[:] = [rule] + [r for r in dispatch if r != rule]
     return result
+
+# Only needed when the OS resolver returns a sinkhole for the catalogue.
+# The additional listener is loopback-only, separate from the OS DNS switch.
+MEDIA_DNS = '127.0.0.2'
+
+
+def private_resolver(config):
+    result = copy.deepcopy(config)
+    for kind in ('udp_server', 'tcp_server'):
+        tag = 'lampac_' + kind
+        addr = MEDIA_DNS + ':53'
+        wanted = {'tag': tag, 'type': kind, 'args': {'listen': addr, 'entry': 'main'}}
+        matches = [p for p in result['plugins'] if p.get('tag') == tag or
+                   (p.get('type') == kind and p.get('args', {}).get('listen') == addr)]
+        if not matches:
+            result['plugins'].append(wanted)
+        elif matches != [wanted]:
+            raise ValueError('Conflicting Lampac DNS listener')
+    return result

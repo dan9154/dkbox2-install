@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Fresh-node local cover stage; no Xray start and no remote-node modification."""
-import json, os, pathlib, socket, ssl, subprocess
+import json, os, pathlib, socket, subprocess
+from cover_tls import wait_for_cover
 from node_config import load_node
 NODE=load_node(required=True)
 
@@ -62,10 +63,7 @@ def main():
     # Compatible with Ubuntu 24 nginx as well as newer releases.
     tls=tls.replace('listen 127.0.0.1:8443 ssl;','listen 127.0.0.1:8443 ssl http2;').replace('    http2 on;\n','')
     cfg.write_text(http+tls);run('nginx','-t');run('systemctl','reload','nginx')
-    ctx=ssl.create_default_context();ctx.set_alpn_protocols(['h2'])
-    with socket.create_connection(('127.0.0.1',8443),10) as s:
-        with ctx.wrap_socket(s,server_hostname=NODE['site']) as t:
-            assert t.version()=='TLSv1.3' and t.selected_alpn_protocol()=='h2'
+    wait_for_cover(NODE['site'])
     hook=pathlib.Path('/etc/letsencrypt/renewal-hooks/deploy/dkbox-nginx')
     hook.write_text('#!/bin/sh\nnginx -t && systemctl reload nginx\n');hook.chmod(0o755)
     print('Local Lampac TLS ready; Xray not started')

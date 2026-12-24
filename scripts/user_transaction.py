@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import time
 import uuid
 from types import SimpleNamespace
@@ -89,7 +90,12 @@ def restore(identifier):
     original_registry=(folder/'registry.before').read_bytes() if state['before']['registry'] is not None else None
     if tx.digest(original_server)!=state['before']['server'] or (original_registry is not None and tx.digest(original_registry)!=state['before']['registry']):
         raise RuntimeError('Damaged user backup; restoration refused')
-    run('/usr/local/lib/dkbox-xray/xray','run','-test','-c',str(folder/'server.before'))
+    # Older transactions also use server.before. Feed Xray the exact verified
+    # bytes with a recognised suffix, without renaming or changing the backup.
+    with tempfile.NamedTemporaryFile(dir=folder, suffix='.json', prefix='.restore-') as trial:
+        trial.write(original_server)
+        trial.flush()
+        run('/usr/local/lib/dkbox-xray/xray','run','-test','-c',trial.name)
     # Keep the new record hidden while the previous credentials are restored.
     if state.get('enrollment'):
         from live_enrollment import sync

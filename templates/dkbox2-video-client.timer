@@ -1,0 +1,8 @@
+[Unit]
+Description=DKBOX check one YouTube profile at a time
+[Timer]
+OnBootSec=90s
+OnUnitInactiveSec=50s
+AccuracySec=3s
+[Install]
+WantedBy=timers.target

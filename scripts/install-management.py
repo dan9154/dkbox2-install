@@ -76,10 +76,11 @@ def main():
     if launcher.exists() and not launcher.with_suffix('.before-management').exists():shutil.copy2(launcher,launcher.with_suffix('.before-management'))
     launcher.write_text('#!/bin/sh\nexec python3 /opt/dkbox2/scripts/dkbox2-menu.py "$@"\n');launcher.chmod(0o755)
     for suffix in ('.service','.timer'):
-        name='dkbox2-warp-reserve-health'+suffix
-        shutil.copyfile(ROOT/'templates'/name,Path('/etc/systemd/system')/name)
+        for unit in ('dkbox2-warp-reserve-health','dkbox2-video-client'):
+            name=unit+suffix
+            shutil.copyfile(ROOT/'templates'/name,Path('/etc/systemd/system')/name)
     subprocess.run(['systemctl','daemon-reload'],check=True,capture_output=True)
-    subprocess.run(['systemctl','enable','--now','dkbox2-warp-reserve-health.timer'],check=True,capture_output=True)
+    subprocess.run(['systemctl','enable','--now','dkbox2-warp-reserve-health.timer','dkbox2-video-client.timer'],check=True,capture_output=True)
     if settings['role']=='primary':
         for name in ('dkbox2-management-jobs.service','dkbox2-management-jobs.timer'):
             shutil.copyfile(ROOT/'templates'/name,Path('/etc/systemd/system')/name)

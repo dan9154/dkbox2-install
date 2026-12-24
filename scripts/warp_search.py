@@ -179,7 +179,8 @@ def live_tag(port):
 
 
 def managed_rows(rows):
-    return [r for r in rows if r.get('region')=='local' and r.get('country','RU')=='RU']
+    return [r for r in rows if (r.get('region')=='local' or r.get('entry_search'))
+            and r.get('country','RU')=='RU']
 
 
 def api_call(cfg,op,*args):

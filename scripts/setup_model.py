@@ -10,6 +10,10 @@ from node_config import validate_node
 
 TESTED_XRAY = '26.11.9'
 YES = [('yes', 'Да'), ('no', 'Нет')]
+CASCADE_PAIRS = [('base','Базовый набор · до 8 пар'),('same','Одинаковые · до 6 пар'),
+                 ('mixed','Смешанные · до 30 пар'),('all','Все сочетания · до 36 пар'),
+                 ('pick','Выбрать пары при подключении ноды')]
+CASCADE_IP = [('available','Все доступные режимы'),('v4','IPv4'),('v6','IPv6'),('auto','AUTO')]
 TRANSLIT = dict(zip('абвгдеёжзийклмнопрстуфхцчшщъыьэюя',
     ['a','b','v','g','d','e','yo','zh','z','i','y','k','l','m','n','o','p','r','s','t','u','f','kh','ts','ch','sh','sch','','y','','e','yu','ya']))
 
@@ -93,6 +97,11 @@ def steps(values):
     services += [field('dns','Собственный DNS: OxiDNS / DoH / DoT','yes',YES),
         field('warp','Установить WARP','yes',YES,'На прямом входе РФ YouTube работает только через WARP. Для каскадов доступны схемы 1–7.'),
         field('standalone_ts','Отдельный TorrServer','no',YES),field('telegram','Telegram-прокси','no',YES)]
+    services += [
+        field('cascade_pairs','Обычные каскады · транспорты','base',CASCADE_PAIRS,
+              'Устройство → вход и вход → выход. В базовом наборе одинаковые пары и XHTTP TLS → XHTTP REALITY или ML-KEM. Создание после подтверждения.'),
+        field('cascade_ip','Обычные каскады · между нодами','available',CASCADE_IP,
+              'На каждую пару создаётся отдельный профиль для каждого выбранного режима. IPv6 и AUTO требуют IPv6 на обеих нодах.')]
     if v.get('warp','yes')=='yes':
         services.append(field('warp_pairs','WARP при добавлении ноды','pick',
             [('pick','Предложить выбор транспортов'),('base','Одинаковые + две смешанные пары'),('all','Все сочетания')],
@@ -237,6 +246,8 @@ def configuration(values):
         'site':v['site'],'address':v['address'],'own_zones':list(dict.fromkeys([v['site_zone'],v['vpn_zone']])),
         'xray_version':v['version']}
     node['server_routing']=v['server_routing']
+    node['cascade_pairs']=v['cascade_pairs']
+    node['cascade_ip']=v['cascade_ip']
     if v['warp']=='yes':node['warp_pairs']=v['warp_pairs']
     code=v.get('_detected_country','') if v['country_code']=='AUTO' else v['country_code']
     node['country_code']=code or 'ZZ'
@@ -297,6 +308,8 @@ def summary(node,args):
         enabled=args[args.index('--warp')+1]=='yes'
         rows.append(('YouTube · прямой вход РФ','WARP этой ноды · предпочтение региона RU' if enabled
                      else 'Закрыт до настройки WARP'))
+    rows.append(('Обычные каскады',dict(CASCADE_PAIRS)[node.get('cascade_pairs','base')]+' · '+
+                 dict(CASCADE_IP)[node.get('cascade_ip','available')]+' · при добавлении ноды с подтверждением'))
     if node.get('warp_pairs'):
         rows.append(('Каскады WARP · 1–7',{'pick':'Выбор в меню','base':'Базовые пары','all':'Все сочетания'}[node['warp_pairs']]+' · после подтверждения'))
     rows.append(('Проверка IP сервера','IPOnDemand · защита DNS' if node.get('server_routing')=='ondemand' else 'IPIfNonMatch'))

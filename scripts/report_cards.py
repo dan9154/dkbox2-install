@@ -1,5 +1,6 @@
 """Selected object cards instead of printing complete infrastructure dumps."""
 from datetime import datetime
+import re
 
 
 def report(ui,title,lines):
@@ -93,6 +94,8 @@ def browse(ui,value,heading='Подробности'):
         def label(item,index):
             if not isinstance(item,dict):return ui.console.scalar(item)
             title=next((str(item[k]) for k in ('label','name','title','domain','tag','id') if item.get(k)), 'Запись '+str(index+1))
+            if title==item.get('id') and re.fullmatch('[a-fA-F0-9]{24,}', title):
+                title=f'Запись №{index+1} · …{title[-8:]}'
             state=item.get('state',item.get('status'))
             return title+(' · '+ui.console.scalar(state) if state is not None else '')
         while True:
@@ -104,7 +107,6 @@ def browse(ui,value,heading='Подробности'):
 def text(ui,heading,lines):
     import original_menu as original
     # Treat server labels as data, not terminal instructions.
-    import re
     clean=re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]','', '\n'.join(str(line) for line in lines))
     clean=''.join(c for c in clean if c.isprintable() or c in '\n\t')
     from original_menu_bridge import TerminalUI

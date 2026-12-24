@@ -247,12 +247,13 @@ def configure(request):
     regional=(request.get('youtube_region')=='RU' and request['next'] is None
               and selected['traffic']=='youtube' and selected['family'] in ('ipv4-only','ipv6-only'))
     early=False
+    single=False
     if regional:
         import warp_reserve_health,warp_slots
         other='ipv6-only' if selected['family']=='ipv4-only' else 'ipv4-only'
-        early=(warp_reserve_health.regional_inventory().get('regional_extra_ready')
-               and warp_slots.status(other).get('installed'))
-    if not early:
+        single=not warp_slots.status(other).get('installed')
+        early=not single and warp_reserve_health.regional_inventory().get('regional_extra_ready')
+    if not early and not single:
         forward.require_healthy(selected)
     original=CONFIG.read_bytes()
     via=request.get('via_warp','off')
@@ -265,6 +266,14 @@ def configure(request):
                    if r['tag']==warp_local_reserve.reserve.marker('stage-'+token))
         if not group.get('initial'):
             forward.require_healthy(selected)
+    if single:
+        # Keep scheme 7 regional on IPv4-only and IPv6-only VPSs. No
+        # fictitious second transport, and no new registration in preview.
+        status=warp_slots.status(selected['family'])
+        if not status.get('installed') or not status.get('active') or not warp_slots.probe(selected['family']):
+            raise ValueError('Выбранный туннель WARP недоступен')
+        import warp_region
+        candidate=warp_region.prepare(candidate,'stage-'+token,'youtube-RU',stage=True)
     if 'region' in request:
         import warp_region
         candidate=warp_region.prepare(candidate,'stage-'+token,request['region'],stage=True)

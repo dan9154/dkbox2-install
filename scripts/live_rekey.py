@@ -64,6 +64,27 @@ def meter_plan(manifest, runtime, desired, delta):
     return result
 
 
+def requires_manifest(approved, roster, timer=Path('/etc/systemd/system/timers.target.wants/dkbox2-ingress-sample.timer')):
+    """The installer always seeds the IP roster, even on unmetered hosts."""
+    # A missing pin on an existing meter must still stop changes. In particular
+    # retain the guard for an emptied directory and dangling enablement links.
+    for marker in (approved.parent, timer):
+        try:
+            marker.lstat()
+        except FileNotFoundError:
+            continue
+        return True
+    if roster.is_symlink():
+        raise ValueError('Unsafe IP roster')
+    try:
+        roster.lstat()
+    except FileNotFoundError:
+        return False
+    if not roster.is_file():
+        raise ValueError('Invalid IP roster')
+    return json.loads(roster.read_bytes()) != 'cluster'
+
+
 class LiveUsers:
     def __init__(self, runtime=Path('/run/dkbox-xray-pairs/config.json'),
                  binary='/usr/local/lib/dkbox-xray/xray', running=None, manifest=None):
@@ -75,7 +96,7 @@ class LiveUsers:
             from ingress_seats import APPROVED, ROSTER
             # A fresh standalone install can precede traffic accounting.
             # Never silently skip an existing installation with a lost ledger.
-            if APPROVED.parent.exists() or ROSTER.exists() or APPROVED.is_symlink():
+            if requires_manifest(APPROVED, ROSTER):
                 self.manifest=APPROVED
             alternate=Path('/run/dkbox-xray-routing/server.json')
             if alternate.is_file():

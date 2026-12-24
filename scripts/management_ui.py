@@ -15,6 +15,7 @@ _menu_rows=[]
 _section=''
 _section_heading=''
 _section_node=None
+_focus={}
 
 class RefreshSection(Exception):pass
 
@@ -84,8 +85,17 @@ def action_prompt():
             lines=[]
             workspace.overview(_section,_section_node,rpc,lines.append,details=True)
             return '\n'.join(lines)
+        guide=workspace.guides(_section,displayed,numbered) if not records else {}
+        # Remember only navigation hubs, never forms, dynamic user records or confirmations.
+        remember=_section in ('main','routing_menu','cascades_home','warp_home','dns_home_menu',
+                              'services_hub','nodes_hub','system_hub','system_menu')
+        identity=(_section,_section_node,tuple(options)) if remember else None
         answer=console.cursor(_section_heading,options,cancel='Выход' if _section=='main' else 'Назад',
-                              shortcuts=shortcuts,summary=summary if 'S' in shortcuts else None)
+                              shortcuts=shortcuts,summary=summary if 'S' in shortcuts else None,
+                              guide=guide,initial=_focus.get(identity))
+        if remember:
+            if answer in ('0','M'):_focus.pop(identity,None)
+            elif answer in numbered or answer in letters:_focus[identity]=answer
         console.entered()
         if answer=='M':raise MainMenu()
         if answer=='R':raise RefreshSection()
@@ -169,15 +179,16 @@ def named_id(label,used=(),prefix=''):
 
 
 def yes_no(label,default=None):
+    question=re.split(r'\s*1\s*[—.-]\s*да\b',label,flags=re.I)[0].strip()
+    question=re.sub(r'\s+да/нет:?\s*$','',question,flags=re.I).rstrip(': ')
     if console.cursor_enabled():
-        question=re.split(r'\s*1\s*[—.-]\s*да\b',label,flags=re.I)[0].strip()
         answer=console.cursor(question,[('1','Да'),('2','Нет')],initial='1' if default else '2',search=False)
         console.entered()
         if answer=='M':raise MainMenu()
         if answer=='0':raise CancelForm()
         return answer=='1'
     while True:
-        value=prompt(label+(' [Enter: '+('да' if default else 'нет')+']' if default is not None else '')+' · 0 — назад: ').lower()
+        value=prompt(question+' 1 — да · 2 — нет'+(' · Enter — '+('да' if default else 'нет') if default is not None else '')+' · 0 — назад: ').lower()
         if value=='0':raise CancelForm()
         if not value and default is not None:return default
         if value in ('да','yes','y','1'):return True
@@ -530,10 +541,16 @@ def rpc(action,params=None,node=None,mutation=False,display=True):
     if mutation:
         request['phase']='preview';preview=send(request)
         if action in ('routing-add','routing-edit','routing-remove','youtube-set','youtube-cascade-set'):preview=dict(preview,display_node=node)
-        show(preview,action)
-        if not preview.get('token'):return
+        if not preview.get('token'):
+            show(preview,action)
+            return
         confirmed=False
-        try:confirmed=confirm_operation(queue=True) if node else confirm_operation()
+        try:
+            try:show(preview,action)
+            except (KeyError,IndexError,TypeError,AttributeError,ValueError):
+                print('⚠ Не удалось прочитать изменения. Проверьте ответ ноды в истории операций.')
+                return
+            confirmed=confirm_operation(queue=True) if node else confirm_operation()
         finally:
             if not confirmed:
                 try:
@@ -553,7 +570,7 @@ def rpc(action,params=None,node=None,mutation=False,display=True):
                 if queued:jobs.cancel(queued['id'])
                 send({'action':'operation-cancel','token':preview['token']})
                 raise
-            print('✅ Команда в очереди. Результат — в разделе «Задания для нод».')
+            print('✅ Команда в очереди. Результат в разделе «Ноды и управление → Очередь и результаты команд».')
             if action in ('routing-add','routing-edit'):return {'queued':True}
             return
         request.update(phase='apply',token=preview['token'])
@@ -732,10 +749,14 @@ def standalone_ts_menu(node=None):
         elif c=='5':
             rows=read_payload('standalone-ts-history',node=node)
             if rows is None:continue
-            for row in rows:print(row['operation'],console.scalar(row['kind']),console.scalar(row['state']))
-            pending=[r for r in rows if r['state']=='prepared']
-            if not pending:continue
-            operation=select_items('Восстановить операцию',[{'id':r['operation'],'label':console.scalar(r['kind'])+' · '+r['operation']} for r in pending])
+            for i,row in enumerate(rows,1):
+                print(f"№{i} · {console.scalar(row['kind'])} · {console.scalar(row['state'])} · …{row['operation'][-8:]}")
+            pending=[{'id':r['operation'],'label':f"№{i} · {console.scalar(r['kind'])} · …{r['operation'][-8:]}"}
+                     for i,r in enumerate(rows,1) if r['state']=='prepared']
+            if not pending:
+                print('Операций, ожидающих восстановления, нет.')
+                continue
+            operation=select_items('Восстановить операцию TorrServer',pending)
             if operation is not None:rpc('standalone-ts-recover',{'operation':operation},node,True)
         elif c=='7':
             data=read_payload('standalone-ts-torrents',node=node)
@@ -771,10 +792,13 @@ def mtproto_ingress_menu(node=None):
         elif c in ('3','4','5'):
             state=read_payload('mtproto-ingress-status',node=node)
             if state is None:continue
-            for row in state['operations']:print(' ·',row['operation'],'·',row['state'])
+            for i,row in enumerate(state['operations'],1):
+                print(f"№{i} · {console.scalar(row['state'])} · …{row['operation'][-8:]}")
             if c=='5':continue
-            available=[{'id':r['operation'],'label':console.scalar(r['state'])+' · '+r['operation']} for r in state['operations'] if r['state']=='awaiting_acceptance' or c=='4' and r['state']=='applying']
-            operation=select_items('Выберите операцию',available)
+            available=[{'id':r['operation'],'label':f"№{i} · {console.scalar(r['state'])} · …{r['operation'][-8:]}"}
+                       for i,r in enumerate(state['operations'],1)
+                       if r['state']=='awaiting_acceptance' or c=='4' and r['state']=='applying']
+            operation=select_items('Telegram · подтвердить подключение' if c=='3' else 'Telegram · вернуть прежние настройки',available)
             if operation is None:continue
             params={'operation':operation}
             if c=='3':
@@ -804,8 +828,11 @@ def mtproto_menu(node=None):
         if c=='6':
             data=read_payload('mtproto-history',node=node)
             if data is None:continue
-            for row in data['operations']:print(' ·',row['operation'],'·',console.scalar(row['state']))
-            pending=[{'id':row['operation'],'label':row['operation']+' · восстановление'} for row in data['operations'] if row['state']=='prepared']
+            pending=[]
+            for number,row in enumerate(data['operations'],1):
+                label=f"Изменение №{number} · {console.scalar(row['state'])} · …{row['operation'][-8:]}"
+                print(label)
+                if row['state']=='prepared':pending.append({'id':row['operation'],'label':label})
             if not pending:print('Незавершённых операций в последних 50 записях нет.');continue
             operation=select_items('Восстановить предыдущую конфигурацию',pending)
             if operation is not None:rpc('mtproto-recover',{'operation':operation},node,True)
@@ -943,7 +970,7 @@ def native_guard_maintenance_menu(node=None):
         elif c in ('10','11','15'):rpc({'10':'guard-statistics','11':'guard-sources','15':'guard-readiness'}[c],node=node)
         elif c in ('12','13'):
             kind='exception' if c=='12' else 'release';params={'ip':field('IP')}
-            if c=='12':params['enabled']=yes_no('Добавить исключение? да/нет (нет — убрать): ')
+            if c=='12':params['enabled']=yes_no('Добавить исключение? «Нет» уберёт его.')
             result=rpc('guard-'+kind+'-plan',params,node)
             if not result or not result.get('ok'):continue
             native=json.loads(result['output'])
@@ -1052,7 +1079,7 @@ def backup_menu(node=None):
         elif c in ('3','4'):
             rows=read_payload('backup-list',node=node)
             if rows is None:continue
-            identifier=select_items('💾 Выберите копию',[{'id':r['id'],'label':r['id']+' · '+str(round(r['bytes']/1048576,1))+' МБ'} for r in rows])
+            identifier=select_items('💾 Выберите копию',[{'id':r['id'],'label':workspace.backup_name(r['id'])+' · '+str(round(r['bytes']/1048576,1))+' МБ'} for r in rows])
             if identifier is not None:rpc('backup-verify' if c=='3' else 'backup-restore-dns',{'id':identifier},node,c=='4')
 
 
@@ -1066,7 +1093,7 @@ def vpn_menu(node=None):
 def xray_settings_menu(node=None):
     while True:
         title('🔧 Диагностика и настройки Xray · '+console.node_label(node),section='xray_settings_menu',node=node)
-        menu('1. Технические сведения по объектам\n2. Проверить конфигурацию\n3. Журнал\n4. Уровень журнала\n5. Определение доменов для маршрутизации\n6. Mux межсерверного выхода\n7. Доменные правила\n8. Версия и обновление ядра\n9. DNS серверного Xray\n10. Мастер подключений и каскадов\n0. Назад · M. Главное меню')
+        menu('1. Технические сведения по объектам\n2. Проверить конфигурацию\n3. Журнал\n4. Уровень журнала\n5. Определение доменов для маршрутизации\n6. Mux межсерверного выхода\n7. Доменные правила\n8. Версия и обновление Xray\n9. DNS серверного Xray\n10. Мастер подключений и каскадов\n0. Назад · M. Главное меню')
         c=prompt()
         if c=='0':return
         if c=='1':
@@ -1083,7 +1110,7 @@ def xray_settings_menu(node=None):
             if data is None:continue
             rows=[r for r in data['inbounds'] if r.get('protocol')=='vless']
             tag=select_items('Вход · определение домена',[{'id':r['tag'],'label':r['transport']+' / '+r['security']+' · '+str(r['port'])+' · '+('вкл' if r['sniffing'] else 'выкл')} for r in rows])
-            if tag is not None:rpc('xray-sniffing',{'tag':tag,'enabled':yes_no('Включить? да/нет',next(r['sniffing'] for r in rows if r['tag']==tag))},node,True)
+            if tag is not None:rpc('xray-sniffing',{'tag':tag,'enabled':yes_no('Определять домен для правил на этом входе? да/нет',next(r['sniffing'] for r in rows if r['tag']==tag))},node,True)
         elif c=='6':
             print('Изменяет межсерверный выход. Vision TCP mux запрещён; у XHTTP собственный механизм.')
             data=read_payload('xray-settings',node=node)
@@ -1094,7 +1121,7 @@ def xray_settings_menu(node=None):
                 row=next(r for r in rows if r['tag']==tag)
                 if not row.get('mux_supported'):
                     print(row.get('mux_reason','Mux не поддерживается')+'. Доступно только отключение.');enabled=False
-                else:enabled=yes_no('Включить? да/нет',row['mux_enabled'])
+                else:enabled=yes_no('Объединять потоки через Mux на этом выходе? да/нет',row['mux_enabled'])
                 concurrency=number('Параллельность (1–128): ',row.get('mux_concurrency') or 8) if enabled else max(1,min(128,row.get('mux_concurrency') or 8))
                 rpc('xray-mux',{'tag':tag,'enabled':enabled,'concurrency':concurrency},node,True)
         elif c=='7':routing_menu(node)
@@ -1107,12 +1134,24 @@ def xray_settings_menu(node=None):
 def connections_menu(node=None):
     while True:
         title('🧩 Подключения на существующих входах · '+console.node_label(node),section='connections_menu',node=node)
-        menu('1. Доступные транспорты, выходы и незавершённые операции\n2. Создать прямое подключение или каскад\n3. Удалить созданное этим мастером\n4. Подтвердить проверенное изменение\n5. Откатить незавершённое изменение\n6. Межсерверные каскады с отдельным доступом\n0. Назад · M. Главное меню')
+        menu('1. Доступные транспорты, выходы и незавершённые операции\n2. Создать прямое подключение или каскад\n3. Удалить созданное этим мастером\n4. Подтвердить проверенное изменение\n5. Откатить незавершённое изменение\n6. 🔀 Открыть мастер каскадов всех нод\n0. Назад · M. Главное меню')
         c=prompt()
         if c=='0':return
         if c=='6':
-            if node is not None:print('Этот мастер запускается из локального меню координатора.');continue
-            cascades_menu();continue
+            if routing_role().get('role')=='secondary':
+                import cluster_menu
+                if not cluster_menu.CONFIG.is_file():
+                    print('Мастер каскадов доступен после подключения ноды к общей консоли.')
+                    continue
+                cluster_menu.open_section('cascades')
+            elif node is None:
+                # The local profile browser has only a node lock. Acquire the
+                # same coordinator guard as the home page before opening it.
+                run_action(cascades_menu)
+            else:
+                # central_menu already holds the coordinator guard.
+                cascades_menu()
+            continue
         data=read_payload('connections-list',node=node)
         if data is None:continue
         if not data.get('publication_supported',True):print('На этой ноде доступен просмотр подключений. Чтобы публиковать изменения, сначала перенесите подписки со старой службы.')
@@ -1297,8 +1336,8 @@ def core_menu(node=None):
 def jobs_menu():
     import management_jobs as jobs
     while True:
-        title('📬 Задания для нод')
-        print('Если при подтверждении выбрать «В очередь», нода выполнит команду в фоне. Здесь можно узнать результат после выхода из SSH.')
+        title('📬 Очередь и результаты команд',section='jobs_menu')
+        print('Здесь видны команды, отправленные в очередь. Они выполняются даже после выхода из SSH.')
         listing=jobs.listing()
         pending=sum(r['state'] in ('prepared','queued','running','unknown') for r in listing)
         print(f'Показано команд · {len(listing)} · без результата · {pending}')
@@ -1424,7 +1463,9 @@ def dns_settings_menu(node=None):
         elif c in ('8','9'):
             data=read_payload('dns-settings',node=node)
             if data is None:continue
-            rpc('dns-ads-filter' if c=='8' else 'dns-ru-selection',{'enabled':yes_no('Включить? да/нет',data['ads_filter' if c=='8' else 'ru_selection'])},node,True)
+            question='Фильтровать рекламу в OxiDNS?' if c=='8' else 'Использовать отдельный DNS для российских доменов?'
+            enabled=yes_no(question+' да/нет',data['ads_filter' if c=='8' else 'ru_selection'])
+            rpc('dns-ads-filter' if c=='8' else 'dns-ru-selection',{'enabled':enabled},node,True)
         elif c=='10':
             level=select_items('Уровень журнала',[{'id':k,'label':v} for k,v in [('error','Ошибки'),('warn','Предупреждения'),('info','Информация'),('debug','Отладка')]])
             if level:rpc('dns-log-level',{'level':level},node,True)
@@ -1434,8 +1475,7 @@ def dns_settings_menu(node=None):
 def dns_home_menu(node=None):
     while True:
         title('🌐 DNS · '+console.node_label(node),section='dns_home_menu',node=node)
-        print('Четыре независимые настройки: OxiDNS, DNS системы, DNS Xray и DNS в подписках.')
-        print('Изменение одного раздела не переключает остальные.')
+        print('Настройки разделов независимы.')
         menu('1. 🩺 Проверить DNS сейчас\n2. 🏠 OxiDNS: источники, фильтры, исключения\n3. 🖥 DNS системы этой ноды\n4. 🔀 DNS серверного Xray\n5. 📱 DNS подписок и мой доступ\n6. 📡 DNS устройств: DoH и DoT\n0. Назад · M. Главное меню')
         c=prompt()
         if c=='0':return
@@ -1493,6 +1533,20 @@ def system_dns_menu(node=None):
 
 
 @menu_section
+def doh_device_label(identifier):
+    name=identifier.removeprefix('device_').replace('_',' ').replace('-',' ').strip()
+    return '📱 '+(name or identifier)+' · DoH'
+
+
+def doh_device_choices(data):
+    from collections import Counter
+    rows=[r['id'] for r in data['identities'] if r['independent_device'] and not r['protected']]
+    names=[doh_device_label(key) for key in rows]
+    counts=Counter(names)
+    return [{'id':key,'label':label if counts[label]==1 else label+' · '+key}
+            for key,label in zip(rows,names)]
+
+
 def doh_devices_menu(node=None):
     while True:
         title('📡 DNS для устройств · '+console.node_label(node),section='doh_devices_menu',node=node)
@@ -1505,9 +1559,9 @@ def doh_devices_menu(node=None):
             if data is None:continue
             identities=data['identities']
             print('Защищённых ключей: '+str(sum(bool(r['protected']) for r in identities)))
-            own=[r['id'] for r in identities if r['independent_device'] and not r['protected']]
+            own=doh_device_choices(data)
             print('Отдельных устройств: '+str(len(own)))
-            for name in own:print('• '+name)
+            for row in own:print(row['label'])
             print('Личный ключ владельца: '+('есть, изменение запрещено' if any(r['id']=='owner' and r['protected'] for r in identities) else 'не найден на этой ноде'))
         elif c in ('2','3','4'):
             if c=='2':
@@ -1517,14 +1571,14 @@ def doh_devices_menu(node=None):
             else:
                 data=read_payload('doh-devices',node=node)
                 if data is None:continue
-                identifier=select_items('Собственные устройства',[{'id':r['id'],'label':r['id']} for r in data['identities'] if r['independent_device'] and not r['protected']])
+                identifier=select_items('Заменить ключ DoH' if c=='3' else 'Отозвать ключ DoH',doh_device_choices(data))
                 if identifier is None:continue
-            if c in ('3','4'):print('Сохранённый на устройстве URL перестанет работать после подтверждения.')
+            if c in ('3','4'):print('После подтверждения прежняя ссылка DNS на этом устройстве перестанет работать.')
             rpc('doh-device-'+{'2':'issue','3':'rotate','4':'revoke'}[c],{'id':identifier},node,True)
         elif c=='5':
             data=read_payload('doh-devices',node=node)
             if data is None:continue
-            identifier=select_items('Собственные устройства',[{'id':r['id'],'label':r['id']} for r in data['identities'] if r['independent_device'] and not r['protected']])
+            identifier=select_items('Показать ссылку DoH',doh_device_choices(data))
             if identifier is not None:reveal_service_access('doh-device',identifier,node)
         elif c=='6':
             identity=read_payload('node-identity',node=node)
@@ -1657,7 +1711,7 @@ def bypass_menu(user=None):
     from google_play_search import known_labels
     PLAY_LABELS.update(known_labels())
     while True:
-        title('📱 В обход VPN · '+(user['name'] if user else 'Общий список'))
+        title('📱 В обход VPN · '+(user['name'] if user else 'Общий список'),section='bypass_menu')
         state=read_payload('app-bypass-list',{'scope':scope})
         if state is None:return
         print('Приложений:',len(state['packages']),' · добавлено:',len(state['added']),' · исключено:',len(state['removed']))
@@ -1918,7 +1972,7 @@ def config_recovery_menu(node=None):
             from report_cards import browse
             browse(sys.modules[__name__],data,'История настроек');continue
         if c!='1':continue
-        token=select_items('Выберите незавершённое изменение',[{'id':r['id'],'label':r['kind']+' · '+r['id']} for r in data if r['state']=='prepared'])
+        token=select_items('Выберите незавершённое изменение',[{'id':r['id'],'label':r['kind']+' · …'+r['id'][-8:]} for r in data if r['state']=='prepared'])
         if token is None:continue
         print('Проверяется резервная копия и возвращается прежняя конфигурация выбранной службы. Служба будет перезапущена. Внешние изменения не затираются.')
         rpc('config-recover',{'transaction':token},node,True)
@@ -1949,7 +2003,8 @@ def system_menu(node=None):
             if node:rpc('node-identity',node=node)
             else:run_visible(['python3','/opt/dkbox2/scripts/manage-peers.py'])
         elif c=='5':
-            service=select_items('Журнал службы',[{'id':name,'label':name} for name in SERVICES])
+            service=select_items('📋 Журнал какой службы открыть?',[
+                {'id':name,'label':workspace.SERVICE_NAMES.get(name,name)} for name in SERVICES])
             if service:rpc('journal',{'service':service},node)
 
 
@@ -1998,7 +2053,9 @@ def subscriber_dns_menu():
             names={u['id']:u['name'] for u in users}
             rows=[{'id':r['operation'],'label':names.get(r['user'],r['user'])+' · '+', '.join(n.upper() for n in r['nodes'])} for r in state['subscriber_dns'] if r['state'] in allowed[c]]
             if not rows:print('Подходящих действующих операций нет. История находится в отдельном пункте.');continue
-            op=select_items('Личный DNS-доступ',rows)
+            task={'3':'🔎 Проверить личный доступ DoH','4':'⛔ Отозвать личный доступ DoH',
+                  '5':'🛠 Восстановить выдачу DoH'}[c]
+            op=select_items(task,rows)
             if op is not None:rpc('subscriber-dns-'+{'3':'verify','4':'revoke','5':'recover'}[c],{'operation':op},mutation=c!='3')
 
 
@@ -2042,7 +2099,7 @@ def client_dns_menu(selected_user=None):
             return local_subscription_dns(local)
         title('📱 DNS в подписках'+(' · '+selected_user['name'] if selected_user else ''),section='client_dns_menu')
         print('Это DNS внутри VPN-подписки. DNS системы, Xray и OxiDNS на нодах меняются отдельно.')
-        menu('1. 🔎 DNS подписки и наличие ключей\n2. ✏️ Изменить DNS подписки\n3. ↩ Вернуть базовый режим\n4. ✅ Подтвердить проверку на телефоне\n5. ⏪ Откатить ожидающее изменение\n6. 🔑 Личные DoH-ключи пользователей\n0. Назад · M. Главное меню')
+        menu('1. 🔎 DNS подписки и наличие ключей\n2. ✏️ Изменить DNS подписки\n3. ↩ Вернуть базовый режим\n4. 📱 Подтвердить проверку на телефоне\n5. ⏪ Откатить ожидающее изменение\n6. 🔑 Личные DoH-ключи пользователей\n0. Назад · M. Главное меню')
         c=prompt()
         if c=='0':return
         if c=='6':subscriber_dns_menu();continue
@@ -2086,7 +2143,7 @@ def client_dns_menu(selected_user=None):
         if c not in ('2','3'):continue
         users=read_payload('users-list')
         if users is None:continue
-        user=('owner' if selected_user.get('role')=='owner' else selected_user['id']) if selected_user else select_items('Выберите подписку',[{'id':'owner' if u.get('role')=='owner' else u['id'],'label':u['name']} for u in users])
+        user=('owner' if selected_user.get('role')=='owner' else selected_user['id']) if selected_user else select_items('Изменить DNS подписки' if c=='2' else 'Вернуть базовый DNS подписки',[{'id':'owner' if u.get('role')=='owner' else u['id'],'label':u['name']} for u in users])
         if user is None:continue
         display_name=selected_user['name'] if selected_user else next((u['name'] for u in users if ('owner' if u.get('role')=='owner' else u['id'])==user),user)
         if c=='3':
@@ -2205,7 +2262,7 @@ def user_card_menu(identifier):
         import user_access
         access_state=user_access.existing(identifier) if not owner else None
         frozen=bool(access_state and access_state['state']!='prepared')
-        title('👤 Карточка пользователя «'+user['name']+'»')
+        title('👤 Карточка пользователя «'+user['name']+'»',section='user_card')
         if frozen:print('⏸ Общая приостановка · откройте «Все услуги» для проверки и возврата')
         print('🟢 VPN включён' if user['enabled'] else '⚪ VPN отключён' if user['profiles'] else 'VPN не выдан')
         if user['enabled'] or user['profiles']:
@@ -2331,10 +2388,10 @@ def console_section(section):
 
 
 @menu_section
-def action_group(heading,description,actions):
+def action_group(heading,description,actions,section=None):
     """Keep the original authorization boundary on each leaf action."""
     while True:
-        title(heading)
+        title(heading,section=section)
         print(description)
         for i,(label,_) in enumerate(actions,1):menu(str(i)+'. '+label)
         menu('0. Назад · M. Главное меню')
@@ -2352,7 +2409,7 @@ def services_group():
     if Path('/etc/dkbox2-mtproto/registry.json').is_file():
         services.append(('✈ Telegram MTProto',mtproto_menu))
     services.append(('📦 Установить сервисы',lambda:view(sys.modules[__name__])))
-    action_group('📺 Сервисы · '+console.node_label(None),'Настройки и доступы на этом сервере.',services)
+    action_group('📺 Сервисы · '+console.node_label(None),'Настройки и доступы на этом сервере.',services,section='services_hub')
 
 
 def cluster_settings():
@@ -2364,13 +2421,13 @@ def nodes_group():
     nodes=[]
     if routing_role().get('role')=='primary':
         nodes.extend([('🌍 Выбрать, добавить или удалить ноду',central_menu),
-                      ('📬 Задания для нод',jobs_menu)])
+                      ('📬 Очередь и результаты команд',jobs_menu)])
     if Path('/etc/dkbox2/cluster-console.json').is_file():
         if not nodes:
             import cluster_menu
             nodes.append(('🌍 Открыть общую консоль · ноды и пользователи',lambda:cluster_menu.open_console(cluster_menu.settings())))
         nodes.append(('🔄 Координатор и копии подписок',cluster_settings))
-    action_group('🌍 Ноды и управление','Для правил другого сервера откройте «Маршруты и обход VPN → Выбрать ноду».',nodes)
+    action_group('🌍 Ноды и управление','Для правил другого сервера откройте «Маршруты и обход VPN → Выбрать ноду».',nodes,section='nodes_hub')
 
 
 def system_group():
@@ -2379,7 +2436,7 @@ def system_group():
         ('📊 Состояние и службы ноды',system_menu),('🩺 Проверить ноду',lambda:rpc('node-health')),
         ('🛠 Обслуживание служб и геобазы',maintenance_menu),
         ('📋 История операций',history_menu),('💾 Резервные копии и восстановление',backup_menu),
-        ('⬆ Обновить DKBOX',lambda:view(sys.modules[__name__])),('⬆ Обновить Xray',core_menu)])
+        ('⬆ Обновить DKBOX',lambda:view(sys.modules[__name__])),('⬆ Обновить Xray',core_menu)],section='system_hub')
 
 
 def run_action(action):
@@ -2410,7 +2467,7 @@ def home_actions(role):
 def main(dns_menu,xray_menu):
     while True:
         role=routing_role()
-        title('🧰 DKBOX 2.0 · '+console.node_label(role.get('node'))+' · '+('координатор' if role.get('role')=='primary' else 'нода'),root=True,section='main')
+        title(('Главное' if console.cursor_enabled() else '🧰 DKBOX 2.0')+' · '+console.node_label(role.get('node'))+' · '+('координатор' if role.get('role')=='primary' else 'нода'),root=True,section='main')
         actions=home_actions(role)
         menu('A. 🔐 Мои доступы')
         for index,(label,_) in enumerate(actions,1):menu(str(index)+'. '+label)
@@ -2421,7 +2478,9 @@ def main(dns_menu,xray_menu):
             if c.lower() in ('a','ф'):
                 run_visible(['python3','/opt/dkbox2/scripts/owner_access.py']);continue
             if c.isdigit() and 1<=int(c)<=len(actions):
-                run_action(actions[int(c)-1][1])
+                label,action=actions[int(c)-1]
+                with console.section_path(label):
+                    run_action(action)
             else:print('Неизвестный пункт')
         except (MainMenu,RefreshSection):continue
         except (EOFError,KeyboardInterrupt):print('\nВыход');return

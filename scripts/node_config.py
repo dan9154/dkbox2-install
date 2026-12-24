@@ -26,6 +26,10 @@ def validate_node(node):
     ipaddress.IPv4Address(node['ipv4'])
     if node.get('routing_region','ru' if node['node']=='ru' else 'foreign') not in ('ru','foreign'):
         raise ValueError('routing_region must be ru or foreign')
+    if node.get('cascade_pairs','base') not in ('base','same','mixed','all','pick'):
+        raise ValueError('Invalid cascade transport policy')
+    if node.get('cascade_ip','available') not in ('available','v4','v6','auto'):
+        raise ValueError('Invalid cascade IP policy')
     if node.get('warp_pairs','pick') not in ('pick','base','all'):
         raise ValueError('Invalid WARP transport policy')
     if node.get('server_routing','standard') not in ('standard','ondemand'):

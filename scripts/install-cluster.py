@@ -101,6 +101,15 @@ WantedBy=multi-user.target
             'opt/dkbox2/bin/dkbox-cluster':executable}
 
 
+def init_journal(database, expected):
+    # The account and IP workers require a durable journal even if automatic
+    # elections are disabled. Creation must not enable voting or thaw a node.
+    from cluster_election import tx
+    with tx({'database':str(database)}) as (_,state,log,frozen,_):
+        if frozen or state != expected or log.get('vote') or log.get('holds'):
+            raise ValueError('Cluster changed during installation')
+
+
 def install(plan,snapshot,root=Path('/'),run=subprocess.run,health=None):
     root=Path(root);node=json.loads((root/'opt/dkbox2/config/node.json').read_text());role=json.loads((root/'etc/dkbox2/management.json').read_text())
     if node['node']!=plan['node'] or role['primary']!=snapshot['state']['primary'] or role['role']!=('primary' if plan['node']==role['primary'] else 'secondary'):raise ValueError('Installation role differs from cluster plan')
@@ -150,6 +159,7 @@ def install(plan,snapshot,root=Path('/'),run=subprocess.run,health=None):
     if not resume:run([str(binary),'-db',str(db),'-node',plan['node'],'init'],input=json.dumps(snapshot),text=True,capture_output=True,check=True,timeout=60)
     expected=run([str(binary),'-db',str(db),'-node',plan['node'],'status'],text=True,capture_output=True,check=True,timeout=30)
     expected=json.loads(expected.stdout)['state']
+    if root==Path('/'):init_journal(db,expected)
     run(['systemctl','daemon-reload'],check=True,capture_output=True,timeout=30)
     run(['systemctl','enable','--now','dkbox2-subscription-replica.service'],check=True,capture_output=True,timeout=30)
     if health is None:

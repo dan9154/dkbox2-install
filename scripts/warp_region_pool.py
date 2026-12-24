@@ -598,7 +598,8 @@ def report():
                 'comments_failed':'комментарии не подтверждены','warp_unconfirmed':'WARP не подтверждён',
                 'rejected':'API отклонил запрос'}.get(s.get('reason'),'проверка не прошла')
         if s.get('rejection')=='automated_queries':
-            reason='YouTube отклонил автоматический запрос комментариев'
+            reason=('YouTube просит проверить необычный трафик' if s.get('reason')=='redirect'
+                    else 'YouTube отклонил автоматический запрос комментариев')
         elif s.get('reason')=='comments_timeout':
             reason='YouTube не ответил на запрос комментариев вовремя'
         elif s.get('reason')=='login_required' and s.get('bot_check'):
@@ -611,6 +612,13 @@ def report():
                 exits.append(s)
         code=s.get('http_code')
         if type(code)==int and code>0 and not s.get('ok'):reason+=' · HTTP '+str(code)
+        record=snapshot.get('video_paths',{}).get(str(port),{})
+        if not moved(record,s):
+            for family,label in (('v4','IPv4'),('v6','IPv6')):
+                probe=record.get(family,{})
+                if (probe.get('reason')=='redirect' and probe.get('rejection')=='automated_queries'
+                        and warp_health.fresh_api(probe,now) and current_sample(port,probe)):
+                    reason+=f' · по адресу {label} YouTube просит проверить необычный трафик'
         rows.append(dict(name=name,status=reason,country=country,age=int(now-s['checked_at'])))
     for k,label in (('v4','IPv4'),('v6','IPv6')):
         distinct_ips={s['egress'][k] for s in exits if s.get('egress',{}).get(k)}

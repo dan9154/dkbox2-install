@@ -186,7 +186,7 @@ def view(ui,node=None):
  while True:
   s=ui.read_payload('warp-status',node=node)
   if s is None:return
-  ui.title('☁ WARP · '+node_label(node))
+  ui.title('☁ WARP · '+node_label(node),section='warp_home',node=node)
   if s['installed']:
    status={'active':'🟢 Запущен','inactive':'⚪ Остановлен','failed':'🔴 Сбой службы'}.get(s.get('service'),'⚠ Статус неизвестен')
    mode=MODES.get(s.get('outer_mode'),'').split(' — ')[0]
@@ -196,7 +196,8 @@ def view(ui,node=None):
    if s.get('stale'):ui.print('⚠ Данные устарели · выберите «Проверить выходной IP»')
    elif y:ui.print('🟢 YouTube отвечает' if y.get('ok') else '⚠ YouTube не прошёл проверку')
   else:ui.print('На этой ноде выход WARP ещё не установлен.')
-  ui.menu('1. 🔀 Выбрать подключение\n2. 🩺 Проверить выходной IP\n3. 📌 Назначения и отключение\n4. 🌐 Режим ноды · IPv4/IPv6/AUTO\n5. 📋 История соединений\n6. ⚙️ Настройки туннеля\n7. 🔌 Выходы IPv4, IPv6 и AUTO\n8. 🔎 DNS WARP и резервы\n9. 📦 Установить WARP на ноду\n10. 🌍 Регион YouTube для новых назначений\n11. 🌍 Регион и переключения\n12. 📊 Подробности соединения\n13. 🛟 Резервы YouTube · все подключения\n0. Назад · M. Главное меню')
+  ui.print('🛟 Резервы YouTube · 13 Enter')
+  ui.menu('1. 🔀 Выбрать подключение\n2. 🩺 Проверить выходной IP\n3. 📌 Назначения и отключение\n4. 🌐 Режим ноды · IPv4/IPv6/AUTO\n5. 📋 История соединений\n6. ⚙️ Настройки туннеля\n7. 🔌 Выходы IPv4, IPv6 и AUTO\n8. 🔎 DNS WARP и резервы\n9. 📦 Установить WARP на ноду\n10. 🌍 Регион YouTube для новых назначений\n11. 🌍 Регион и переключения\n12. 📊 Подробности соединения\n13. 🛟 YouTube · выход и резервы\n14. ⚡ Оптимизация YouTube\n0. Назад · M. Главное меню')
   choice=ui.prompt()
   if choice=='0':return
   if choice=='1':profiles(ui,node)
@@ -208,6 +209,9 @@ def view(ui,node=None):
   elif choice=='7':slots(ui,node)
   elif choice=='8':dns(ui,node)
   elif choice=='9':install(ui,node)
+  elif choice=='14':
+   import warp_names
+   warp_names.menu(ui,node)
   elif choice=='13':
    import warp_priority
    warp_priority.menu(ui,node)

@@ -91,7 +91,7 @@ class TerminalUI(original.UI):
             options=[(str(i),('✅ ' if k in selected else '⬜ ')+label) for i,(k,label,_) in enumerate(items,1)]
             save=str(len(items)+1)
             options.append((save,'💾 Сохранить выбор'))
-            current=console.cursor(title,options,text,cancel=cancel,initial=current)
+            current=console.cursor(title,options,text,cancel=cancel,initial=current,done=save)
             if current=='M':raise original.MainMenu()
             if current=='0':raise original.Cancelled()
             if current==save:return selected
@@ -101,13 +101,26 @@ class TerminalUI(original.UI):
         import operator_console as console
         # Keep the original DKBOX functions intact. Adapt the displayed text
         # here, never a user-supplied record or an action identifier.
+        if title=='Guard • порт SSH':
+            text=text.replace('и запустите dkbox.', 'и запустите dkbox2.')
         def display(key,label):
+            if key=='toggle' and label=='✅ Включить веб-блокировки Fail2ban':
+                return '🛡 Включить веб-блокировки Fail2ban'
             if key=='mechanisms' and label=='⚙️ Исполнители • расширенные настройки':
                 return '⚙️ Службы блокировки SSH и веб-запросов'
             if key=='toggle' and label=='Включение/выключение • пока недоступно':
                 return 'ℹ️ Почему нельзя переключить правило SSH?'
             return console.clean_label(label).replace('🔴 Действия на сервере по IP •','📋 Действия на сервере по IP •') or 'Без названия'
         items=[(k,display(k,label)) for k,label in items]
+        if title=='🧹 Хранение Guard' and any(k=='clean' for k,_ in items):
+            selected=(cursor_menu(title,text,items,cancel) if console.cursor_enabled()
+                      else super().menu(title,text,items,cancel=cancel))
+            if selected=='clean' and not self.yesno('Очистить историю Guard?',
+                    'Будут удалены старые события, решения, версии списков и копии Guard '
+                    'по указанным срокам и лимитам. Отменить удаление нельзя.',
+                    yes='Удалить старые данные Guard',no='Оставить'):
+                raise original.Cancelled()
+            return selected
         if console.cursor_enabled():
             if title in ('Guard • подробное состояние','🩺 Диагностика Guard'):
                 hint=('Проверки выполняются на этой ноде.' if title.startswith('Guard')
@@ -136,8 +149,12 @@ class TerminalUI(original.UI):
 
 def cursor_menu(title,text,items,cancel,refresh=None,summary=None):
     visible=[item for item in items if not (item[0]=='exit' and item[1].startswith('🚪'))]
+    guide={}
+    if summary or title=='Пользователи':
+        from menu_workspace import record_guides
+        guide=record_guides(visible,guard=bool(summary))
     key=console.cursor(title,[(str(i),label) for i,(_,label) in enumerate(visible,1)],
-                       text,cancel=cancel,refresh=refresh,summary=summary,shortcuts=('S',) if summary else ())
+                       text,cancel=cancel,refresh=refresh,summary=summary,shortcuts=('S',) if summary else (),guide=guide)
     if key=='M':raise original.MainMenu()
     if key=='0':raise original.Cancelled()
     return visible[int(key)-1][0]
@@ -475,6 +492,28 @@ def guard_command(*arguments):
     if not isinstance(value,dict):raise RuntimeError('Guard вернул неожиданный формат')
     return value
 
+def menu_guard_command(*args):
+    # The imported dialogs assume complete plans. Reject an incompatible
+    # Guard response before showing a confirmation or requesting changes.
+    report=guard_command(*args)
+    def lines(key):
+        value=report.get(key)
+        return isinstance(value,list) and all(isinstance(v,str) for v in value)
+    def present(key):
+        return isinstance(report.get(key),str) and bool(report[key].strip())
+    if args[:2]==('exceptions','--plan'):
+        if (not present('address') or not isinstance(report.get('ban_state_complete'),bool)
+                or not isinstance(report.get('limitation'),str)
+                or not all(lines(k) for k in ('policy_diff','remaining_trust_sources','existing_fail2ban_bans'))
+                or (report.get('config_diff') and not lines('config_diff'))
+                or (report.get('can_apply_safely') and not present('plan_id'))):
+            raise RuntimeError('Guard прислал неполный план исключения. Адрес не изменён.')
+    elif args[:2]==('ssh-port','plan'):
+        if not (present('plan_id') and lines('changes') and report['changes'] and present('rollback')):
+            raise RuntimeError('Guard прислал неполный план. Проверьте состояние SSH в диагностике.')
+    return report
+
+
 def guard_peers(ui):
     import management_ui as native
     nodes=native.peer_nodes()
@@ -527,7 +566,21 @@ def guard(node=None):
     original_status_details=original.guard_security_home
     original_dashboard=original.guard_dashboard_menu
     def dashboard(ui,report,hours,items):
-        items=[(key,'🌍 Guard на другой ноде' if key=='nodes' else label) for key,label in items]
+        labels={
+            'overview':'📊 Состояние защиты и последние проверки',
+            'groups':'🔍 Попытки входа по SSH и веб-атаки',
+            'blocked':'⛔ Заблокированные адреса и подсети',
+            'history':'📋 История событий и решений',
+            'sources':'🌐 Внешние списки угроз',
+            'settings':'⚙ Настройки SSH, веб-защиты и исключений',
+            'rules':'📐 Правила блокировки и сроки',
+            'diagnostics':'🩺 Проверить работу Guard',
+            'live':'▶ Следить за событиями',
+            'refresh':'🔄 Обновить сводку сейчас',
+            'period':'📅 Период сводки',
+            'nodes':'🌍 Guard на другой ноде',
+        }
+        items=[(key,labels.get(key,label)) for key,label in items]
         choice,value=guard_pages(original_dashboard,ui,report,hours,items+[('media_auth','🔐 Защита входа Lampac / TorrServer')])
         if choice=='media_auth':
             native.run_visible(['python3','/opt/dkbox2/scripts/media_guard_menu.py'])
@@ -536,7 +589,7 @@ def guard(node=None):
     try:
         with bindings(STATE=Path('/etc/dkbox2/management.json'),
                       NODE_JOB_MANAGER=Path('/opt/dkbox2/scripts/management_jobs.py'),
-                      guard_command=guard_command,load=load_state,
+                      guard_command=menu_guard_command,load=load_state,
                       guard_nodes_menu=guard_peers,guard_run_web_test=guard_web_check,
                       guard_dashboard_menu=dashboard,
                       guard_home_summary=lambda report:original_home_summary(report)+'\n\n'+dns_summary()+'\n'+media_summary(),
