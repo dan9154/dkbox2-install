@@ -232,6 +232,41 @@ def withdraw(token):
     state['state']='withdrawn';save(token,state);return public(token,state)
 
 
+def wait_video_start(cfg,group):
+    import warp_reserve as reserve,warp_reserve_health as health
+    until=time.monotonic()+60
+    while time.monotonic()<until:
+        tag=reserve.selected_tag(health.api(cfg),group)
+        if tag and tag!=group+'-closed':
+            return
+        time.sleep(1)
+    raise ValueError('Таймер ещё не подтвердил запасной WARP для YouTube')
+
+
+def verify_video_stage(cfg,profile):
+    # The checked YouTube route may be a live spare on an IPv4-only host.
+    # Check the effective override, never just the configured native family.
+    import warp_region,warp_region_pool as pool,warp_reserve as reserve,warp_reserve_health as health
+    group=warp_region.prefix(profile)+'youtube-RU-reserve'
+    selected=lambda:reserve.selected_tag(health.api(cfg),group)
+    tag=selected()
+    if not tag or tag==group+'-closed':
+        raise ValueError('Выход YouTube ещё не подтверждён')
+    if tag in (group+'-primary',group+'-fallback'):
+        out,=[o for o in cfg['outbounds'] if o['tag']==tag]
+        port=health.local_port(out)
+        if port not in (19640,19660):raise ValueError('Неизвестный выход YouTube')
+        result=pool.measured(port)
+    else:
+        info=json.loads(health.STATE.read_bytes())['groups'][group]
+        ports=[p for p,o in pool.active_extras(cfg,group,info).items() if o['tag']==tag]
+        if len(ports)!=1 or not pool.status(cfg,profile).get('extra') or ports[0] not in pool.discover():
+            raise ValueError('Запасной выход YouTube не подтверждён')
+        result=pool.probe(ports[0])
+    if not result.get('ok') or not result.get('comments_api') or selected()!=tag:
+        raise ValueError('Выход YouTube изменился или не прошёл проверку комментариев')
+
+
 def configure(request):
     import warp_chain_model as forward
     import warp_stage_policy
@@ -284,7 +319,15 @@ def configure(request):
         state['forward']['baseline']=tx.digest(json.dumps(json.loads(original),sort_keys=True).encode())
     save(token,state)
     apply(candidate,original)
-    verify(state);state['forward']['state']='ready';save(token,state)
+    verify(state)
+    if single:
+        # The reserved route starts closed. Do not test a different listener
+        # while the observer is still attaching an approved spare.
+        rows=warp_reserve_health.groups(candidate)
+        key=warp_region.prefix('stage-'+token)+'youtube-RU-reserve'
+        if any(r['tag']==key and r.get('closed_start') for r in rows):
+            wait_video_start(candidate,key)
+    state['forward']['state']='ready';save(token,state)
     return public(token,state)
 
 
@@ -473,6 +516,9 @@ def handle(request):
         if action=='warp-check':
             import warp_chain_model
             status=warp_action({'action':'warp-status','operation':token})
+            if status.get('region_default')=='RU' and status.get('region')=='youtube-RU':
+                verify_video_stage(json.loads(CONFIG.read_bytes()),'stage-'+token)
+                return {'ok':True}
             if status.get('region_default')=='RU' and status.get('reserve'):
                 import warp_region_pool as pool,warp_reserve as reserve,warp_reserve_health as health
                 cfg=json.loads(CONFIG.read_bytes())

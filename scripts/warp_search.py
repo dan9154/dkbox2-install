@@ -383,6 +383,22 @@ def pick(ports,checks,history,now,all_traffic,paths=None,quality=None):
     return min(choices)[-2:]
 
 
+def slot_gate(port):
+    # Only the search worker creates these files, under the legacy writer
+    # lock. Until its first new tick, quick checks use legacy locking only.
+    files(port)
+    return slots.ROOT/('.region-'+str(port)+'.lock')
+
+
+def rotate_idle(port, action):
+    # Hold through final unused() check, restart and rollback. Never wait for
+    # a reader: a newly selected exit is no longer an idle one.
+    with slot_gate(port).open('a') as gate:
+        try:fcntl.flock(gate,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:return 'busy'
+        return action()
+
+
 def tick():
     if not enabled_node():
         return 'disabled'
@@ -398,7 +414,8 @@ def tick():
         policy=json.loads(POLICY.read_bytes())
         port=policy['port']
         ports=(port,19743) if policy.get('live') and policy.get('spare')==19743 and port!=19743 else (port,)
-        for p in ports:files(p)
+        for p in ports:
+            with slot_gate(p).open('a'):pass
         prev=json.loads(STATE.read_bytes()) if STATE.exists() else {}
         history=prev.get('slots',{str(prev.get('port',port)):prev})
         now=time.time()
@@ -411,9 +428,13 @@ def tick():
             port=json.loads(BACKUP.read_bytes())['inbounds'][0]['port']
             if port not in ports:raise ValueError('Резервная копия от другого выхода')
             # The observer might have selected the candidate since a crash.
-            if not unused(port):return record('busy')
-            restore(port)
-            return record('restored',next=now+1800)
+            def recover():
+                if not unused(port):return 'busy'
+                restore(port)
+                return 'restored'
+            status=rotate_idle(port,recover)
+            if status=='busy':return record(status)
+            return record(status,next=now+1800)
         ready=pool.discover()
         available=[p for p in ports if p in ready]
         if not available:return record('offline')
@@ -446,7 +467,8 @@ def tick():
         if target==current:
             return record('waiting')
         attempt=prev.get('attempt',0)+1
-        status=switch(port,raw,target)
+        status=rotate_idle(port,lambda:switch(port,raw,target))
+        if status=='busy':return record(status)
         return record(status,attempt=attempt,next=now+min(3600,600*attempt),
                       rejected_endpoint=target if status=='restored' else None,
                       sample_at=checks['region:'+str(port)]['checked_at'])

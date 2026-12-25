@@ -387,14 +387,22 @@ def headers(packages, full=False, incy=True, supported=True, title=None, geo_hos
 PROFILE_FILES=['pilot-client.json']+['direct-ru-xhttp-client.json','direct-ru-mlkem-client.json','direct-ru-xhttp-reality-client.json','direct-ru-ws-client.json','direct-ru-grpc-client.json','direct-fi-client.json','direct-fi-xhttp-client.json','direct-fi-ws-client.json','direct-fi-grpc-client.json','direct-fi-mlkem-client.json','direct-fi-xhttp-reality-client.json','direct-nl-client.json','direct-nl-xhttp-client.json','direct-nl-mlkem-client.json','direct-nl-xhttp-reality-client.json','direct-nl-ws-client.json','direct-nl-grpc-client.json','direct-de-client.json','direct-de-xhttp-client.json','direct-de-mlkem-client.json','direct-de-xhttp-reality-client.json','direct-de-ws-client.json','direct-de-grpc-client.json','cascade-fi-v4-client.json','cascade-fi-v6-client.json','cascade-fi-auto-client.json','cascade-nl-v4-client.json','cascade-de-v4-client.json','cascade-de-v6-client.json','cascade-de-auto-client.json','cascade-mixed-fi-tls-v4-client.json','cascade-mixed-fi-mlkem-v4-client.json','cascade-mixed-de-tls-v4-client.json','cascade-mixed-de-mlkem-v4-client.json','cascade-mixed-nl-tls-v4-client.json','cascade-mixed-nl-mlkem-v4-client.json','cascade-mixed-nl-reality-v4-client.json','cascade-mixed-fi-reality-v4-client.json','cascade-mixed-de-reality-v4-client.json']
 
 
-def load_catalog(creds):
+def management_catalog(creds):
     from cluster_users import catalog_directory
     central=catalog_directory(creds);catalog={}
     for source in dict.fromkeys((creds,central)):
         discovered={p.name for pattern in ('cascade-*-client.json','direct-*-client.json') for p in source.glob(pattern)}
         names=PROFILE_FILES+sorted(name for name in discovered if name not in PROFILE_FILES)
         catalog.update({Path(name).stem:json.loads((source/name).read_text()) for name in names if (source/name).exists()})
-    return dict(sorted(catalog.items(),key=lambda item:profile_order(item[1])))
+    return catalog
+
+
+def load_catalog(creds):
+    catalog=management_catalog(creds)
+    # Staged WARP routes are visible to the management plane for probing,
+    # but must not be sent to a client or a replica before final acceptance.
+    visible=((key,item) for key,item in catalog.items() if 'warp_pending' not in item)
+    return dict(sorted(visible,key=lambda item:profile_order(item[1])))
 
 
 def profile_order(c):

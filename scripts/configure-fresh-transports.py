@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Create and locally check six owner transports only inside a fresh transaction."""
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,51 @@ ROOT=Path(__file__).resolve().parents[1]
 
 
 def run(*args,**kwargs):return subprocess.run(args,check=True,capture_output=True,timeout=90,env=dict(os.environ,XRAY_LOCATION_ASSET='/var/lib/dkbox2/geo/current'),**kwargs)
+
+
+SYSTEM_CA = Path('/etc/ssl/certs/ca-certificates.crt')
+IDENTITY = 'https://api.ipify.org'
+PRIVATE_NETS = tuple(map(ipaddress.IPv4Network, ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')))
+
+
+class ProbeError(RuntimeError):
+    """Only fixed labels and numeric status codes may enter the install log."""
+
+
+def expected_answers(node):
+    if node.get('routing_region','ru' if node['node']=='ru' else 'foreign') == 'ru':
+        return ['-o','/dev/null','-w','%{http_code}','https://yandex.ru/'], ('200','302')
+    expected = ipaddress.IPv4Address(node['ipv4'])
+    if any(expected in network for network in PRIVATE_NETS):
+        # A local VM behind NAT has a different external IP. Establish it
+        # independently once, never from the profile under test.
+        try:
+            result = run('curl','-q','-4','--noproxy','*','-fsS','--max-time','20',IDENTITY)
+            expected = ipaddress.IPv4Address(result.stdout.decode('ascii').strip())
+        except (ValueError, subprocess.SubprocessError, OSError):
+            raise ProbeError('Cannot determine public IPv4 behind NAT') from None
+        if not expected.is_global or expected.is_multicast:
+            raise ProbeError('Invalid public IPv4 behind NAT')
+    return [IDENTITY], (str(expected),)
+
+
+def local_proxy(proxy):
+    proxy['settings']['vnext'][0]['address']='127.0.0.1'
+    stream = proxy['streamSettings']
+    if stream.get('security') == 'tls' and SYSTEM_CA.is_file():
+        stream['tlsSettings']['certificates']=[{'usage':'verify','certificateFile':str(SYSTEM_CA)}]
+    return proxy
+
+
+def check_response(port, target, expected):
+    try:
+        # Never let no_proxy or a user curlrc bypass the SOCKS client.
+        result = run('curl','-q','-sS','--max-time','20','--noproxy','',
+                     '--proxy','socks5h://127.0.0.1:'+str(port),*target)
+    except subprocess.CalledProcessError as exc:
+        raise ProbeError('curl exit '+str(exc.returncode)) from None
+    if result.stdout.strip() not in [value.encode('ascii') for value in expected]:
+        raise ProbeError('Unexpected HTTP status' if len(target)>1 else 'Unexpected exit IPv4')
 
 
 def main():
@@ -39,6 +85,7 @@ def main():
         'subprocess.run(["nginx","-t"],check=True)\nsubprocess.run(["systemctl","daemon-reload"],check=True)\nsubprocess.run(["systemctl","reload","nginx"],check=True)\nsubprocess.run(["systemctl","restart","dkbox-xray","dkbox2-subscription"],check=True)\n')
     trial=backup/'candidate.json';atomic(trial,json.dumps(config).encode());run('/usr/local/lib/dkbox-xray/xray','run','-test','-c',str(trial))
     timer=backup.name;run('systemd-run','--unit='+timer,'--on-active='+safety.rollback_window(timer),*safety.timer_command(timer,['/usr/bin/python3',str(rollback)]))
+    step='service activation'
     try:
         atomic(cover,nginx.encode(),cover.stat());run('nginx','-t');atomic(server,json.dumps(config).encode(),server.stat())
         for name,value in clients.items():atomic(base/name,json.dumps(value).encode())
@@ -50,29 +97,32 @@ def main():
         # Real local client traffic; these are not external ISP/DPI tests.
         import subscription
         results=[]
+        step='egress check'
+        target,expected=expected_answers(node)
         for name,value in {'pilot-client.json':pilot,**clients}.items():
-            proxy=subscription.full_config(value)['outbounds'][0];proxy['settings']['vnext'][0]['address']='127.0.0.1'
+            step='RAW' if name=='pilot-client.json' else ('ML-KEM' if value.get('encryption') else value['transport'])
+            proxy=local_proxy(subscription.full_config(value)['outbounds'][0])
             with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
             with tempfile.TemporaryDirectory(prefix='dkbox-fresh-probe-') as tmp:
                 path=Path(tmp)/'client.json';atomic(path,json.dumps({'log':{'loglevel':'error'},'inbounds':[{'port':port,'listen':'127.0.0.1','protocol':'socks','settings':{'auth':'noauth'}}],'outbounds':[proxy]}).encode())
                 process=subprocess.Popen(['/usr/local/lib/dkbox-xray/xray','run','-c',str(path)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
                 try:
                     for _ in range(50):
-                        if process.poll() is not None:raise RuntimeError('Probe client failed to start')
+                        if process.poll() is not None:raise ProbeError('Probe client failed to start')
                         try:
                             with socket.create_connection(('127.0.0.1',port),.2):break
                         except OSError:time.sleep(.1)
-                    target=['-o','/dev/null','-w','%{http_code}','https://yandex.ru/'] if node.get('routing_region','ru' if node['node']=='ru' else 'foreign')=='ru' else ['https://api.ipify.org']
-                    answer=run('curl','-sS','--max-time','20','--proxy','socks5h://127.0.0.1:'+str(port),*target).stdout.decode().strip()
-                    if answer not in (['200','302'] if len(target)>1 else [node['ipv4']]):raise RuntimeError('Local transport output check failed')
+                    check_response(port,target,expected)
                     results.append({'profile':name,'passed':True})
                 finally:
                     process.terminate()
                     try:process.wait(5)
                     except subprocess.TimeoutExpired:process.kill();process.wait()
         atomic(backup/'local-checks.json',json.dumps(results).encode())
-    except BaseException:
-        run('/usr/bin/python3',str(rollback));raise RuntimeError('Fresh transports failed; previous stage restored, private output suppressed') from None
+    except BaseException as exc:
+        run('/usr/bin/python3',str(rollback))
+        reason=str(exc) if isinstance(exc,ProbeError) else type(exc).__name__
+        raise RuntimeError(f'Fresh transports failed at {step} ({reason}); previous stage restored, private output suppressed') from None
     print(json.dumps({'transports':6,'local_traffic_checks':6,'external_acceptance_required':True,'backup':str(backup)}))
 
 

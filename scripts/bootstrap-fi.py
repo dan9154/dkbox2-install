@@ -8,12 +8,25 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 from node_config import load_node
 from install_progress import emit
 
 ROOT=Path(__file__).resolve().parent.parent
 
 def run(*args):
+    if args[:2]==('apt-get','install'):
+        args=('apt-get','-o','DPkg::Lock::Timeout=900',*args[1:])
+    if args==('apt-get','update'):
+        deadline=time.monotonic()+900
+        while True:
+            result=subprocess.run(args,stderr=subprocess.PIPE,env=dict(os.environ,LC_ALL='C'))
+            if result.stderr: print(result.stderr.decode(errors='replace'),file=sys.stderr,flush=True)
+            if result.returncode==0:return
+            if b'/var/lib/apt/lists/lock' not in result.stderr or time.monotonic()>=deadline:
+                result.check_returncode()
+            print('Ubuntu обновляет список пакетов. Повтор через 5 секунд.',flush=True)
+            time.sleep(5)
     subprocess.run(args,check=True)
 
 def main():

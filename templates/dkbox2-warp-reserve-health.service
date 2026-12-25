@@ -1,5 +1,6 @@
 [Unit]
 Description=DKBOX YouTube reserve health
+Wants=dkbox2-warp-quick.service
 After=network-online.target
 [Service]
 Type=oneshot

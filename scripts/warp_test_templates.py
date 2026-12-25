@@ -96,6 +96,8 @@ def match(spec):
 
 
 def enrollment(entry,exit,left,right,source,target,existing,*,pair=DEFAULT,regional=False):
+    from cascade_batch import private
+    private_target=private(right['relay']['ipv4'])
     a=left['node'].get('warp',{});b=right['node'].get('warp',{})
     available=set(a.get('slots',[]));remote=set(b.get('slots',[]))
     addresses=right['relay']['ipv6'] if left['relay']['ipv6'] else []
@@ -113,9 +115,17 @@ def enrollment(entry,exit,left,right,source,target,existing,*,pair=DEFAULT,regio
             continue
         if pair==DEFAULT and [exit,row['metadata']['mode']] in a.get('tests',[]):continue
         reason=None
-        extra=b.get('regional_extra_ready') and bool(remote.intersection(b.get('installed',remote),{'ipv4-only','ipv6-only'}))
-        if number in (1,3,4,5,6,7) and not select(available):reason='нет исправного WARP на входе'
-        elif number!=5 and not select(remote):reason='нет исправного WARP на выходе'
+        native=set(b.get('installed',remote)).intersection({'ipv4-only','ipv6-only'})
+        transport=b.get('regional_transport')
+        # Scheme 7 can start closed and wait for a verified dynamic listener.
+        # This exception never enables inter-hop, generic AUTO or all-traffic rules.
+        spare_only=bool(number==7 and regional and b.get('regional_extra_ready')
+                        and native=={transport} and transport not in remote)
+        extra=b.get('regional_extra_ready') and (spare_only or bool(remote & native))
+        if private_target and number in (4,5,6):
+            reason='WARP между нодами требует публичного адреса выхода'
+        elif number in (1,3,4,5,6,7) and not select(available):reason='нет исправного WARP на входе'
+        elif number!=5 and not select(remote) and not spare_only:reason='нет исправного WARP на выходе'
         elif number==7 and regional and 'regional_ready' in b and not remote.intersection(b['regional_ready']) and not extra:
             reason='нет подтверждённого выхода YouTube с доступными комментариями'
         if reason:
@@ -133,7 +143,10 @@ def enrollment(entry,exit,left,right,source,target,existing,*,pair=DEFAULT,regio
             if number==7:
                 preferred=b.get('regional_preferred')
                 usable=remote.intersection(b.get('regional_ready',remote))
-                if not usable and extra:usable=remote.intersection({'ipv4-only','ipv6-only'})
+                if spare_only:
+                    usable={transport}
+                    row['regional_only']=True
+                elif not usable and extra:usable=remote.intersection({'ipv4-only','ipv6-only'})
                 last=next((f for f in (preferred,'ipv4-only','ipv6-only') if f in usable and f in ('ipv4-only','ipv6-only')),last)
                 if last in ('ipv4-only','ipv6-only'):
                     other='ipv6-only' if last=='ipv4-only' else 'ipv4-only'

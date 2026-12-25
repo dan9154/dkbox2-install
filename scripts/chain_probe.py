@@ -69,6 +69,8 @@ def probe_config(original, expected_ipv4, core='/usr/local/lib/dkbox-xray/xray',
 def _probe_once(original, expected_ipv4, core, assets):
     expected=str(ipaddress.IPv4Address(expected_ipv4))
     config=copy.deepcopy(original)
+    from cascade_batch import trust_internal
+    trust_internal(config['outbounds'][0])
     with socket.socket() as sock:
         sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
     config['inbounds']=[{'tag':'probe','listen':'127.0.0.1','port':port,'protocol':'socks','settings':{'auth':'noauth','udp':True}}]
@@ -89,7 +91,7 @@ def _probe_once(original, expected_ipv4, core, assets):
                     with socket.create_connection(('127.0.0.1',port),.2):break
                 except OSError:time.sleep(.1)
             else:raise TimeoutError('Probe core not ready')
-            args=['curl','--noproxy','','--socks5-hostname','127.0.0.1:'+str(port),'--connect-timeout','8','--max-time','18','-fsS']
+            args=['curl','-q','--noproxy','','--socks5-hostname','127.0.0.1:'+str(port),'--connect-timeout','8','--max-time','18','-fsS']
             response=subprocess.run(args+['https://api.ipify.org'],check=True,capture_output=True,timeout=22)
             address=str(ipaddress.IPv4Address(response.stdout.decode().strip()))
             if address!=expected:raise ValueError('Unexpected cascade exit IPv4')

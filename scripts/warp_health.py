@@ -258,6 +258,14 @@ def diagnose(port, video, *, remote=False, address=None):
             if (not p.returncode and code in ('301','302','303','307','308')
                     and len(fields)==4 and challenge_redirect(fields[3])):
                 report['rejection']='automated_queries'
+            elif not p.returncode and code in ('301','302','303','307','308') and len(fields)==4:
+                from urllib.parse import urlsplit
+                try:
+                    dest=urlsplit(fields[3])
+                    if (dest.scheme=='https' and dest.username is None and dest.port in (None,443)
+                            and dest.hostname in ('consent.youtube.com','consent.google.com')):
+                        report['rejection']='consent_required'
+                except ValueError:pass
             return report
         rate=page_rate(fields[:3])
         if rate:report['page_kbps']=rate

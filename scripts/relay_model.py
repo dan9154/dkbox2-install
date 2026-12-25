@@ -50,6 +50,9 @@ def outbound(offer,address,tag):
     from connection_codec import full_config
     profile=copy.deepcopy(offer['profile']);profile['dial_ipv4']=str(ipaddress.ip_address(address))
     result=full_config(profile)['outbounds'][0];result['tag']=tag
+    if result.get('streamSettings',{}).get('security')=='tls':
+        from cascade_batch import trust_internal
+        trust_internal(result)
     # Persist a verified address pair inside the owned outbound, not in client links.
     other = offer.get('ipv6') if ipaddress.ip_address(address).version == 4 else offer['profile'].get('dial_ipv4')
     if other:

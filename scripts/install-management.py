@@ -75,6 +75,8 @@ def main():
     launcher=Path('/usr/local/bin/dkbox2')
     if launcher.exists() and not launcher.with_suffix('.before-management').exists():shutil.copy2(launcher,launcher.with_suffix('.before-management'))
     launcher.write_text('#!/bin/sh\nexec python3 /opt/dkbox2/scripts/dkbox2-menu.py "$@"\n');launcher.chmod(0o755)
+    quick='dkbox2-warp-quick.service'
+    shutil.copyfile(ROOT/'templates'/quick,Path('/etc/systemd/system')/quick)
     for suffix in ('.service','.timer'):
         for unit in ('dkbox2-warp-reserve-health','dkbox2-video-client'):
             name=unit+suffix

@@ -2,7 +2,7 @@
 set -euo pipefail
 umask 077
 
-RELEASE_VERSION='0.1.4-rc.11'
+RELEASE_VERSION='0.1.4-rc.21'
 REPOSITORY='dan9154/dkbox2-install'
 VERIFIER_SHA256='ee14be396e7691abe0fb4430cc00f78a220efc8482f6ba55778308655e996938'
 VERIFY_ONLY=0
@@ -30,8 +30,21 @@ if [[ "$VERIFY_ONLY" == 0 ]]; then
   [[ -t 0 ]] || { printf 'Требуется интерактивная SSH-сессия. Не передавайте скрипт через curl | bash.\n' >&2; exit 1; }
   exec 9>/run/lock/dkbox2-bootstrap.lock
   flock -n 9 || { printf 'Установка уже выполняется.\n' >&2; exit 1; }
-  apt-get update -qq
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 openssl ca-certificates curl
+  # A freshly booted Ubuntu guest may still be installing security updates.
+  # Only retry contention on the package list. Never remove apt locks.
+  printf 'DKBOX · 1/2 · Обновляем список пакетов Ubuntu. Мастер откроется автоматически.\n'
+  wait_until=$((SECONDS + 900))
+  until message=$(LC_ALL=C apt-get update -qq 2>&1); do
+    printf '%s\n' "$message" >&2
+    [[ "$message" == *'/var/lib/apt/lists/lock'* && $SECONDS -lt $wait_until ]] || exit 1
+    printf 'Ubuntu обновляет список пакетов. Повтор через 5 секунд.\n'
+    sleep 5
+  done
+  if [[ -n "$message" ]]; then printf '%s\n' "$message" >&2; fi
+  printf 'DKBOX · 2/2 · Проверяем пакеты для запуска мастера.\n'
+  printf 'Если Ubuntu уже устанавливает обновления, дождитесь освобождения apt (до 15 минут). Нажимать ничего не нужно.\n'
+  # Keep native progress visible, including the elapsed dpkg lock wait.
+  DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get -o DPkg::Lock::Timeout=900 install -y python3 openssl ca-certificates curl
   total_memory=$(awk '/^(MemTotal|SwapTotal):/ {total+=$2} END {print total}' /proc/meminfo)
   if (( total_memory < 2097152 )); then
     swap_mib=$(( ((2097152 - total_memory + 524287) / 524288) * 512 ))

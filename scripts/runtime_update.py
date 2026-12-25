@@ -465,6 +465,28 @@ class Updater:
     def rollback(self, identifier):
         with self.lock(): return self._rollback(identifier)
 
+    def install_quick_unit(self, state):
+        # Older updaters only copied units already present in the receipt.
+        # Accept runs the new engine, so journal the additional file here.
+        unit='dkbox2-warp-quick.service'
+        dest='/etc/systemd/system/'+unit
+        files=state['new_receipt']['files']
+        source='templates/'+unit
+        signed=files.get('/opt/dkbox2/'+source)
+        if not signed or dest in files or '/etc/systemd/system/dkbox2-warp-reserve-health.service' not in files:
+            return
+        target=self.safe(dest)
+        if target.exists():
+            raise ValueError('Unowned systemd unit: '+dest)
+        digest=signed['sha256']
+        state['changes'].append(dict(path=dest,before=None,after=digest,source=source,
+                                     mode=0o644,uid=0,gid=0))
+        files[dest]=dict(source=source,sha256=digest)
+        self.save(state['id'],state)
+        atomic(target,(self.root/source).read_bytes(),0o644)
+        if sha(target)!=digest: raise ValueError('Installed unit differs from signed template')
+        self.services.run('systemctl','daemon-reload')
+
     def accept(self, identifier, external_tested=False):
         with self.lock():
             state = self.read(identifier)
@@ -482,6 +504,7 @@ class Updater:
                 # The previous public updater runs apply() from its old process.
                 # accept() is the first invocation of the newly installed code.
                 WarpUpgrade(self,state).apply()
+                self.install_quick_unit(state)
                 if time.time()>=state['deadline']: raise TimeoutError('Истекло время проверки обновления')
                 if not self.protected_matches(state): raise ValueError('Изменились защищённые настройки')
             except BaseException:

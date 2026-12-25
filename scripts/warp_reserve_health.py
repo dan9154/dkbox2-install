@@ -1,6 +1,7 @@
 """Service and transport probes; bounded override of owned Xray reserve groups only."""
 import json,time,subprocess,hashlib,ipaddress,copy,tempfile,os,socket
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 import warp_health
 from native_transaction import atomic
@@ -406,7 +407,7 @@ def probe_delay(sample,active,recovering):
  # rotation and reduce retries while keeping its sample under the 300s TTL.
  if sample.get('reason')=='redirect':return 240
  if sample.get('reason')=='login_required':return 180 if active else 240
- if sample.get('reason') in ('probe_core_unavailable','probe_failed'):return 15
+ if sample.get('reason') in ('probe_core_unavailable','probe_failed','warp_unconfirmed','page_transfer_failed'):return 15
  if sample.get('reason') in ('rejected','unavailable_or_schema_changed'):return 30
  return (45 if recovering else 90) if active else 240
 
@@ -467,11 +468,50 @@ def peer_rechecks(config,rows,selected,old,now):
  return result
 
 
+def video_ping(port):
+ # Transport hint only. A 204 must never validate comments or renew a cached result.
+ p=subprocess.run(['curl','-q','--noproxy','','--socks5-hostname','127.0.0.1:'+str(port),
+                   '--max-time','3','--max-filesize','4096','-sS','-o','/dev/null',
+                   '-w','%{http_code}','https://www.youtube.com/generate_204'],
+                  timeout=5,capture_output=True)
+ return not p.returncode and p.stdout==b'204'
+
+
+def active_peer_hint(rows,old,now,targets,selected,due):
+ # At most one lightweight HTTPS check per cycle. Rotate active peers.
+ candidates=set()
+ for r in rows:
+  if not (r.get('entry_search') and r.get('recovering')) or r.get('active_extra'):continue
+  key='region:route:'+r['fallback']
+  sample=old.get(key,{})
+  if (key in targets and not due(key) and sample.get('ok') and sample.get('comments_api')
+      and sample.get('http_code')==200 and now-sample.get('checked_at',now)>=3
+      and sample.get('path')==selected.get(r['fallback'],r['fallback'])):
+   candidates.add(key)
+ if candidates:return sorted(candidates)[int(now//10)%len(candidates)]
+
+
+def unavailable_local(shared,listening,root,now):
+ # A closed selector is stronger evidence than a cached successful response.
+ # The two native families are optional. Never retry a missing one as a
+ # failed YouTube request. Destination AAAA checks over IPv4 remain valid.
+ if not shared:return {}
+ result={}
+ for port,family in ((19640,'ipv4-only'),(19660,'ipv6-only'),(19680,'auto')):
+  if str(port) in listening:continue
+  reason='listener_down' if (root/family/'config.json').is_file() else 'not_installed'
+  result[port]=dict(ok=False,reason=reason,checked_at=now)
+ return result
+
+
 def observations(config,rows,old,now):
  targets={}
- # Only a pending, attached, preferred exit qualifies for a faster second
- # observation. Shared exits are still probed once per cycle across profiles.
+ # An unserved closed route may also confirm an attached non-preferred exit.
+ # Sharing still limits checks to one per port per cycle.
  confirming={r['confirm_extra'] for r in rows if r.get('confirm_extra') in r.get('extras',{})}
+ for r in rows:
+  if r.get('closed_start') and r.get('awaiting_video'):
+   confirming.update(r.get('extras',{}))
  # Observe installed local slots even when no profile has been assigned yet.
  import warp_auto
  shared=warp_auto.shared()
@@ -480,6 +520,7 @@ def observations(config,rows,old,now):
   try:
    with socket.create_connection(('127.0.0.1',port),timeout=.1):targets[str(port)]=('local',port)
   except OSError:pass
+ unavailable=unavailable_local(shared,targets,warp_auto.ROOT.parent,now)
  out={o['tag']:o for o in config.get('outbounds',[])}
  for row in rows:
   targets[str(row['port'])]=('local',row['port'])
@@ -537,6 +578,11 @@ def observations(config,rows,old,now):
    key='region:'+str(port)
    regional.add(key)
    targets[key]=('extra',port)
+   if shared and port in extra_ports:
+    try:
+     with socket.create_connection(('127.0.0.1',port),timeout=.15):pass
+    except OSError:
+     unavailable[port]=dict(ok=False,reason='listener_down',checked_at=now)
  retry=peer_rechecks(probe_config,rows,selected,old,now)
  for r in rows:
   if not r.get('entry_search'):continue
@@ -556,8 +602,12 @@ def observations(config,rows,old,now):
  routes=sorted((k for k,v in targets.items() if v[0]=='route' and due(k)),
                key=lambda k:old.get(k,{}).get('checked_at',0))
  budget=set(routes[:6])
+ hint=active_peer_hint(rows,old,now,targets,selected,due) if len(budget)<6 else None
+ if hint:budget.add(hint)
  def check(item,force=False):
   key,(kind,target)=item;cached=old.get(key,{})
+  if kind in ('local','extra') and target in unavailable:return key,unavailable[target].copy()
+  if cached.get('reason') in ('listener_down','not_installed'):cached={}
   if kind=='extra' and not warp_region_pool.current_sample(target,cached):cached={}
   path=selected.get(target,target)
   if path is None:return key,{'ok':False,'reason':'route_unknown','checked_at':now}
@@ -569,7 +619,13 @@ def observations(config,rows,old,now):
   if regional and kind=='route' and key not in budget and not force and due(key):
    if 0<=now-cached.get('checked_at',0)<=300:return key,cached
    return key,{'ok':False,'reason':'deferred','checked_at':0}
-  if not force and key not in retry and 'checked_at' in cached and 0<=now-cached['checked_at']<ttl:return key,cached
+  if not force and key not in retry and 'checked_at' in cached and 0<=now-cached['checked_at']<ttl:
+   if key!=hint:return key,cached
+   try:
+    if route_probe(probe_config if target in selected else config,path,probe=video_ping) is True:
+     return key,cached
+   except (OSError,ValueError,subprocess.SubprocessError):pass
+   # Only the normal full probe below is allowed to change the decision.
   try:
    if key in regional:
     if kind=='extra':
@@ -590,6 +646,9 @@ def observations(config,rows,old,now):
  paired={k for k,(kind,_) in targets.items() if kind=='local' and 'region:'+k in regional}
  def batch(item):
   key,(kind,target)=item
+  if kind=='local' and target in unavailable:
+   keys=(key,'region:'+key) if key in paired else (key,)
+   return [(k,unavailable[target].copy()) for k in keys]
   if key not in paired:return [check(item)]
   region='region:'+key
   cached=old.get(key,{})
@@ -658,7 +717,8 @@ def observations(config,rows,old,now):
    for port in (19640,19660):
     k='web:'+str(port)
     prior=old.get(k,{})
-    samples[k]=prior if 0<=now-prior.get('checked_at',0)<30 else web_sample(port,samples)
+    if port in unavailable:samples[k]=unavailable[port].copy()
+    else:samples[k]=prior if prior.get('reason') not in ('listener_down','not_installed') and 0<=now-prior.get('checked_at',0)<30 else web_sample(port,samples)
    for port in {p for r in rows if r.get('tag')==WEB_REGION for p in r.get('extras',{})}:
     key='web:'+str(port)
     hint=samples.get('region:'+str(port),{})
@@ -931,16 +991,39 @@ def guard_start(row,value,target,checks,now):
  return target or row['tag']+'-primary'
 
 
+def reserve_read_lock(lock):
+ # The slots checker also takes the writer lock. Its timer can coincide
+ # with several successive health ticks. Wait briefly instead of dropping
+ # an entire interval. Never read or promote a slot during a write.
+ import fcntl
+ for attempt in range(25):
+  try:
+   fcntl.flock(lock,fcntl.LOCK_SH|fcntl.LOCK_NB)
+   return True
+  except BlockingIOError:
+   if attempt==24:return False
+   time.sleep(.25)
+
+
 def tick():
  import warp_region_pool
  port=warp_region_pool.live_port()
  if not port:return monitor()
- import fcntl,warp_search
+ import warp_search
  # Never promote a listener while the search timer is replacing its endpoint.
  with (warp_search.slots.ROOT/'.lock').open('a') as lock:
-  try:fcntl.flock(lock,fcntl.LOCK_SH|fcntl.LOCK_NB)
-  except BlockingIOError:return {'status':'busy'}
+  if not reserve_read_lock(lock):return {'status':'busy'}
   return monitor(warp_region_pool.live_port())
+
+
+@contextmanager
+def publish_lock():
+ # Serialise the final Xray writes, not the slow network observations.
+ import fcntl
+ STATE.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
+ with STATE.with_suffix('.apply.lock').open('a') as lock:
+  fcntl.flock(lock,fcntl.LOCK_EX)
+  yield
 
 
 def monitor(search_port=None):
@@ -954,6 +1037,8 @@ def monitor(search_port=None):
  for r in rows:
   prior=previous.get(r['tag'],{})
   r['recovering']=prior.get('automatic',prior).get('forced',False)
+  if r.get('closed_start') and (not prior.get('applied') or prior.get('selected_port') is None):
+   r['awaiting_video']=True
   r['successes']=prior.get('automatic',prior).get('recovery_successes',0)
  regional_groups(config,rows)
  video_rows(config,rows)
@@ -1017,6 +1102,16 @@ def monitor(search_port=None):
   if ports6:
    apply_video6(endpoint,raw,ports6,state,old.get('video6',{}) if old.get('version')==version else {})
  if search_status:state['search_listener']=search_status
+ with publish_lock():
+  latest=json.loads(STATE.read_bytes()) if STATE.exists() else {}
+  if latest.get('quick_revision')!=old.get('quick_revision'):
+   return {'status':'superseded'}
+  if 'quick_revision' in old:state['quick_revision']=old['quick_revision']
+  return publish(raw,config,rows,endpoint,version,old,previous,state,api_checks,search_port,connected)
+
+
+def publish(raw,config,rows,endpoint,version,old,previous,state,api_checks,search_port,connected):
+ import warp_priority
  if 'region:19640' in api_checks or 'region:19660' in api_checks:
   state['regional_pool']=pool_choice(api_checks,old.get('regional_pool',{}),time.time())
  state['transitions']=old.get('transitions',[])[-96:] if previous else []
@@ -1038,7 +1133,6 @@ def monitor(search_port=None):
    state['groups'][r['tag']]=previous.get(r['tag'],dict(forced=False,status='waiting',applied=False))
    continue
   if r.get('priority'):
-   import warp_priority
    value,target=warp_priority.choose(r,previous.get(r['tag'],{}),api_checks,time.time(),state['video_paths'])
   # The local pool assumes two numeric listeners. A scheme 7 peer
   # must keep its own route probe and may only use extras for video.

@@ -473,6 +473,13 @@ def video_choice(row,previous,value,target,checks,paths,now):
             return (s['failures']=={'v4'} and s['modes'].get('v6','RU')=='RU'
                     and paths.get(k,{}).get('v4',{}).get('reason') in ('login_required','redirect'))
         backups=[k for k in probes if eligible(k)]
+        if (not backups and not base and value.get('status')=='both_unhealthy'
+                and row.get('region')=='remote'):
+            # Both normal paths have failed. A confirmed non-RU WARP is
+            # preferable to a broken route. Never displace a healthy peer.
+            backups=[k for k in probes if k.isdigit() and int(k) in pool.UNITS
+                     and int(k) in row.get('extras',{}) and k not in (primary,fallback)
+                     and probes[k]['modes'].get('name') not in ('?',None)]
         if backups:
             best=min(backups,key=lambda k:(probes[k]['failed'],k!=active,quality_rank(row,k),k))
             chosen=probes[best]

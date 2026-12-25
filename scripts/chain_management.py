@@ -137,7 +137,9 @@ def validate_spec(spec):
     return name, nodes
 
 
-def create(spec):
+def create(spec, *, defer_warp=False):
+    if defer_warp and 'warp_template' not in spec:
+        raise ValueError('Отложенная публикация доступна только для шаблонов WARP')
     with relays.locked():
         if pending() or relays.pending():
             raise ValueError('Recover the pending cascade operation first')
@@ -168,6 +170,7 @@ def create(spec):
                  'deadline': time.time() + 480, 'created': time.time(),
                  'assignment_state':'pending' if spec.get('users') else 'not_requested',
                  'assignment_count':len(spec.get('users',[]))}
+        if defer_warp:state['defer_warp']=True
         save(token, state)
         try:
             offers = []
@@ -208,6 +211,7 @@ def create(spec):
             result = entry_call(nodes[0], {'action': 'create', 'operation': token,
                                             'entry': nodes[0], 'name': name,
                                             'source': spec['source'], 'hops': offers,
+                                            **({'defer_warp':True} if defer_warp else {}),
                                             **({'users':spec['users']} if spec.get('users') else {}),
                                             **{k:spec[k] for k in ('warp','warp_template') if k in spec}})
             if result['state'] != 'awaiting_acceptance' or time.time() + 30 >= result['deadline']:
@@ -346,7 +350,8 @@ def remove(name):
 
 
 def recover_due():
-    result = []
+    import cascade_batch
+    result = cascade_batch.recover_due()
     with relays.locked():
         for item in pending():
             if item['deadline'] > time.time():

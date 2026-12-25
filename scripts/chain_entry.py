@@ -84,11 +84,13 @@ def usable_auto(slot):
 
 def warp_inventory(catalog,node):
     import warp_slots
-    available=[];installed=[]
+    available=[];installed=[];active=[]
     for family in ('ipv4-only','ipv6-only','auto'):
         try:
             slot=warp_slots.status(family)
-            if slot.get('installed'):installed.append(family)
+            if slot.get('installed'):
+                installed.append(family)
+                if slot.get('active') and family!='auto':active.append(family)
             if not slot.get('healthy'):continue
             if family=='auto' and not usable_auto(slot):continue
             available.append(family)
@@ -103,7 +105,12 @@ def warp_inventory(catalog,node):
         if exit:tests.append([exit,test.get('mode')])
     legacy=[key for key,p in catalog.items() if p.get('cascade') and not p.get('managed_route') and not p.get('warp_test')]
     import warp_reserve_health
-    return {'matrix_version':3,'installed':installed,**warp_reserve_health.regional_inventory(),'warp_pairs':node.get('warp_pairs','pick'),'slots':available,'tests':tests,'legacy':legacy,'country':node.get('country_code')}
+    regional=warp_reserve_health.regional_inventory()
+    # Do not advertise a YouTube-only spare as a generic healthy WARP.
+    if regional.get('regional_extra_ready') and len(set(installed)-{'auto'})==1 and active:
+        if active[0] in available or warp_slots.probe(active[0]):
+            regional['regional_transport']=active[0]
+    return {'matrix_version':3,'installed':installed,**regional,'warp_pairs':node.get('warp_pairs','pick'),'slots':available,'tests':tests,'legacy':legacy,'country':node.get('country_code')}
 
 
 def inventory():
@@ -164,6 +171,9 @@ def create(request):
         if request['warp_template'].get('pair',['xhttp','xhttp'])!=[signature(catalog[source]),signature(offer['profile'])]:
             raise ValueError('Транспорты WARP изменились, повторите предпросмотр')
         profile.update(warp_test=metadata,experimental=True)
+        if 'defer_warp' in request:
+            if request['defer_warp'] is not True:raise ValueError('Invalid WARP publication flag')
+            profile['warp_pending']=token
         if h.get('via_warp')=='auto':
             import warp_slot_model
             relay=next(o for o in candidate['outbounds'] if o['tag']==profile['managed_route']['chain']['owned_outbounds'][0])
@@ -195,6 +205,37 @@ def create(request):
             pass
         raise
     return public(state)
+
+
+def publish_warp(token):
+    """Release a verified owner profile without restarting the shared Xray."""
+    state=read(token)
+    if state['intent']!='create' or state['state']!='committed':
+        raise ValueError('Маршрут ещё не подтверждён')
+    with native.lock():
+        path=native.paths(state['name'])['profile']
+        if path.is_symlink():raise ValueError('Unexpected profile link')
+        raw=path.read_bytes()
+        data=json.loads(raw)
+        if not data.get('warp_test') or data.get('managed_route',{}).get('chain',{}).get('operation')!=token:
+            raise ValueError('Профиль изменился')
+        if state.get('warp_published') and 'warp_pending' not in data:
+            return {'ok':True}
+        if 'warp_pending' in data:
+            if data.pop('warp_pending')!=token:raise ValueError('Чужая операция WARP')
+            state['warp_releasing']=True
+            save(token,state)
+            tx.atomic(path,json.dumps(data,ensure_ascii=False).encode(),path.stat())
+        elif not state.get('warp_releasing'):
+            raise ValueError('Нет отложенной публикации WARP')
+        # A retry after a crash between the atomic write and restart must
+        # refresh the credential directory even if the marker is already gone.
+        tx.run(['systemctl','restart','dkbox2-subscription'])
+        tx.run(['systemctl','is-active','--quiet','dkbox2-subscription'])
+        state.pop('warp_releasing',None)
+        state['warp_published']=True
+        save(token,state)
+        return {'ok':True}
 
 
 def remove(request):
@@ -410,7 +451,21 @@ def handle(request):
     if not isinstance(request, dict):
         raise ValueError('Object required')
     action = request.get('action')
-    if action in ('reserve-list','reserve-plan','reserve-apply'):
+    if action=='relay-observation':
+        import cascade_batch as batch
+        if set(request)!={'action','lease'}:raise ValueError('Некорректная сверка')
+        key=relay_model.operation(request['lease'])
+        with batch.relay.locked():
+            state=batch.relay.read(key)
+            addr=load_node(required=True)['ipv4']
+            if state['state'] not in ('offered','committed') or not batch.private(addr):
+                raise ValueError('Нужен подготовленный внутренний выход')
+            return dict(ok=True,internal=addr,address=batch.exit_address(addr),counts=batch.counters([key])[key])
+    if action=='cascade-batch':
+        import cascade_batch
+        return cascade_batch.handle(request)
+    # Profile route lists and managed chain reserves share the plan verb.
+    if action in ('reserve-list','reserve-apply') or (action=='reserve-plan' and 'profile' in request and 'operation' not in request):
         import reserve_routes
         with locked():return reserve_routes.entry(request)
     if action in ('name-list','name-set'):
@@ -431,6 +486,7 @@ def handle(request):
     expected['link-plan']={'action','operation','family'}
     expected['link-set']={'action','operation','family','expected'}
     expected['warp-inventory']={'action'}
+    expected['warp-publish']={'action','operation'}
     expected['warp-probe']={'action','operation','expected_ipv4','exit_warp'}
     expected['profile']={'action','operation'}
     expected.update({'warp-label':{'action','operation','downstream'},'existing-warp-label':{'action','operation','downstream'}})
@@ -454,6 +510,7 @@ def handle(request):
     if action=='create' and 'users' in request:expected['create']=expected['create']|{'users'}
     if action=='create' and 'warp' in request:expected['create']=expected['create']|{'warp'}
     if action=='create' and 'warp_template' in request:expected[action].add('warp_template')
+    if action=='create' and 'warp_template' in request and 'defer_warp' in request:expected[action].add('defer_warp')
     if action not in expected or set(request) != expected[action]:
         raise ValueError('Unsupported chain entry request')
     with locked():
@@ -481,6 +538,8 @@ def handle(request):
         if action in ('reserve-plan','reserve-set'):return reserve_action(request)
         if action in ('warp-status','warp-plan','warp-set','youtube-plan','youtube-set'):return warp_action(request)
         token = relay_model.operation(request['operation'])
+        if action=='warp-publish':
+            return publish_warp(token)
         if action == 'create':
             return create(request)
         if action == 'remove':
@@ -500,7 +559,10 @@ def handle(request):
             state=read(token)
             if state['intent']!='create' or state['state'] not in ('awaiting_acceptance','committed'):
                 raise ValueError('Каскад ещё не применён')
-            profile=json.loads((native.CONFIG/(policy.profile_id(state['name'])+'.json')).read_text())
+            path=native.paths(state['name'])['profile']
+            if state['state']=='awaiting_acceptance' and not path.exists():
+                path=native.BASE/local_transaction(state)/'profile.after'
+            profile=json.loads(path.read_text())
             if profile.get('managed_route',{}).get('chain',{}).get('operation')!=token:
                 raise ValueError('Профиль изменился')
             if action=='warp-probe':
@@ -508,6 +570,9 @@ def handle(request):
                 if type(request['exit_warp']) is not bool or not profile.get('warp_test'):
                     raise ValueError('Требуется управляемый WARP-тест')
                 expected=str(ipaddress.IPv4Address(request['expected_ipv4']))
+                if state['state']=='awaiting_acceptance':
+                    from cascade_batch import ready
+                    ready(json.loads((native.CONFIG/'server.json').read_bytes()))
                 return {'ok':True,**warp_chain_probe.probe_config(connection_codec.full_config(profile),expected,request['exit_warp'])}
             from chain_probe import probe
             return {'ok':True,**probe(profile,request['expected_ipv4'])}

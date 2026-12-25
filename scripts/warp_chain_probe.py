@@ -10,7 +10,24 @@ from warp_health import youtube_api
 
 
 def probe_config(original,expected_exit,exit_warp,core='/usr/local/lib/dkbox-xray/xray',assets='/var/lib/dkbox2/geo/current',*,link_only=False,diagnostic=False):
+    options=dict(link_only=link_only,diagnostic=diagnostic)
+    start=time.monotonic()
+    try:
+        return _probe_once(original,expected_exit,exit_warp,core,assets,**options)
+    except subprocess.CalledProcessError as error:
+        if (link_only or diagnostic or error.returncode!=35 or not error.cmd
+                or error.cmd[0]!='curl' or time.monotonic()-start>8):
+            raise
+    time.sleep(3)
+    result=_probe_once(original,expected_exit,exit_warp,core,assets,**options)
+    return dict(result,attempts=2)
+
+
+def _probe_once(original,expected_exit,exit_warp,core,assets,*,link_only,diagnostic):
     config=copy.deepcopy(original)
+    if config.get('outbounds'):
+        from cascade_batch import trust_internal
+        trust_internal(config['outbounds'][0])
     with socket.socket() as sock:
         sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
     config['inbounds']=[{'tag':'probe','listen':'127.0.0.1','port':port,'protocol':'socks','settings':{'auth':'noauth','udp':True}}]
@@ -28,7 +45,7 @@ def probe_config(original,expected_exit,exit_warp,core='/usr/local/lib/dkbox-xra
                     with socket.create_connection(('127.0.0.1',port),.2):break
                 except OSError:time.sleep(.1)
             else:raise TimeoutError('Probe core not ready')
-            args=['curl','--noproxy','','--socks5-hostname','127.0.0.1:'+str(port),'--connect-timeout','8','--max-time','20','-fsS']
+            args=['curl','-q','--noproxy','','--socks5-hostname','127.0.0.1:'+str(port),'--connect-timeout','8','--max-time','20','-fsS']
             if diagnostic:
                 import ipaddress
                 result={'checked_at':time.time()}

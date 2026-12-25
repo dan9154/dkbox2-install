@@ -121,6 +121,8 @@ def apply(name,config,profile,expected,*,update_link=False):
                 suffix='.after.json' if key=='server' else '.after'
                 tx.atomic(folder/(key+suffix),files[key])
         state={'name':name,'action':action,'state':'applying','before':expected,'after':{k:tx.digest(v) if v is not None else None for k,v in files.items()},'modes':modes,'owners':owners,'deadline':time.time()+300}
+        if action=='create' and profile.get('managed_route',{}).get('chain'):
+            state['staged']={**state['after'],'profile':None,'dropin':None}
         save(token,state);unit='dkbox2-connection-'+token
         try:
             tx.validate('xray',folder/'server.after.json')
@@ -128,12 +130,13 @@ def apply(name,config,profile,expected,*,update_link=False):
             tx.run(['systemctl','is-active','--quiet',unit+'.timer'])
             state['files_started']=True;save(token,state)
             for key,path in paths(name).items():
+                if 'staged' in state and key in ('profile','dropin'):continue
                 if files[key] is None:path.unlink(missing_ok=True)
                 else:
                     tx.atomic(path,files[key],path.stat() if path.exists() else None)
                     if key=='dropin':path.chmod(0o644)
             activate()
-            if snapshot(name)!=state['after']:raise RuntimeError('Published connection checksum mismatch')
+            if snapshot(name)!=state.get('staged',state['after']):raise RuntimeError('Published connection checksum mismatch')
             state['state']='awaiting_acceptance';save(token,state)
         except BaseException:
             _rollback(token);raise
@@ -145,10 +148,22 @@ def accept(token,external_tested):
     with lock():
         state=read(token)
         if state['state']!='awaiting_acceptance' or state['deadline']<=time.time():raise ValueError('Acceptance window closed')
-        if snapshot(state['name'])!=state['after']:raise ValueError('Connection files changed before acceptance')
+        if snapshot(state['name'])!=state.get('staged',state['after']):raise ValueError('Connection files changed before acceptance')
         tx.validate('xray',CONFIG/'server.json');tx.run(['systemctl','is-active','--quiet','dkbox-xray','dkbox2-subscription'])
         if state['deadline']<=time.time():raise ValueError('Acceptance expired during service checks')
-        if snapshot(state['name'])!=state['after']:raise ValueError('Connection files changed during service checks')
+        if snapshot(state['name'])!=state.get('staged',state['after']):raise ValueError('Connection files changed during service checks')
+        if 'staged' in state:
+            destinations=paths(state['name'])
+            pending_files={key:(BASE/token/(key+'.after')).read_bytes() for key in ('profile','dropin')}
+            if any(tx.digest(data)!=state['after'][key] for key,data in pending_files.items()):
+                raise ValueError('Damaged staged profile')
+            for key,data in pending_files.items():
+                tx.atomic(destinations[key],data)
+            destinations['dropin'].chmod(0o644)
+            tx.run(['systemctl','daemon-reload'])
+            tx.run(['systemctl','restart','dkbox2-subscription'])
+            tx.run(['systemctl','is-active','--quiet','dkbox2-subscription'])
+            if snapshot(state['name'])!=state['after']:raise RuntimeError('Publication checksum mismatch')
         state['state']='committed';save(token,state);tx.run(['systemctl','stop','dkbox2-connection-'+token+'.timer'])
         return {'id':token,'state':'committed','external_test':'isolated relay HTTPS/UDP' if state.get('action')=='link' else 'operator attestation','verified_files':True}
 

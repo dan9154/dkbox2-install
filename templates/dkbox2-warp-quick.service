@@ -1,0 +1,19 @@
+[Unit]
+Description=DKBOX active YouTube cascade transport checks
+After=dkbox-xray.service
+ConditionPathExistsGlob=/etc/dkbox-xray/cascade-managed-warp-*-t8-client.json
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -B /opt/dkbox2/scripts/warp_quick.py
+Restart=on-failure
+RestartSec=10
+Nice=10
+CPUQuota=20%
+MemoryMax=128M
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/dkbox2
+ProtectHome=true
+PrivateTmp=true

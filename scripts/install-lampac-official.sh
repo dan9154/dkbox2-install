@@ -97,7 +97,9 @@ printf 'Загрузчик проверен. Запускается устано
 # umask 077 for private install logs; that mask makes dotnet root-only and
 # prevents the lampac service account from starting it.  Limit the normal
 # executable mask to this subprocess; keep our private files explicitly 0600.
-( umask 022; PATH="${shim_dir}:${PATH}" LAMPAC_PORT=9118 bash "$tmp_installer" --tag "$VERSION" )
+# Bound lock waits for the upstream installer too, without changing system apt settings.
+printf 'DPkg::Lock::Timeout "900";\n' > "${shim_dir}/apt.conf"
+( umask 022; APT_CONFIG="${shim_dir}/apt.conf" PATH="${shim_dir}:${PATH}" LAMPAC_PORT=9118 bash "$tmp_installer" --tag "$VERSION" )
 # Backup restore validates that shared application directories are traversable.
 # An earlier installer run may have created the root with mode 0700.
 chmod 0755 /opt/lampac

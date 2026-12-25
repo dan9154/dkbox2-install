@@ -14,7 +14,9 @@ YOUTUBE = ['geosite:youtube', 'domain:youtube.com', 'domain:googlevideo.com', 'd
 def load_catalog(path):
     import subscription
     from connection_policy import load_catalog as local_catalog
-    catalog=dict(getattr(subscription, 'load_catalog', local_catalog)(path))
+    # AUTO needs the newly accepted route before the subscription can expose it.
+    load=getattr(subscription, 'management_catalog', None) or getattr(subscription, 'load_catalog', local_catalog)
+    catalog=dict(load(path))
     # Older exit nodes use local transport names. Keep the disk ID so
     # warp_labels.update reads the same file. Never expand subscription exports.
     import json
