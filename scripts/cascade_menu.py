@@ -1,5 +1,5 @@
 """Central cascade workspace. Reading and cancelling never applies a change."""
-LINK_LABELS={'off':'К следующей ноде без WARP','node':'через WARP · режим ноды','ipv4-only':'через WARP IPv4','ipv6-only':'через WARP IPv6','auto':'через WARP AUTO'}
+LINK_LABELS={'off':'🔗 К следующей ноде без WARP','node':'через WARP · режим ноды','ipv4-only':'через WARP IPv4','ipv6-only':'через WARP IPv6','auto':'через WARP AUTO'}
 STATUS_TRAFFIC={'off':'WARP выключен','youtube':'YouTube через WARP','all':'весь разрешённый трафик через WARP'}
 
 
@@ -519,7 +519,7 @@ def create(ui):
  if not info:return
  source=ui.select_items('🔌 Устройство → '+entry.upper(),transport_options(info['node']['sources']),intro='Как приложение подключится к первому серверу?')
  if source is None:return
- hops=[];used={entry}
+ hops=[];used={entry};legs=[]
  while len(used)<min(len(data['nodes']),8):
   previous=hops[-1]['node'] if hops else entry
   peer=ui.select_items('🌍 Куда дальше из '+previous.upper()+'?',[{'id':n,'label':ui.console.node_label(n)} for n in data['nodes'] if n not in used],
@@ -528,8 +528,10 @@ def create(ui):
   remote=ui.read_payload('chain-list',{'node':peer})
   if not remote:return
   leg=previous.upper()+' → '+peer.upper()
-  target=ui.select_items('🔌 '+leg,transport_options(remote['relay']['sources']),intro='Соединение между серверами. Транспорт может отличаться от входного.')
+  options=transport_options(remote['relay']['sources'])
+  target=ui.select_items('🔌 '+leg,options,intro='Соединение между серверами. Транспорт может отличаться от входного.')
   if target is None:return
+  legs.append(leg+' · '+next(r['label'] for r in options if r['id']==target))
   families=[{'id':'v4','label':'IPv4'}]
   if remote['relay']['ipv6']:
    if len(remote['relay']['ipv6'])==1:families[0]['label']='IPv4 · резерв IPv6 для прямого участка'
@@ -544,7 +546,6 @@ def create(ui):
   via=link_choice(ui,previous,peer)
   if via is None:return
   hops.append({'node':peer,'source':target,'family':family,'ipv6':ipv6,**({'via_warp':via} if via!='off' else {})});used.add(peer)
-  ui.print('Маршрут: '+' → '.join(n.upper() for n in [entry]+[h['node'] for h in hops]))
   if len(used)>=min(len(data['nodes']),8) or not ui.yes_no('Добавить ещё одну ноду?',False):break
  if not hops:return
  policies=creation_policies(ui,[entry]+[h['node'] for h in hops])
@@ -562,6 +563,8 @@ def create(ui):
   users=ui.select_items('Кому выдать каскад после проверки?',info['node']['users'],multiple=True,selected=(),intro='Можно никому. Прежние назначения и состояние доступа сохранятся.')
   if users is None:return
  route_summary(ui,entry,hops,policies)
+ ui.print('Устройство → '+entry.upper()+' · '+next(r['label'] for r in transport_options(info['node']['sources']) if r['id']==source))
+ for leg in legs:ui.print(leg)
  ui.print('Новых назначений пользователям · '+str(len(users))+'. Прежние назначения сохранятся.')
  if region!='auto':ui.print('Регион выхода · '+region_label(region))
  ui.print('⚠ Применение перезапустит службы участвующих нод. После внешнего теста подтвердите результат за 5 минут, иначе откат.')
@@ -620,12 +623,18 @@ def describe_result(ui,row):
   ui.print('⏳ До автоматического отката · '+str(left)+' с')
   if row.get('intent')=='remove':
    ui.print('Обновите подписку. Убедитесь, что выбранный каскад исчез, а остальные подключения работают.')
+  elif row.get('intent')=='create' and row.get('nodes') and 'assignment_state' in row:
+   ui.print('Нового профиля в подписке ещё нет. Откройте «Каскады → 3», выберите его и нажмите «Проверить до публикации».')
+   ui.print('После проверки выберите «Сохранить и опубликовать» или отмените создание.')
+   return True
   else:
    ui.print('Обновите подписку. Проверьте этот каскад и прежние подключения на устройстве.')
   ui.print('Если всё работает, откройте «Каскады → 3», выберите изменение и подтвердите проверку.')
  elif state=='committed':
   if row.get('assignment_state') in ('pending','needs_retry'):
    ui.print('⚠ Каскад сохранён. В «Каскады → 3» повторите назначение пользователей.')
+  elif row.get('intent')=='create':
+   ui.print('✅ Каскад сохранён. Теперь обновите подписку и проверьте его на устройстве.')
   else:ui.print('✅ Изменение сохранено.')
  elif state=='removed':ui.print('✅ Удаление подтверждено.')
  elif state=='rolled_back':ui.print('↩ Изменение отменено.')
@@ -652,23 +661,53 @@ def history_lines(rows,profiles):
  return lines
 
 
+def check_before_publish(ui,row):
+ import chain_management as chains
+ import subprocess
+ from operator_console import waiting_call
+ try:
+  result=waiting_call(lambda:chains.check_pending(row['operation']),'Проверяю каскад с входной ноды')
+ except (ValueError,RuntimeError,KeyError,OSError,subprocess.SubprocessError):
+  ui.print('⚠ Проверка не прошла. Профиль не опубликован. Повторите проверку или отмените создание.')
+  return False
+ ui.print('✅ TCP, HTTPS и DNS по UDP прошли с входной ноды.')
+ ui.print('Выход для обычного сайта · '+('WARP ' if result['warp'] else '')+result['exit'].upper())
+ if result['video']:ui.print('YouTube, изображения и API отвечают.')
+ return True
+
+
 def pending_action(ui,row):
  import time
  deadline=row.get('deadline') or 0
  choices=[{'id':'keep','label':'← Вернуться без изменений'}]
  intro=operation_title(row)
+ staged=row.get('api')=='chain' and row.get('intent')=='create' and not row['retry']
  if row['retry']:
   choices.append({'id':'accept','label':'👥 Повторить назначение пользователей'})
  else:
   if row['state']=='awaiting_acceptance' and deadline>time.time():
-   intro+='\nОсталось '+str(int(deadline-time.time()))+' с. Проверьте подключения и обновление подписки на устройстве.'
-   choices.append({'id':'accept','label':'✅ Проверил на устройстве, сохранить'})
+   intro+='\nОсталось '+str(int(deadline-time.time()))+' с.'
+   if staged:
+    intro+=' Профиль пока скрыт. Проверка запустит временный клиент на входной ноде.'
+    choices.append({'id':'check','label':'🔎 Проверить до публикации'})
+   else:
+    intro+=' Проверьте подключения и обновление подписки на устройстве.'
+    choices.append({'id':'accept','label':'✅ Проверил на устройстве, сохранить'})
   elif row['state']=='awaiting_acceptance':
    intro+='\nСрок подтверждения истёк. Проверьте результат отката.'
   intro+='\nВосстановление сверит состояние нод и может отменить незавершённое изменение.'
-  choices.append({'id':'recover','label':'🛠 Восстановить согласованное состояние'})
+  choices.append({'id':'recover','label':'↩ Отменить создание' if staged and row['state']=='awaiting_acceptance' else '🛠 Восстановить согласованное состояние'})
  choice=ui.select_items(route_text(row),choices,intro=intro)
- if choice not in ('recover','accept') or not any(c['id']==choice for c in choices):return
+ if not any(c['id']==choice for c in choices):return
+ if choice=='check':
+  if not check_before_publish(ui,row):return
+  if time.time()>=deadline:
+   ui.print('Срок истёк. Проверьте результат отката.');return
+  choice=ui.select_items('Проверка прошла',[{'id':'keep','label':'← Вернуться без публикации'},
+        {'id':'accept','label':'✅ Сохранить и опубликовать'}],
+        intro='До отката · '+str(int(deadline-time.time()))+' с. После сохранения обновите подписку на устройстве.')
+  if choice!='accept' or time.time()>=deadline:return
+ if choice not in ('recover','accept'):return
  params={'operation':row['operation']}
  if choice=='accept':params['external_tested']=True
  ui.rpc(row['api']+'-'+choice,params,mutation=True)

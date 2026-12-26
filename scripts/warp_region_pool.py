@@ -470,7 +470,15 @@ def start_new(port,path,unit,endpoints):
     if peer['endpoint']!=endpoints[0]:raise ValueError('Изменился начальный адрес')
     original=raw
     try:
-        for i,target in enumerate(endpoints[:3]):
+        # A cold WireGuard socket can get no answers on either port.
+        # Give only an unassigned new registration one more fresh socket,
+        # bounded to a single extra attempt after all distinct candidates.
+        targets = list(endpoints[:3])
+        if port in (19742,19743):
+            targets.append(targets[0])
+        for i,target in enumerate(targets):
+            if i and i == len(targets)-1 and target == targets[0]:
+                time.sleep(3)
             if path.read_bytes()!=raw:raise ValueError('Настройки изменились при установке')
             if i:
                 peer['endpoint']=target

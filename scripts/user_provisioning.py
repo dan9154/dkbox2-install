@@ -264,6 +264,17 @@ def apply(operation):
             # operation tokens; never issue another account on a blind retry.
             raise
 
+def confirmed_enable_rollback(row, result):
+    # Only trust the local cluster's terminal receipt for this exact step.
+    if (row['key']!='enable' or row['action']!='users-enable' or row.get('node')
+            or result.get('action')!='users-enable' or result.get('state')!='failed'):
+        return False
+    from cluster_users import management_outcome
+    outcome=management_outcome(row['token'])
+    return bool(outcome and outcome==result.get('result') and outcome['pending'] is False
+                and outcome['ok'] is False and json.loads(outcome['output'])['state']=='rolled_back')
+
+
 def reconcile(state):
     for row in state['steps']:
         if row['state'] in ('succeeded','cancelled'):continue
@@ -272,6 +283,8 @@ def reconcile(state):
         if result.get('state')=='prepared':
             result=call(row['node'],{'action':'operation-cancel','token':row['token']})
         if result.get('state')=='cancelled':row['state']='cancelled'
+        elif confirmed_enable_rollback(row,result):
+            row.update(state='cancelled',recovery='cluster-confirmed-enable-rollback')
         elif result.get('state')=='failed' and row['action'] in ('lampac-account-create','lampac-account-delete') and result.get('result',{}).get('restored') is True:
             row.update(state='cancelled',recovery='node-confirmed-original-files-and-health')
         elif result.get('state')=='succeeded' and result.get('result',{}).get('ok'):

@@ -1127,7 +1127,10 @@ def publish(raw,config,rows,endpoint,version,old,previous,state,api_checks,searc
    primary=api_checks[str(r['port'])]
    fallback=api_checks[r['fallback_key']]
   if r.get('check_player') and any(x.get('http_code')==429 or not warp_health.fresh_api(x,time.time()) for x in (primary,fallback)):
-   state['groups'][r['tag']]=dict(previous.get(r['tag'],{}),status='waiting',applied=False)
+   # A fresh configuration has no previous decision until both probes arrive.
+   waiting=dict(previous.get(r['tag'],{}),status='waiting',applied=False)
+   waiting.setdefault('forced',False)
+   state['groups'][r['tag']]=waiting
    continue
   if fallback.get('reason')=='deferred' and not prefix:
    state['groups'][r['tag']]=previous.get(r['tag'],dict(forced=False,status='waiting',applied=False))

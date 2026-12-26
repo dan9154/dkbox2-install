@@ -68,21 +68,37 @@ def requires_manifest(approved, roster, timer=Path('/etc/systemd/system/timers.t
     """The installer always seeds the IP roster, even on unmetered hosts."""
     # A missing pin on an existing meter must still stop changes. In particular
     # retain the guard for an emptied directory and dangling enablement links.
-    for marker in (approved.parent, timer):
-        try:
-            marker.lstat()
-        except FileNotFoundError:
-            continue
+    if timer.is_symlink() or timer.exists():
+        return True
+    folder = approved.parent
+    if folder.is_symlink():
         return True
     if roster.is_symlink():
         raise ValueError('Unsafe IP roster')
-    try:
-        roster.lstat()
-    except FileNotFoundError:
-        return False
+    if not roster.exists():
+        return folder.exists()
     if not roster.is_file():
         raise ValueError('Invalid IP roster')
-    return json.loads(roster.read_bytes()) != 'cluster'
+    if json.loads(roster.read_bytes()) != 'cluster':
+        return True
+    if not folder.exists():
+        return False
+    # Account sync also runs on fresh, unmetered nodes. Its empty coverage
+    # snapshot alone is not an enrollment. All other states require the pin.
+    coverage = folder/'coverage.json'
+    if (not folder.is_dir() or set(folder.iterdir()) != {coverage}
+            or coverage.is_symlink() or not coverage.is_file()
+            or coverage.stat().st_mode & 0o077 or coverage.stat().st_size > 65536):
+        return True
+    try:
+        data = json.loads(coverage.read_bytes())
+    except ValueError:
+        return True
+    return not (isinstance(data, dict) and set(data) == {'epoch','at','members','plan'}
+                and type(data['epoch']) is int and type(data['at']) is int
+                and isinstance(data['members'], list) and data['members']
+                and all(isinstance(n,str) and n for n in data['members'])
+                and data['plan'] == {})
 
 
 class LiveUsers:

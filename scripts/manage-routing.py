@@ -79,7 +79,25 @@ def profiles(config,*,prepare=False):
     return labels
 
 
-def candidate(current,action,identifier,domains=None,target=None,own_zones=None,port='',network='',profile='',*,slots=(),reserve_all=False):
+def exception_position(rules,anchor):
+    # Only the two adjacent, global foreign guards may be crossed.
+    policy=ru_policy(rules)
+    pos,action=policy.get('domain',(-1,None))
+    if (action!='block' or policy.get('ip')!=(pos+1,'block') or pos<=anchor
+            or 'domain:ru' not in rules[pos].get('domain',[])
+            or not any(r.get('outboundTag')=='block' and 'geoip:private' in r.get('ip',[])
+                       and not set(r)-{'type','ruleTag','ip','outboundTag'} for r in rules[:anchor])):
+        raise ValueError('Исключение доступно только на ноде с блокировкой доменов и IP РФ и защитой локальных сетей')
+    return pos
+
+
+def is_exception(row,index,policy):
+    pos,dest=policy.get('domain',(-1,None))
+    return (row.get('ruleTag','').startswith(PREFIX) and row.get('outboundTag')=='direct'
+            and dest=='block' and index<pos and policy.get('ip')==(pos+1,'block'))
+
+
+def candidate(current,action,identifier,domains=None,target=None,own_zones=None,port='',network='',profile='',*,slots=(),reserve_all=False,regional_exception=None):
     from route_policy import addresses,filters,overlaps
     from route_geo import Contents
     if not re.fullmatch('[a-z][a-z0-9-]{0,40}',identifier):raise ValueError('Invalid rule ID')
@@ -151,14 +169,28 @@ def candidate(current,action,identifier,domains=None,target=None,own_zones=None,
         # A profile default must not shadow custom routes, video, or site overrides.
         while boundary<len(rules) and rules[boundary].get('ruleTag','').startswith((PREFIX,'dkbox-video-','dkbox-fail-')):
             boundary+=1
-    index=found[0] if found else boundary
-    if index<boundary:raise ValueError('Старое правило выше системных правил. Удалите и создайте заново.')
+    prior=bool(found and is_exception(original,found[0],ru_policy(rules)))
+    if prior and regional_exception is None:
+        raise ValueError('Уточните приоритет исключения в обновлённом меню')
+    if regional_exception:
+        blanket={'geoip:ru','geoip:private','geosite:category-ru'}
+        if (target!='direct' or reserve_all or not match
+                or blanket.intersection(match.get('domain',[])+match.get('ip',[]))):
+            raise ValueError('Укажите отдельный сайт, сервис или сеть и выход с этой ноды')
+        boundary=exception_position(rules,anchors[0])
+    if found and not prior and found[0]<boundary and not regional_exception:
+        raise ValueError('Старое правило выше системных правил. Удалите и создайте заново.')
+    if prior and regional_exception and found[0]<=anchors[0]:
+        raise ValueError('Старое правило выше защиты ноды. Удалите и создайте заново.')
+    index=found[0] if found and prior==bool(regional_exception) else boundary
     db=Contents()
     for i,r in enumerate(rules):
         if i not in found and r.get('ruleTag','').startswith((PREFIX,'dkbox-video-','dkbox-fail-')) and overlaps(r,row,db):
             raise ValueError('Пересечение с правилом № '+str(i+1)+'. Измените его в пункте 1 или разделите условия')
-    if found:rules[index]=row
-    else:rules.insert(index,row)
+    if found:
+        rules.pop(found[0])
+        if found[0]<index:index-=1
+    rules.insert(index,row)
     previous=original['balancerTag'] if found and regional else None
     if previous and target!=previous:region_group(result,key=previous)
     if target in (RULE_REGION,WEB_REGION,WEB_AUTO):
@@ -169,6 +201,7 @@ def candidate(current,action,identifier,domains=None,target=None,own_zones=None,
 def inventory(config,search=''):
     from route_geo import matches
     result=[]
+    policy=ru_policy(config.get('routing',{}).get('rules',[]))
     for index,r in enumerate(config.get('routing',{}).get('rules',[])):
         # Never disclose client UUIDs, secret paths or outbound credentials.
         item={'index':index,'id':r.get('ruleTag'),'custom':r.get('ruleTag','').startswith(PREFIX),
@@ -176,6 +209,7 @@ def inventory(config,search=''):
               'protocol':r.get('protocol',[]),'destination':r.get('outboundTag',r.get('balancerTag')),
               'users':len(r.get('user',[])), 'network':r.get('network',''),
               'conditional':bool(set(r)-{'type','ruleTag','domain','ip','outboundTag','balancerTag','network','port'})}
+        if is_exception(r,index,policy):item['regional_exception']=True
         if not search or matches(item,search):result.append(item)
     return result
 
@@ -256,7 +290,11 @@ def validate_config(updated):
 
 def main():
     p=argparse.ArgumentParser();p.add_argument('action',choices=['list','choices','diagnose','add','edit','remove']);p.add_argument('--preview',action='store_true')
-    p.add_argument('--search',default='');p.add_argument('--id');p.add_argument('--domains',nargs='+');p.add_argument('--target');p.add_argument('--port',default='');p.add_argument('--network',default='');p.add_argument('--profile',default='');a=p.parse_args()
+    p.add_argument('--search',default='');p.add_argument('--id');p.add_argument('--domains',nargs='+');p.add_argument('--target');p.add_argument('--port',default='');p.add_argument('--network',default='');p.add_argument('--profile',default='')
+    p.add_argument('--regional-exception',action=argparse.BooleanOptionalAction,default=None)
+    a=p.parse_args()
+    if a.regional_exception and (a.action not in ('add','edit') or a.target!='direct'):
+        raise ValueError('Исключение возможно только для выхода с этой ноды')
     if a.action=='diagnose':
         from route_diagnostic import run
         print(json.dumps(run(json.loads(a.search),profiles,inventory),ensure_ascii=False))
@@ -302,7 +340,7 @@ def main():
         slots.append(mode)
     node=load_node(required=True)
     def build(config,target):
-        return candidate(config,a.action,a.id,a.domains,target,node['own_zones'],a.port,a.network,a.profile,slots=slots)
+        return candidate(config,a.action,a.id,a.domains,target,node['own_zones'],a.port,a.network,a.profile,slots=slots,regional_exception=a.regional_exception)
     peer=None
     if a.action in ('add','edit') and new:
         mode,peer=new.groups()

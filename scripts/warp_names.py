@@ -571,7 +571,15 @@ def handle(request, seats):
         for key,spec in choices.items():
             try:
                 states[key] = dict(apply(key,spec,states.get(key,{})),at=int(time.time()))
-            except (OSError,ValueError,KeyError,sp.SubprocessError):
+            except (OSError,ValueError,KeyError,sp.SubprocessError) as error:
+                # Never include paths, raw command output or subscription identifiers.
+                frame=error.__traceback__
+                while frame.tb_next and frame.tb_next.tb_frame.f_globals is globals():
+                    frame=frame.tb_next
+                print('YouTube selection failed:',type(error).__name__,
+                      frame.tb_frame.f_code.co_name,frame.tb_lineno,
+                      'errno',getattr(error,'errno',None),
+                      'exit',getattr(error,'returncode',None),file=sys.stderr,flush=True)
                 failures.append(key)
         save(stats,states)
         if failures:

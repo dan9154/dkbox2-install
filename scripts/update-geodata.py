@@ -9,7 +9,9 @@ from pathlib import Path
 import re
 import subprocess
 import shutil
+import sys
 import tempfile
+import time
 import urllib.request
 import uuid
 
@@ -23,7 +25,41 @@ def fetch(url):
     if len(data)>100*1024*1024: raise ValueError('Oversized asset')
     return data
 
-def main():
+def defer_scheduled(updater, now):
+    # Called under the same lock as runtime_update.apply/accept/rollback.
+    # Avoid a background restart during verification and for 15 minutes afterwards.
+    for stage in updater.stages():
+        if stage['state'] in ('applying', 'awaiting_acceptance', 'rolling_back', 'recovery_needed'):
+            return True
+        finished = stage.get('accepted') if stage['state']=='committed' else stage.get('restored')
+        if finished is not None and 0 <= now - finished < 900:
+            return True
+    return False
+
+
+def scheduled_skip():
+    # A timer loaded before the upgrade may still have yesterday's timestamp
+    # in systemd. Allow the 04:30 UTC timer, its 30 min random delay and
+    # up to five minutes for timer coalescing and validation of the new files.
+    now = time.time()
+    utc = datetime.datetime.fromtimestamp(now, datetime.timezone.utc)
+    if not (4 * 60 + 30 <= utc.hour * 60 + utc.minute < 5 * 60 + 5):
+        reason = 'outside_daily_window'
+    else:
+        from runtime_update import Updater
+        if not defer_scheduled(Updater(), now):
+            return False
+        reason = 'runtime_update'
+    print(json.dumps({'deferred':reason,'retry':'next_daily_timer','service_restarted':False}))
+    return True
+
+
+def main(scheduled=False):
+    if scheduled:
+        from native_core_update import config_lock
+        with config_lock():
+            if scheduled_skip():
+                return
     ROOT.mkdir(parents=True, exist_ok=True, mode=0o755)
     ROOT.parent.chmod(0o751)
     ROOT.chmod(0o755)
@@ -63,17 +99,21 @@ def main():
             current=ROOT/'current'
             if current.is_symlink() and all(hashlib.sha256((current/n).read_bytes()).digest()==hashlib.sha256((output/n).read_bytes()).digest() for n in ['geosite.dat','geoip.dat']):
                 print(json.dumps({'unchanged':True,'service_restarted':False}));return
-            version=datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S')+'-'+uuid.uuid4().hex[:8]
-            dest=ROOT/version;output.rename(dest)
-            dest.chmod(0o755)
-            for p in dest.iterdir():p.chmod(0o644)
             import geodata_transaction as transaction
             from native_core_update import config_lock
-            with config_lock():result=transaction.apply(version)
+            with config_lock():
+                # Check again under the write lock after the slow network/build step.
+                if scheduled and scheduled_skip():
+                    return
+                version=datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S')+'-'+uuid.uuid4().hex[:8]
+                dest=ROOT/version;output.rename(dest)
+                dest.chmod(0o755)
+                for p in dest.iterdir():p.chmod(0o644)
+                result=transaction.apply(version)
             previous=result.get('previous')
             print(json.dumps({**result,'sources':SOURCES,'validated_categories':len(domains)+len(ips)}))
             versions=sorted(p for p in ROOT.iterdir() if p.is_dir() and not p.is_symlink() and re.fullmatch(r'\d{8}T\d{6}(?:-[a-f0-9]{8})?',p.name))
             for p in versions[:-3]:
                 if p.name not in [version,previous] and p.resolve().parent==ROOT.resolve():shutil.rmtree(p)
 
-if __name__=='__main__':main()
+if __name__=='__main__':main(scheduled='--scheduled' in sys.argv[1:])

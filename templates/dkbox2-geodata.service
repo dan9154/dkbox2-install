@@ -4,5 +4,5 @@ After=network-online.target
 Wants=network-online.target
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 /opt/dkbox2/scripts/update-geodata.py
+ExecStart=/usr/bin/python3 /opt/dkbox2/scripts/update-geodata.py --scheduled
 TimeoutStartSec=15min

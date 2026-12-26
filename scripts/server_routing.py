@@ -306,6 +306,10 @@ def _finish(result,pos,standalone=False):
     if pos and ('domain:ru' in rules[pos-1].get('domain',[]) or
                 'geosite:category-ru' in rules[pos-1].get('domain',[])):
         before-=1
+    # Keep projected video policy ahead of explicit site exceptions too.
+    if not russian:
+        while before and rules[before-1].get('ruleTag','').startswith('dkbox-custom-') and rules[before-1].get('outboundTag')=='direct':
+            before-=1
     any_ip = ['0.0.0.0/0', '::/0']
     for row in rules[pos+1:]:
         if not row.get('ip') and row.get('outboundTag') != 'block':

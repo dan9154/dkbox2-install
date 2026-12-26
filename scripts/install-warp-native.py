@@ -87,6 +87,10 @@ def _install(with_slots=True):
    ready={s['family'] for s in state['slots'] if s['state'] in ('preserved','installed')}
    if fresh_slots:
     state['common_healthy']='auto' in ready and warp_slots.probe('node')
+    if 'auto' in ready and not state['common_healthy']:
+     import install_progress
+     if install_progress.fresh_retry('auto-retry',2,5):
+      state['common_healthy']=warp_slots.probe('node')
    if ready=={'ipv4-only','ipv6-only','auto'}:
     from warp_link_bridge import install as install_links
     state['interhop']=install_links()

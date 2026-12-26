@@ -5,10 +5,27 @@ from pathlib import Path
 import tempfile
 import time
 LABELS={'packages-index':'Обновление индекса пакетов', 'packages':'Установка системных пакетов',
+ 'poster-retry':'Повтор загрузки постера Lampac', 'warp-retry':'Повтор проверки WARP без новой регистрации',
+ 'auto-retry':'Повтор проверки выхода WARP AUTO',
  'lampac':'Lampac и .NET', 'cover':'Настройка Lampac', 'tls':'Получение HTTPS-сертификата',
  'xray':'Подготовка Xray', 'geodata':'Загрузка и проверка списков', 'policy':'Маршрутизация и подписка',
  'health':'Проверка служб', 'download':'Загрузка компонента', 'download-retry':'Повтор загрузки',
  'download-done':'Загрузка завершена', 'download-failed':'Загрузка не завершена'}
+
+def fresh_retry(kind,attempt,delay):
+    """Wait inside a live stage only. Never replay a command or extend its deadline."""
+    import install_safety
+    script={'poster-retry':'configure-lampac-posters.py','warp-retry':'install-warp-native.py',
+            'auto-retry':'install-warp-native.py'}[kind]
+    def allowed(wait):
+        state=install_safety.active()
+        return bool(state and state['deadline']>time.time()+wait+30 and
+                    any(s['script']==script and s['state']=='running' for s in state['stages']))
+    if not allowed(delay):return False
+    emit(kind,attempt=attempt)
+    print('fresh-retry',kind,attempt,flush=True)
+    time.sleep(delay)
+    return allowed(0)
 
 def emit(kind, **values):
     name=os.environ.get('DKBOX_INSTALL_PROGRESS')

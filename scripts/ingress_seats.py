@@ -622,6 +622,26 @@ def run():
         observe(EntryWrites(pool))
 
 
+def poll_delay(last, started, now, writing=False):
+    """Keep the idle cadence. Count time spent sampling a busy roster."""
+    if not last or last[1] is None:
+        return 12
+    observer=last[1]
+    if writing:
+        # A ruleset can take longer than the bounded wait in EntryWrites.
+        # Re-read all entries before confirming the result.
+        return 1
+    if not observer.full:
+        return 12
+    interval=12
+    for pending in observer.pending.values():
+        for since in pending.values():
+            remaining=since+observer.grace-observer.last
+            if remaining>0:
+                interval=min(interval,10,remaining)
+    return max(1,interval-(now-started))
+
+
 def observe(writes):
     observer=None
     while True:
@@ -629,13 +649,16 @@ def observe(writes):
             if not account_sync.POLICY.is_file() or not account_sync.policy().get('links'):
                 time.sleep(30)
                 continue
+            started=time.monotonic()
             c=settings()
             nodes=members(c)
             observer=step(c,nodes,observer,writes)
+            delay=poll_delay(observer,started,time.monotonic(),bool(writes.pending))
         except ERRORS as exc:
             print('Incomplete address round',type(exc).__name__,flush=True)
             observer=None
-        time.sleep(12)
+            delay=12
+        time.sleep(delay)
 
 
 if __name__=='__main__':

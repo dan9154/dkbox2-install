@@ -1,0 +1,9 @@
+[Unit]
+Description=Observe independent WARP slots
+[Timer]
+OnBootSec=12
+AccuracySec=1s
+OnUnitInactiveSec=15
+RandomizedDelaySec=3
+[Install]
+WantedBy=timers.target

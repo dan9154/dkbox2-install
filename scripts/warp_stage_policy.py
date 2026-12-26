@@ -64,6 +64,11 @@ def prepare(config, catalog, profile, operation, choice, next_offer=None,
                                      choice['traffic'] if choice['traffic'] != 'off' else 'youtube', choice['family'])
     if choice['traffic'] == 'off':
         result = warp_profiles.candidate(result, catalog, profile, 'off', choice['family'])
+        # The temporary YouTube rule above validates guard order and adds
+        # an owner label. Its socket is not part of an ordinary stage.
+        slot = warp_profiles.outbound(choice['family'])
+        if slot not in config['outbounds']:
+            result['outbounds'].remove(slot)
     rules = result['routing']['rules']
     route_rows = []
     for r in rules:

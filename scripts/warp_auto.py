@@ -141,6 +141,15 @@ def tick(folder=ROOT):
     previous=json.loads(state_path.read_text()) if state_path.exists() else {}
     samples=source_samples()
     state=decide(previous,samples)
+    if state['status']=='both_unhealthy' and state['selected'] in SOURCES:
+        # A previous selection on disk does not prove that the restarted
+        # selector has an active override. Never open a cold untested path.
+        live=subprocess.run([XRAY,'api','bi','--server=127.0.0.1:'+str(api_port),GROUP],
+                            capture_output=True,text=True,timeout=5)
+        if live.returncode:raise RuntimeError('Cannot read live AUTO selection')
+        head=live.stdout.partition('Selecting Override:')[2].partition('Selects:')[0]
+        if TAGS[state['selected']] not in head.split():
+            state['selected']='blocked'
     if (folder/'config.json').read_bytes()!=raw:raise ValueError('AUTO config changed during observation')
     # Reapply after a process restart too; the startup route is blocked by design.
     result=subprocess.run([XRAY,'api','bo','--server=127.0.0.1:'+str(api_port),'-b',GROUP,TAGS[state['selected']]],capture_output=True,timeout=5)

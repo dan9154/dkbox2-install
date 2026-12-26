@@ -3,6 +3,8 @@ Description=Daily DKBOX 2 geodata refresh
 [Timer]
 OnCalendar=*-*-* 04:30:00 UTC
 RandomizedDelaySec=30min
-Persistent=true
+# A missed daily refresh can restart a busy Xray after boot or an upgrade.
+# Wait for the next maintenance window instead.
+Persistent=false
 [Install]
 WantedBy=timers.target

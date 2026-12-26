@@ -12,6 +12,7 @@ import urllib.parse
 import urllib.error
 import lampac_transaction as lampac
 import lampac_dns_policy
+import install_progress
 import native_transaction as tx
 
 
@@ -30,15 +31,19 @@ def fetch_poster(url):
 def retry_poster(url, attempts=3):
     # A slow CDN edge can make Lampac redirect or return a partial image.
     # Only repeat the original loopback request, never follow Location.
-    for attempt in range(attempts):
+    # During setup keep the private resolver in place for one extra round.
+    # Only the missing size is requested again, never the entire setup stage.
+    for attempt in range(2*attempts):
         try:
             return fetch_poster(url)
         except (OSError, RuntimeError, http.client.IncompleteRead) as error:
             if isinstance(error, urllib.error.HTTPError) and 400<=error.code<500:
                 raise
-            if attempt+1==attempts:
-                raise
-            time.sleep(8)
+            if attempt+1==2*attempts:raise
+            if attempt+1>=attempts:
+                if not install_progress.fresh_retry('poster-retry',attempt+2,15):raise
+            else:
+                time.sleep(8)
 
 
 def verify_posters(dns, url):

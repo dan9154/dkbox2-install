@@ -448,19 +448,93 @@ def previous_values(ui,node,rule):
     return dict(domains=values,network=rule.get('network') or '',port=str(rule.get('port') or ''))
 
 
+def select_extra_nodes(ui,node,extra):
+    role=ui.routing_role()
+    base=node or role.get('node')
+    nodes=ui.route_nodes(role)
+    if base not in nodes:raise ValueError('Выбранная нода больше не входит в схему')
+    items=[dict(id=n,label=ui.console.node_label(n)) for n in nodes if n!=base]
+    selected=ui.select_items('🌍 Дополнительные ноды',items,multiple=True,selected=extra,
+        intro='Уже выбрана '+base.upper()+'. На каждой ноде будет своё правило и свой выход в интернет.')
+    return extra if selected is None else selected
+
+
+def apply_nodes(ui,node,extra,params):
+    import subprocess
+    role=ui.routing_role()
+    here=role['node']
+    nodes=[node or here,*extra]
+    if (len(set(nodes))!=len(nodes) or not set(nodes)<=set(ui.route_nodes(role))
+            or params['target']!='direct' or params['profile']):
+        raise ValueError('Проверьте состав нод и область правила')
+    pending={}
+    applied=[]
+    failed=(OSError,ValueError,RuntimeError,subprocess.SubprocessError)
+    def send(n,request):
+        return ui.send_request(request,None if n==here else n)
+    request=dict(action='routing-add',params=params)
+    try:
+        for n in nodes:
+            ui.print('🔎 Проверка · '+n.upper())
+            preview=send(n,dict(request,phase='preview'))
+            if not preview or not preview.get('token'):
+                ui.print('Не прошла проверка на '+n.upper()+'. Изменений нет.')
+                if preview:ui.show(preview,'routing-add')
+                return False
+            pending[n]=preview['token']
+            after=preview.get('detail',{}).get('after') or {}
+            if (after.get('destination')!='direct' or after.get('users')!=0
+                    or bool(after.get('regional_exception'))!=params.get('regional_exception',False)):
+                ui.print('Нода '+n.upper()+' не подтвердила область или приоритет. Изменений нет.')
+                return False
+            ui.show(dict(preview,display_node=None if n==here else n),'routing-add')
+        ui.print('⚠ Xray перезапустится по очереди · '+' → '.join(n.upper() for n in nodes))
+        ui.print('При ошибке остановимся. Уже применённые правила останутся на своих нодах.')
+        if not ui.confirm_operation('Применить правило на выбранных нодах'):return False
+        for n in nodes:
+            ui.print('⚠ Применение и перезапуск Xray · '+n.upper())
+            result=send(n,dict(request,phase='apply',token=pending.pop(n)))
+            if not result or not result.get('ok'):
+                ui.print('Не подтверждено на '+n.upper()+'. Проверьте историю операций.')
+                break
+            applied.append(n)
+            ui.print('✅ Правило применено · '+n.upper())
+    except failed:
+        ui.print('Проверка или применение прервано на '+n.upper()+'. Сверьте историю операций.')
+    finally:
+        for untouched,token in pending.items():
+            try:
+                reply=send(untouched,dict(action='operation-cancel',token=token))
+                if not reply or reply.get('state')!='cancelled':ui.print('Проверьте отмену · '+untouched.upper())
+            except failed:ui.print('Нет ответа при отмене · '+untouched.upper())
+        if applied:ui.print('Применено · '+', '.join(a.upper() for a in applied))
+    # Do not offer a blind repeat of the same write after partial success.
+    return bool(applied)
+
+
 def draft(ui,node,names,profile,values,targets,select_target,submit,*,target=None,
-          locked=False,allow_all=True,client_name=None,options=None):
+          locked=False,allow_all=True,client_name=None,options=None,edit=None):
     """One editable in-memory card. Only the preview path can request a write."""
     if target not in targets:
         if target:ui.print('Прежний выход недоступен. Выберите замену или вернитесь без записи.')
         target=select_target(values)
         if not target:return
+    regional=bool(edit and edit.get('regional_exception'))
+    extra=[]
     while True:
+        direct=not client_name and target=='direct'
+        priority=direct and all((options or {}).get('ru_policy',{}).get(k)=='block' for k in ('domain','ip'))
+        multi=direct and not edit and profile=='*' and allow_all and hasattr(ui,'routing_role') and ui.routing_role().get('role')=='primary'
+        if not priority:regional=False
+        if not multi:extra=[]
         topic=client_name or str(ui.console.node_label(node))
+        if extra:topic+=' + '+', '.join(n.upper() for n in extra)
         ui.title(('📱 Подписка · ' if client_name else '🖥 Правило · ')+topic)
         ui.print('🎯 '+destination_text(values['domains']))
         ui.print(rule_profile(profile,names,bool(client_name)))
-        ui.print(rule_exit(target,targets,options or {}))
+        ui.print('Выход с каждой выбранной ноды' if extra else rule_exit(target,targets,options or {}))
+        if priority:
+            ui.print('🔓 Выбранным адресам разрешён выход даже при совпадении с РФ' if regional else '🛡 Блокировка РФ выше этого правила')
         if target in ('dkbox-warp-profile-custom-ru-reserve','dkbox-warp-profile-custom-web-ru-reserve'):
             ui.print('Без RU — другой доступный регион WARP. Страна на других сайтах может отличаться.')
         ui.print((values['network'].upper() or 'TCP и UDP')+' · '+(values['port'] or 'все порты'))
@@ -469,13 +543,26 @@ def draft(ui,node,names,profile,values,targets,select_target,submit,*,target=Non
         ui.menu('1. 🔍 Проверить без применения\n2. 🎯 Изменить адрес или охват\n3. 🔀 Изменить выход\n4. ⚙ Порты и протокол')
         if not locked:ui.menu('5. 🔗 Изменить подключение')
         if len(values['domains'])>1:ui.menu('6. 📋 Все адреса')
+        if priority:ui.menu('7. 🛡 Приоритет и исключение для РФ')
+        if multi:ui.menu('8. 🌍 Выбрать несколько нод')
         answer=ui.prompt()
         if answer=='0':return
         if answer=='1':
-            if submit(dict(values,profile='' if profile=='*' else profile,target=target)):return True
+            params=dict(values,profile='' if profile=='*' else profile,target=target)
+            if regional or (edit and edit.get('regional_exception')):params['regional_exception']=regional
+            if extra:params['extra_nodes']=extra
+            if submit(params):return True
+        elif answer=='7' and priority:
+            picked=choose(ui,'Приоритет правила',{'normal':'🛡 Стандартный · сохранить блокировку РФ',
+                'allow':'🔓 Исключение · разрешить совпадения с РФ'},
+                intro='Исключение действует только для условий правила.\nДомен учитывается, если нода видит имя. Запрос по IP без имени требует отдельного правила для IP.')
+            if picked:regional=picked=='allow'
+        elif answer=='8' and multi:
+            extra=select_extra_nodes(ui,node,extra)
         elif answer=='2':
             changed=read_addresses(ui,node)
             if changed:
+                regional=False
                 candidate=dict(values,domains=changed)
                 # The egress policy of a peer can differ for YouTube.
                 other=select_target(candidate) if not client_name and target not in ('direct','block') and not target.startswith('dkbox-warp-slot-') else target
@@ -484,7 +571,9 @@ def draft(ui,node,names,profile,values,targets,select_target,submit,*,target=Non
             target=select_target(values) or target
         elif answer=='4':edit_filters(ui,values)
         elif answer=='5' and not locked:
-            profile=profile_picker(ui,names,'Для каких подключений?',allow_all) or profile
+            new_profile=profile_picker(ui,names,'Для каких подключений?',allow_all) or profile
+            if profile!=new_profile:regional=False
+            profile=new_profile
         elif answer=='6':
             from report_cards import text
             text(ui,'Адреса правила',[destination_text([v]) for v in values['domains']])
@@ -757,6 +846,8 @@ def server(ui,node,edit=None,selected=None,pinned=None,*,whole=False,single=Fals
     targets={k:ui.route_label(k,node) if k in ('direct','block') else v for k,v in options['targets'].items()}
     name=edit['id'].removeprefix('dkbox-custom-') if edit else 'scope-'+secrets.token_hex(6)
     def submit(params):
+        extra=params.pop('extra_nodes',[])
+        if extra:return apply_nodes(ui,node,extra,dict(params,id=name))
         ui.title('🔎 Проверка · '+str(ui.console.node_label(node)))
         ui.print(rule_profile(params['profile'],names))
         ui.print(rule_exit(params['target'],targets,options))
@@ -768,7 +859,9 @@ def server(ui,node,edit=None,selected=None,pinned=None,*,whole=False,single=Fals
             ui.print('Если RU недоступен, используется другой исправный WARP.')
         if params['target'] in (options.get('links') or {}).get('items',{}):
             ui.print('На второй ноде сохраняются её правила и блокировки.')
-        if params['target']!='block':
+        if params.get('regional_exception'):
+            ui.print('🔓 При совпадении разрешён выход до блокировки РФ.')
+        elif params['target']!='block':
             policy=options.get('ru_policy',{})
             for action,message in [('direct','выход с этой ноды'),('block','блокировка')]:
                 subjects=[n for k,n in [('domain','домены'),('ip','IP')] if policy.get(k)==action]
@@ -787,7 +880,7 @@ def server(ui,node,edit=None,selected=None,pinned=None,*,whole=False,single=Fals
     if target=='dkbox-warp-profile-custom-web-ru-reserve':target='dkbox-warp-profile-custom-ru-reserve'
     if target=='dkbox-warp-profile-custom-web-auto-reserve':target='dkbox-warp-slot-auto'
     return draft(ui,node,names,profile,values,targets,lambda v:exit_picker(ui,node,options,targets,v),submit,
-                 target=target,options=options,
+                 target=target,options=options,edit=edit,
                  locked=pinned is not None or not name.startswith('scope-'),
                  allow_all=not (single or (edit and edit.get('users'))))
 

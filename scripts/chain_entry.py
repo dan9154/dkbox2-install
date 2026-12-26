@@ -567,7 +567,13 @@ def handle(request):
                 raise ValueError('Профиль изменился')
             if action=='warp-probe':
                 import ipaddress,warp_chain_probe,connection_codec
-                if type(request['exit_warp']) is not bool or not profile.get('warp_test'):
+                # A manual, unpublished chain can use exactly this fixed
+                # test too. Never accept arbitrary destinations or profiles.
+                policies=profile.get('managed_route',{}).get('chain',{}).get('warp',{})
+                manual=(state['state']=='awaiting_acceptance'
+                        and any(r.get('traffic') in ('all','youtube') for r in policies.values())
+                        and request['exit_warp'] is any(r.get('traffic')=='all' for r in policies.values()))
+                if type(request['exit_warp']) is not bool or not (profile.get('warp_test') or manual):
                     raise ValueError('Требуется управляемый WARP-тест')
                 expected=str(ipaddress.IPv4Address(request['expected_ipv4']))
                 if state['state']=='awaiting_acceptance':

@@ -102,7 +102,7 @@ def application_recovery(previous, check, now, eligible=True):
             'application_last_restart':now if restart else last,'application_attempts':attempts+int(restart)},restart
 
 
-def transport_restart_budget(previous, now, age, eligible=True):
+def transport_restart_budget(previous, now, age, eligible=True, *, cold_retry=False):
     """Do not destroy a warming tunnel or loop forever on a bad peer.
 
     This is a restart limit, not a successful connectivity check. A missing
@@ -112,7 +112,7 @@ def transport_restart_budget(previous, now, age, eligible=True):
     reason=None
     if not eligible:reason='ineligible'
     elif age is None or age<0:reason='unknown_start_time'
-    elif age<180:reason='starting'
+    elif age<(25 if cold_retry else 180):reason='starting'
     elif len(times)>=4 or (times and now-max(times)<180):reason='restart_budget'
     restart=reason is None
     if restart:times.append(now)

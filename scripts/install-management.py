@@ -37,8 +37,8 @@ def main():
     from route_sites import query_name
     from route_geo import category,lookup
     from route_policy import client_command,render
-    from route_menu import server,client,explain,exit_picker
-    if not all(map(callable,(client_command,render,server,client,explain,category,lookup,summarize,normalize,categories,query_name,diagnose,egress,links,warp_catalog,select_warp,exit_picker))):
+    from route_menu import server,client,explain,exit_picker,select_extra_nodes,apply_nodes
+    if not all(map(callable,(client_command,render,server,client,explain,select_extra_nodes,apply_nodes,category,lookup,summarize,normalize,categories,query_name,diagnose,egress,links,warp_catalog,select_warp,exit_picker))):
         raise RuntimeError('Не найдены компоненты управления маршрутами')
     node=json.loads((ROOT/'config/node.json').read_text())
     if Path('/etc/x-ui/x-ui.db').exists():raise RuntimeError('Refusing installation over 3x-ui')

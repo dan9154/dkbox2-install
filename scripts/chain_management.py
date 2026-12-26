@@ -228,6 +228,50 @@ def create(spec, *, defer_warp=False):
                 'existing_users_unchanged': True}
 
 
+def check_pending(token):
+    """Use the same private staged profile as enrollment, without publishing it."""
+    from cascade_batch import private
+    state = read(token)
+    if (state['state'] != 'awaiting_acceptance' or state['intent'] != 'create'
+            or state['deadline'] <= time.time()):
+        raise ValueError('Окно проверки каскада закрыто')
+    nodes = state['nodes']
+    spec = state['spec']
+    traffic = [spec.get('warp', {}).get(n, {}).get('traffic','off') for n in nodes]
+    warp = 'all' in traffic
+    last = traffic.index('all') if warp else len(nodes)-1
+    exit_node = nodes[last]
+    internal = inventory(exit_node)['relay']['ipv4']
+    def observe():
+        row = entry_call(exit_node, dict(action='relay-observation',lease=state['leases'][last-1]))
+        if row['internal'] != internal or len(row['counts']) != 2:
+            raise ValueError('Не удалось сверить выходную ноду')
+        return row
+    before = observe() if last and private(internal) else None
+    expected = before['address'] if before else internal
+    request = dict(action='probe', operation=token, expected_ipv4=expected)
+    video = warp or 'youtube' in traffic or bool(spec.get('warp_template'))
+    if video:
+        request.update(action='warp-probe', exit_warp=warp)
+    result = entry_call(nodes[0], request)
+    if not (result.get('ok') and result.get('tcp') and result.get('udp')):
+        raise ValueError('Проверка TCP или UDP не прошла')
+    if video:
+        if not (result.get('exit_verified') and result.get('exit_warp') is warp
+                and result.get('youtube_api',{}).get('ok')
+                and [r.get('http') for r in result.get('checks',())] == [200,204,200]):
+            raise ValueError('Не подтверждены выход или ответ YouTube')
+    elif result.get('https') != 200 or result.get('exit_ipv4') != expected:
+        raise ValueError('Не подтверждены HTTPS или адрес выхода')
+    if before:
+        after = observe()
+        if after['address'] != expected or not all(a>b for a,b in zip(after['counts'],before['counts'])):
+            raise ValueError('Не подтверждён трафик выбранной ноды за NAT')
+    if read(token)['state'] != 'awaiting_acceptance' or state['deadline'] <= time.time():
+        raise ValueError('Проверка завершилась после закрытия окна')
+    return dict(exit=exit_node, warp=warp, video=video)
+
+
 def recover(token):
     state = read(token)
     if state['state'] in ('committed', 'rolled_back', 'removed'):

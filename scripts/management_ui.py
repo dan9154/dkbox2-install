@@ -322,6 +322,8 @@ def show(result,action=None):
             if row:
                 direction=row.get('channel') or route_label(row['destination'],result.get('display_node'))
                 print(label+' · № '+str(row['index']+1)+' · '+direction)
+                if row.get('regional_exception'):
+                    print('🔓 Исключение из блокировки РФ для совпавшего трафика. Локальные сети защищены.')
                 print((row.get('network') or 'TCP и UDP')+' · '+str(row.get('port') or 'все порты')+' · '+('учётных записей Xray '+str(row['users']) if row.get('users') else 'все подключения Xray'))
                 from route_menu import item_label
                 print(', '.join(map(item_label,row['domain'] or row['ip'])))
@@ -1802,18 +1804,26 @@ def routing_role():
     return json.loads(p.read_text()) if p.is_file() else {}
 
 
-def choose_route_node(role):
+def route_nodes(role):
     import cluster_menu
     here=role['node']
     if role.get('role')!='primary':
-        cluster_menu.open_section('routes')
-        return None
+        raise ValueError('Откройте «Выбрать ноду для маршрутов» для управления несколькими серверами')
     nodes=[here]+[n for n in peer_nodes() if n!=here]
     if cluster_menu.CONFIG.is_file():
         status=cluster_menu.local(cluster_menu.settings(),'status')
         if status['frozen'] or status['state']['primary']!=here or here not in status['state']['members']:
             raise ValueError('Координатор меняется. Откройте маршруты заново.')
         nodes=[n for n in nodes if n in status['state']['members']]
+    return nodes
+
+
+def choose_route_node(role):
+    if role.get('role')!='primary':
+        import cluster_menu
+        cluster_menu.open_section('routes')
+        return None
+    nodes=route_nodes(role)
     return select_items('🌍 Маршруты какой ноды открыть?',
         [{'id':n,'label':console.node_label(n)} for n in nodes],
         intro='Выберите сервер, на котором сработает правило. Для каскада выбирайте нужную ступень. Просмотр ничего не меняет.')

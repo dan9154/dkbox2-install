@@ -283,6 +283,14 @@ def connect_spare(port,expected):
 
 
 def unused(port):
+    try:
+        return _unused(port)
+    except (OSError, subprocess.SubprocessError):
+        # No routing API (e.g. installation stopped). Keep the listener.
+        return False
+
+
+def _unused(port):
     # Never move a tunnel pinned at startup or serving a live regional group.
     cfg=json.loads(health.CONFIG.read_bytes())
     if POLICY.exists() and json.loads(POLICY.read_bytes()).get('live'):

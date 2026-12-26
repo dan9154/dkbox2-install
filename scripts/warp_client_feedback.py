@@ -142,6 +142,10 @@ def tick():
                for b in base['routing'].get('balancers',())):
         return
     cfg = names.read(seats.CONFIG)
+    # Runtime routes are absent while the service starts or is stopped by
+    # the installation watchdog. Never probe a different config in its place.
+    if not isinstance(cfg.get('routing', {}).get('rules'), list):
+        return
     state = names.read(health.STATE)
     now = time.time()
     if state.get('version')!=version or not 0<=now-state.get('checked_at',0)<300:

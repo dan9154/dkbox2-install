@@ -202,6 +202,9 @@ def routing(ui,node=None,search='',own=False):
                 key=info.get('bindings',{}).get(row['id'])
                 scope=info.get('profiles',{}).get(key,'Профиль не определён')
             intro=scope+'\n'+route_menu.describe(row) if len(values)==1 else scope+'\n'+label(row)
+            if row.get('regional_exception'):
+                intro='🔓 Исключение из блокировки РФ\n'+intro
+                lines.insert(0,'🔓 Исключение из блокировки РФ')
             if len(values)==1:intro+='\n→ '+ui.route_label(row['destination'],node)
             picked=ui.select_items('🧭 Моё правило',[{'id':'edit','label':'✏ Изменить'},{'id':'copy','label':'📋 Создать копию с правкой'},{'id':'details','label':'🔎 Все условия'},{'id':'delete','label':'🗑 Удалить'}],intro=intro)
             if picked=='details':text(ui,'🧭 Условия правила',lines)

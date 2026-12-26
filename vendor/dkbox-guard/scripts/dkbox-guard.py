@@ -3683,7 +3683,18 @@ def release_block_plan(policy: dict, state_root: pathlib.Path, target: str) -> d
                     ((item.get('module') == 'sshd' and item.get('scope') == 'ssh') or
                      (item.get('module') == WEB_JAIL and item.get('scope') == 'web-only'))
                     for item in sources)
-    return {**identity, 'plan_id': plan_id, 'operation': 'release-exact-ban',
+    # A single local operator rule has its own persistent executor. Never
+    # pass it to the jail transaction or erase a concurrent automated ban.
+    local = len(exact['sources']) == 1 and not any(
+        item.get('target') == target for item in blocks['pending'])
+    if local:
+        entry = exact['sources'][0]
+        local = ((entry['decision'] == 'temporary-ban' and entry.get('origin') == 'operator'
+                  and entry.get('scope') == 'all-inbound' and not entry.get('ports'))
+                 or (entry['decision'] == 'permanent-ban' and entry.get('origin') == 'guard'
+                     and target in policy.get('inline_lists', {}).get('deny_cidrs', [])))
+    supported = supported or local
+    return {**identity, 'plan_id': plan_id, 'operation': 'release-operator' if local else 'release-exact-ban',
             'can_apply_safely': supported,
             'limitation': '' if supported else
             'Блокировка Guard или правило с неподтверждённой областью пока не поддерживает независимый откат',
@@ -3788,6 +3799,24 @@ def snapshot_release_bans(plan: dict, address: str) -> dict:
     return snapshots
 
 
+def release_confirmed(policy_path, policy, state_root, target, expected_plan_id):
+    # The CLI holds the same mutation lock for blocks, ban and collect.
+    plan = release_block_plan(policy, state_root, target)
+    if plan['plan_id'] != expected_plan_id or not plan['can_apply_safely']:
+        raise RuntimeError('Блокировка изменилась или имеет несколько оснований. Обновите список.')
+    if plan['operation'] != 'release-operator':
+        return release_fail2ban_transaction(policy, state_root, target, expected_plan_id)
+    cidr = plan['target']
+    if any(b['cidr'] == cidr for b in load_rule_state(state_root)['bans']):
+        raise RuntimeError('Есть отдельное правило защиты. Обновите список.')
+    result = remove_operator_ban(policy_path, state_root, cidr)
+    current = unified_blocks(decisions_report(policy, state_root))
+    if (result.get('removed') != 1 or not current['complete']
+            or any(row['target'] == cidr for row in current['entries'] + current['pending'])):
+        raise RuntimeError('Не удалось подтвердить снятие ручной блокировки. Обновите список.')
+    return {'released': True, 'target': cidr, 'remaining': plan['overlapping']}
+
+
 def release_fail2ban_transaction(policy: dict, state_root: pathlib.Path, target: str,
                                  expected_plan_id: str) -> dict:
     """Release only known Fail2Ban bans with an independent delayed re-ban."""
@@ -3796,7 +3825,7 @@ def release_fail2ban_transaction(policy: dict, state_root: pathlib.Path, target:
     plan = release_block_plan(policy, state_root, target)
     if plan['plan_id'] != expected_plan_id:
         raise RuntimeError('Состояние бана изменилось. Откройте новый план перед снятием.')
-    if not plan['can_apply_safely']:
+    if not plan['can_apply_safely'] or plan.get('operation') == 'release-operator':
         raise RuntimeError(plan['limitation'])
     network = ipaddress.ip_network(plan['target'])
     if network.prefixlen != network.max_prefixlen:
@@ -5572,7 +5601,7 @@ def main() -> int:
             raise ValueError('Сначала откройте план снятия бана и передайте его plan_id')
         result = (release_block_plan(policy, args.state_root, args.plan_release)
                   if args.plan_release else
-                  release_fail2ban_transaction(policy, args.state_root, args.release, args.plan_id)
+                  release_confirmed(args.policy, policy, args.state_root, args.release, args.plan_id)
                   if args.release else blocks_event_context(policy, args.state_root) if args.history else
                   unified_blocks(decisions_report(policy, args.state_root)))
     elif args.command == "ssh-protection":

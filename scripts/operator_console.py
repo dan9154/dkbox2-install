@@ -607,6 +607,16 @@ def selection_tip(key,label,guide,cancel,done=None,title=''):
             return PICKER_HELP[heading]
     verb=re.sub(r'^[^\w]+','',label).casefold()
     verb=re.sub(r'^(?:doh|dot|vpn):\s*','',verb)
+    if heading=='Оптимизация YouTube':
+        # These choices restore a TLS name, not the WARP tunnel family.
+        tips={
+            'auto · по проверкам выхода':'По замерам заменять проблемный IP именем сайта из TLS.',
+            'только ipv4':'IPv4 → имя сайта из TLS. IPv6 без изменений.',
+            'только ipv6':'IPv6 → имя сайта из TLS. IPv4 без изменений.',
+            'ipv4 и ipv6':'Для обоих типов IP использовать имя сайта, если оно видно в TLS.',
+            'выключить · сохранить адреса':'Оставить исходные адреса. Выходы и резервы не изменятся.',
+        }
+        if verb in tips:return tips[verb]
     if verb in ACTION_HELP:return ACTION_HELP[verb]
     if heading in PICKER_HELP and verb not in ('назад','оставить'):return PICKER_HELP[heading]
     if verb in ('назад','оставить'):return 'Вернуться без изменений.'
@@ -700,6 +710,10 @@ def selection_tip(key,label,guide,cancel,done=None,title=''):
     if verb.startswith('ipv4 · резерв ipv6'):return 'Сначала IPv4, при отказе использовать IPv6.'
     if verb.startswith('ipv6 · резерв ipv4'):return 'Сначала IPv6, при отказе использовать IPv4.'
     if verb.startswith('резерв youtube'):return 'Включение и отключение резерва YouTube.'
+    if (heading=='Для какого подключения?' and not verb.startswith((
+            'прямые подключения ·','каскады по направлению ·','тесты warp ·',
+            'прочие подключения ·','поиск по всем подключениям'))):
+        return 'Настроить YouTube только для этого подключения.'
     if verb.startswith('прямые подключения ·'):return 'Профили с одной нодой без каскада.'
     if verb.startswith('каскады ·'):return 'Профили с переходом между нодами.'
     if verb.startswith('свой режим:'):return 'Настройка только этого подключения.'
@@ -1528,6 +1542,14 @@ def tree(value,level=0):
 def render(result,action=None):
     if isinstance(result,dict) and 'requires_confirmation' in result:
         output('📝 Предпросмотр · '+ACTION_NAMES.get(action or result.get('action'),'Изменение настроек'))
+        if action=='chain-create' and isinstance(result.get('params',{}).get('spec'),dict):
+            spec=result['params']['spec']
+            nodes=[spec['entry'],*(hop['node'] for hop in spec['hops'])]
+            output('🔗 '+' → '.join(n.upper() for n in nodes))
+            output('Каскад · '+spec['name'])
+            output('Сначала проверка. В подписке появится только после сохранения.')
+            output('До подтверждения можно отменить создание. Автооткат через 5 минут.')
+            return
         if action in ('chain-accept','relay-accept','chain-recover','relay-recover','chain-remove','relay-remove'):
             if action.endswith('-remove'):
                 output('Каскад · '+str(result.get('params',{}).get('id','—')))
@@ -1535,7 +1557,7 @@ def render(result,action=None):
             elif action.endswith('-recover'):
                 output('Ноды сверят состояние каскада. Незавершённое изменение может быть отменено.')
             else:
-                output('Будет сохранено выбранное изменение. Подтверждайте только после проверки подключения и подписки.')
+                output('Подтверждайте после проверки подключения. После сохранения обновите подписку.')
             output('Изменения ещё не применены.')
             return
         if action=='youtube-set':

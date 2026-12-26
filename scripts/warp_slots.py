@@ -13,6 +13,7 @@ from pathlib import Path
 import socket
 import subprocess
 import time
+import install_progress
 
 import warp_settings
 import warp_health
@@ -162,16 +163,48 @@ def service_age(family):
     except (OSError,ValueError,TypeError,subprocess.SubprocessError):return None
 
 
+def boot_window():
+    """Only accelerate the first failed transport of this system boot."""
+    try:
+        boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        uptime=float(Path('/proc/uptime').read_text().split()[0])
+        if boot and 0<=uptime<150:return boot,uptime
+    except (OSError,ValueError,IndexError):
+        pass
+    return None,None
+
+
+def startup_history(old,healthy):
+    boot,uptime=boot_window()
+    if not boot:return {}
+    previous=old.get('startup') or {}
+    if previous.get('boot')!=boot:previous={}
+    return {'startup':{'boot':boot,'seen_ok':healthy or bool(previous.get('seen_ok')),
+                       'first':previous.get('first',uptime)}}
+
+
+def early_retry(state):
+    boot,uptime=boot_window()
+    first=state.get('startup') or {}
+    # Two distinct failed rounds, no established tunnel this boot. The
+    # per-hour and minimum-distance restart limits still apply.
+    return bool(boot and first.get('boot')==boot and first.get('seen_ok') is False
+                and 12<=uptime-first.get('first',uptime)<150)
+
+
 def write_health(folder,healthy,failures=0,*,force_api=False):
     old=json.loads((folder/'health.json').read_text()) if (folder/'health.json').exists() else {}
     check=warp_health.youtube(PORTS[folder.name]) if healthy else None
     if check:
         sample=None if force_api else warp_health.saved_api(PORTS[folder.name],(old.get('youtube') or {}).get('api'))
-        if sample is None:sample=warp_health.youtube_api(PORTS[folder.name])
+        # A transport timeout on the previous path is not a rejection
+        # on the recovered path. Keep real 403/429 responses rate limited.
+        recovered=old.get('healthy') is False and sample and sample.get('http_code')==0
+        if sample is None or recovered:sample=warp_health.youtube_api(PORTS[folder.name])
         check=warp_health.with_api(check,sample)
     age=service_age(folder.name) if healthy and check and not check.get('ok') else None
     application,restart=warp_health.application_recovery(old,check or {},time.time(),eligible=age is not None and age>=180)
-    state={**{k:old[k] for k in ('transport_restarts','recovery_wait') if k in old},'checked_at':time.time(),'healthy':healthy,'failures':failures,'youtube':check,**application}
+    state={**{k:old[k] for k in ('transport_restarts','recovery_wait') if k in old},'checked_at':time.time(),'healthy':healthy,'failures':failures,'youtube':check,**application,**startup_history(old,healthy)}
     if healthy:state['recovery_wait']=None
     # Persist the budget before restarting, including failed/lost-reply paths.
     atomic(folder/'health.json',json.dumps(state).encode())
@@ -193,15 +226,7 @@ CPUQuota=10%
 MemoryMax=96M
 TimeoutStartSec=90
 ''',
-        'dkbox2-warp-slots-health.timer':'''[Unit]
-Description=Observe independent WARP slots
-[Timer]
-OnBootSec=30
-OnUnitInactiveSec=15
-RandomizedDelaySec=3
-[Install]
-WantedBy=timers.target
-'''}
+        'dkbox2-warp-slots-health.timer':(Path(__file__).resolve().parents[1]/'templates'/'dkbox2-warp-slots-health.timer').read_text()}
     for name,value in definitions.items():
         p=Path('/etc/systemd/system')/name
         if p.exists() and p.read_text()!=value:raise ValueError('Служба наблюдения изменена вне управления')
@@ -216,6 +241,24 @@ WantedBy=timers.target
 def rejected(status):
     return bool(status.get('transport_healthy') and
                 ((status.get('youtube') or {}).get('api') or {}).get('http_code') in (403,429))
+
+
+def check_new_transport(family,folder,candidate,options):
+    """The first endpoint was just enabled. Only change this new unit."""
+    for cycle in range(2):
+        if cycle and not install_progress.fresh_retry('warp-retry',2,8):break
+        for index,endpoint in enumerate(options):
+            if cycle or index:
+                candidate['outbounds'][0]['settings']['peers'][0]['endpoint']=endpoint
+                atomic(folder/'config.json',json.dumps(candidate).encode())
+                run(['systemctl','restart',unit(family)])
+            for attempt in range(3):
+                if probe(family):
+                    write_health(folder,True,force_api=True)
+                    result=status(family)
+                    if result['healthy'] or rejected(result):return result
+                if attempt<2:time.sleep(1)
+    return None
 
 
 def install(family):
@@ -234,15 +277,8 @@ def install(family):
     run([XRAY,'run','-test','-c',str(folder/'config.json')])
     atomic(unit_path,service(family).encode());unit_path.chmod(0o644)
     run(['systemctl','daemon-reload']);run(['systemctl','enable','--now',name])
-    for endpoint in options:
-        candidate['outbounds'][0]['settings']['peers'][0]['endpoint']=endpoint
-        atomic(folder/'config.json',json.dumps(candidate).encode());run(['systemctl','restart',name])
-        for attempt in range(3):
-            if probe(family):
-                write_health(folder,True,force_api=True)
-                result=status(family)
-                if result['healthy'] or rejected(result):return result
-            time.sleep(1)
+    result=check_new_transport(family,folder,candidate,options)
+    if result is not None:return result
     if family=='ipv6-only':
         try:return enable_masque(family)
         except Exception:pass
@@ -254,13 +290,14 @@ def install(family):
 def verify_new_auto(folder):
     # A fresh selector can accept its API socket before forwarding is ready.
     # Retry application probes, never manufacture health or rotate identities.
-    for attempt in range(3):
+    for attempt in range(6):
+        if attempt==3 and not install_progress.fresh_retry('auto-retry',2,5):break
         warp_auto.tick(folder)
         write_health(folder,probe('auto'),force_api=True)
         result=status('auto')
         if result['healthy'] or rejected(result):return result
-        if attempt<2:time.sleep(1)
-    raise ValueError('AUTO не прошёл прикладную проверку после трёх попыток')
+        if attempt%3<2:time.sleep(1)
+    raise ValueError('AUTO не прошёл прикладную проверку')
 
 
 def install_auto():
@@ -344,6 +381,7 @@ def observe(family):
     if failures<2:return status(family)
     previous=(folder/'config.json').read_bytes();candidate=json.loads(previous)
     outbound=candidate['outbounds'][0]
+    early=False
     if outbound.get('protocol')=='masque':
         if family!='ipv6-only' or not ipv6_available():return status(family)
         settings=outbound['settings']
@@ -353,10 +391,12 @@ def observe(family):
         candidate=chain.candidate(updated) if chain.provider(candidate)=='fleet' else updated
     else:
         peer=outbound['settings']['peers'][0]
-        endpoint=warp_settings.next_endpoint({'outer_mode':family},peer['endpoint'],failures,ipv6_available())
+        early=outbound.get('protocol')=='wireguard' and early_retry(state)
+        endpoint=warp_settings.next_endpoint({'outer_mode':family},peer['endpoint'],max(3,failures) if early else failures,ipv6_available())
+        early=early and endpoint!=peer['endpoint']
         if endpoint is None:return status(family)
         peer['endpoint']=endpoint
-    budget,restart=warp_health.transport_restart_budget(state,time.time(),service_age(family))
+    budget,restart=warp_health.transport_restart_budget(state,time.time(),service_age(family),cold_retry=early)
     current=json.loads((folder/'health.json').read_text());current.update(budget)
     atomic(folder/'health.json',json.dumps(current).encode())
     if not restart:return status(family)
@@ -371,7 +411,7 @@ def observe(family):
         run(['systemctl','restart',name])
         write_health(folder,probe(family),failures)
         raise
-    healthy=probe(family);write_health(folder,healthy,0 if healthy else failures)
+    healthy=probe(family);write_health(folder,healthy,0 if healthy else failures,force_api=True)
     return status(family)
 
 

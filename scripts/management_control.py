@@ -669,7 +669,10 @@ def command(action, params):
         op=action[8:]
         required={'list':['search'],'add':['id','domains','target'],'edit':['id','domains','target'],'remove':['id']}[op]
         advanced=op in ('add','edit') and 'network' in params
-        fields(*(required+(['port','network','profile'] if advanced else [])))
+        regional=op in ('add','edit') and 'regional_exception' in params
+        if regional and (not advanced or type(params['regional_exception']) is not bool):
+            raise ValueError('Некорректный приоритет правила')
+        fields(*(required+(['port','network','profile'] if advanced else [])+(['regional_exception'] if regional else [])))
         args=['python3',str(ROOT/'manage-routing.py'),op]
         if op=='list':
             if not isinstance(params['search'],str) or len(params['search'])>253:raise ValueError('Invalid search')
@@ -682,6 +685,8 @@ def command(action, params):
             if not re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,99}',params['target']) or not isinstance(values,list) or not 1<=len(values)<=100:raise ValueError('Invalid custom rule')
             if any(not isinstance(v,str) or not re.fullmatch(r'[a-zA-Z0-9:][a-zA-Z0-9._:/-]{1,257}',v) for v in values):raise ValueError('Invalid domains')
             args+=['--target',params['target'],'--domains',*values]
+            if regional:
+                args.append('--regional-exception' if params['regional_exception'] else '--no-regional-exception')
             if advanced:
                 from route_policy import filters
                 filters(params['port'],params['network'])
@@ -929,7 +934,10 @@ def _execute(request):
             outcome=management_outcome(operation)
             if outcome is not None:result=outcome;interrupted=outcome['pending']
         with connect() as db:db.execute('update operations set state=?,result=? where id=?',('unknown' if interrupted else 'succeeded' if result['ok'] else 'failed',json.dumps(result),operation))
-        if result['ok'] and action in ('app-bypass-apply','client-route-apply'):
+        # The IP/traffic guard reads issued credentials from the replica.
+        # Wake the publisher only after commit, never on a preview or replay.
+        if result['ok'] and action in ('app-bypass-apply','client-route-apply',
+                'users-enable','users-disable','users-assign','users-delete','users-rotate-link','users-rename'):
             result['subscription_sync']=request_subscription_sync()
     return result
 

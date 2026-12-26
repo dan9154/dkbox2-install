@@ -157,7 +157,9 @@ def start(node,args,values,folder=SESSION):
         env=['--setenv=SSH_CONNECTION='+os.environ['SSH_CONNECTION']] if os.environ.get('SSH_CONNECTION') else []
         try:
             launched=subprocess.run(['systemd-run','--unit='+UNIT,'--service-type=exec',
-                '--property=UMask=0077','--property=StandardOutput=null','--property=StandardError=null',*env,
+                # Ubuntu needrestart can batch-restart this transient worker
+                # mid-install. A second worker cannot resume its transaction.
+                '--property=RefuseManualStop=yes','--property=UMask=0077','--property=StandardOutput=null','--property=StandardError=null',*env,
                 sys.executable,str(ROOT/'scripts/setup_session.py'),'worker'],capture_output=True,timeout=20)
         except subprocess.TimeoutExpired:
             # The service might already have started. Keep its credentials and
@@ -256,6 +258,9 @@ def progress_data(value, now=None):
     if state=='installing' and a:
         from install_progress import LABELS
         activity.append(LABELS.get(a.get('kind'),'Подэтап'))
+        if a.get('kind') in ('poster-retry','warp-retry','auto-retry'):
+            limit=6 if a['kind']=='poster-retry' else 2
+            activity.append(f"Попытка {int(a.get('attempt',1))}/{limit} · предыдущие этапы сохранены")
         if a.get('total') and 0<=a.get('completed',0)<a['total']:fraction=a.get('completed',0)/a['total']
         if 'bytes' in a:activity.append(f"Получено {a['bytes']/1048576:.1f} МиБ · {a.get('rate',0)/1024:.0f} КиБ/с · попытка {int(a.get('attempt',1))}/3")
         if a.get('at') and now-a['at']>10:activity.append('Обновлено '+duration(now-a['at'])+' назад; ожидается ответ процесса')
@@ -278,6 +283,8 @@ def diagnostics(value):
     """Classify the last private error; never display raw config/log payloads."""
     rows=[]
     rules=[('NXDOMAIN','DNS-имя не существует. Проверьте записи у провайдера.'),
+           ('Local Lampac checks must not redirect','Lampac вернул перенаправление вместо постера. Проверьте доступность каталога изображений.'),
+           ('Lampac did not return a complete','Постер Lampac загружен не полностью. Проверьте соединение с каталогом изображений.'),
            ('DNS does not point','DNS не указывает исключительно на эту новую VPS.'),
            ('Unexpected DNS','DNS-адрес отличается от ожидаемого адреса VPS.'),
            ('certbot','Не завершён этап сертификата. Проверьте DNS, доступность порта 80 и ограничения центра сертификации.'),
@@ -298,6 +305,8 @@ def diagnostics(value):
         if not path.is_file() or path.is_symlink():continue
         with path.open('rb') as f:f.seek(max(0,path.stat().st_size-8192));tail=f.read(8192).decode('utf-8','replace')
         matches=[message for needle,message in rules if needle.lower() in tail.lower()]
+        if s['script']=='install-warp-native.py' and '"state": "incomplete"' in tail:
+            matches.insert(0,'Не все выходы WARP прошли проверку. Автоматическая установка остановлена.')
         rows+=matches[:3]
     if value.get('state')=='expired':
         reason='Установка остановлена после ошибки этапа.' if any(s.get('state')=='failed' for s in value.get('stages',[])) else 'Приёмка закрыта по сроку или после перезагрузки.'
