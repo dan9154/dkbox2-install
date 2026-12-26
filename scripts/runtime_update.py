@@ -232,6 +232,122 @@ class WarpUpgrade:
         row['phase']='restored'
 
 
+class ClusterUpgrade:
+    """The detached executable is pinned by a file in the signed archive.
+
+    Keep both paths in the normal change journal so even an older recovery
+    timer can undo a half-written pair. Never replace a custom installation.
+    """
+    meta = '/opt/dkbox2/config/cluster-release.defaults.json'
+    unit = 'dkbox2-subscription-replica.service'
+    targets = ('/opt/dkbox2/bin/dkbox-device-adapter', '/opt/dkbox2/bin/dkbox-cluster')
+    asset = 'dkbox-cluster-linux-amd64'
+
+    def __init__(self, updater, state):
+        self.u, self.state = updater, state
+        self.folder = updater.state(state['id'])
+
+    def metadata(self, file, receipt):
+        if sha(file) != receipt['files'][self.meta]['sha256']:
+            raise ValueError('Изменились сведения об адаптере подписок')
+        info = json.loads(file.read_bytes())
+        if (info['asset'] != self.asset or type(info['size']) is not int
+                or not 20 <= info['size'] <= 64*1024*1024
+                or not re.fullmatch('[a-f0-9]{64}', info['sha256'])):
+            raise ValueError('Некорректные данные адаптера подписок')
+        return info
+
+    def fetch(self, info, package):
+        name = self.asset
+        size = info['size']
+        # The old installer discards its temporary download directory.
+        # Offline upgrades can pre-position the identical, hash-pinned file.
+        local = self.u.path('/var/lib/dkbox2/runtime-updates/assets')/info['sha256']
+        if package is not None and (package/name).exists():
+            local = package/name
+        if local.exists():
+            if local.is_symlink() or not local.is_file() or local.stat().st_size != size:
+                raise ValueError('Неверный файл адаптера')
+            data = local.read_bytes()
+        else:
+            import urllib.request
+            repo = json.loads(self.u.path('/etc/dkbox2-update/source.json').read_bytes())['repository']
+            version = self.state['version']
+            if (not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repo)
+                    or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9.]+)?',version)):
+                raise ValueError('Недопустимый источник адаптера')
+            url = f'https://github.com/{repo}/releases/download/v{version}/{name}'
+            with urllib.request.urlopen(url,timeout=30) as stream:
+                data = stream.read(size+1)
+        if (len(data)!=size or hashlib.sha256(data).hexdigest()!=info['sha256']
+                or data[:6]!=b'\x7fELF\x02\x01' or data[18:20]!=b'\x3e\x00'):
+            raise ValueError('Адаптер не совпадает с подписанным выпуском')
+        return data
+
+    def plan(self, package=None, legacy=False):
+        s = self.state
+        targets = [self.u.safe(name) for name in self.targets]
+        if not any(p.exists() for p in targets) and not self.u.path('/etc/dkbox2/cluster-console.json').exists():
+            return []
+        if not all(p.is_file() and os.access(p,os.X_OK) for p in targets):
+            raise ValueError('Неполная установка адаптера')
+        if sha(self.folder/'receipt.before') != s['receipt_sha256']:
+            raise ValueError('Изменена исходная запись установки')
+        before = json.loads((self.folder/'receipt.before').read_bytes())
+        old = self.u.safe(self.meta)
+        if legacy and any(row['path']==self.meta for row in s['changes']):
+            old = self.folder/'backup'/self.meta.lstrip('/')
+        prior = self.metadata(old,before)
+        info = self.metadata(self.folder/'candidate/config/cluster-release.defaults.json',s['new_receipt'])
+        values = {sha(p) for p in targets}
+        if values == {info['sha256']}:
+            return []
+        if values != {prior['sha256']}:
+            raise ValueError('Обнаружена локальная версия адаптера. Автозамена отменена')
+        source = self.asset
+        data = self.fetch(info,package)
+        atomic(self.folder/'candidate'/source,data)
+        rows = []
+        for name,path in zip(self.targets,targets):
+            st = path.stat()
+            rows.append(dict(path=name,before=prior['sha256'],after=info['sha256'],
+                             mode=stat.S_IMODE(st.st_mode),uid=st.st_uid,gid=st.st_gid,source=source))
+        return rows
+
+    def check(self, restoring=False):
+        rows = [r for r in self.state['changes'] if r['path'] in self.targets]
+        if not rows:return
+        digest = rows[0]['before' if restoring else 'after']
+        if any(sha(self.u.safe(name))!=digest for name in self.targets):
+            raise ValueError('Версии обработчиков подписок различаются')
+        self.u.services.adapter(digest)
+
+    def accept(self):
+        s = self.state
+        if not s.get('adapter_planned'):
+            # Older updaters enter the new code for the first time on accept.
+            rows = self.plan(legacy=True)
+            if rows:
+                if self.unit not in s['services']['services']:
+                    raise ValueError('Служба адаптера не была запущена')
+                for row in rows:
+                    backup = self.folder/'backup'/row['path'].lstrip('/')
+                    atomic(backup,self.u.safe(row['path']).read_bytes())
+                    if sha(backup)!=row['before']: raise ValueError('Адаптер изменён')
+                s['changes'].extend(rows)
+                s['adapter_planned']=True
+                self.u.save(s['id'],s)
+                if time.time()>=s['deadline']:raise TimeoutError('Истёк срок операции')
+                data = (self.folder/'candidate'/self.asset).read_bytes()
+                if hashlib.sha256(data).hexdigest()!=rows[0]['after']:raise ValueError('Адаптер изменён')
+                for row in rows:
+                    path = self.u.safe(row['path'])
+                    if sha(path)!=row['before']:raise ValueError('Адаптер изменён')
+                    atomic(path,data,row['mode'],row['uid'],row['gid'])
+                self.u.services.run('systemctl','restart',self.unit)
+        self.check()
+
+
 class Updater:
     def __init__(self, prefix=Path('/'), services=None):
         self.prefix = Path(prefix).resolve()
@@ -357,7 +473,7 @@ class Updater:
             dump(self.receipt, receipt)
             return {'version':receipt['version'], 'owned_files':len(entries), 'local_changes':differences}
 
-    def prepare(self, tree, manifest):
+    def prepare(self, tree, manifest, package=None):
         with self.lock():
             self.idle()
             receipt = json.loads(self.receipt.read_text())
@@ -397,6 +513,8 @@ class Updater:
                      'sequence':manifest['sequence'], 'created':time.time(), 'changes':changes,
                      'new_receipt':{'schema':1,'version':manifest['version'],'sequence':manifest['sequence'],'files':entries},
                      'protected':self.protected(), 'receipt_sha256':sha(self.receipt)}
+            state['changes'].extend(ClusterUpgrade(self,state).plan(package))
+            state['adapter_planned']=True
             self.save(identifier,state)
             return state
 
@@ -415,6 +533,9 @@ class Updater:
                 if row['before']: atomic(folder/'backup'/row['path'].lstrip('/'), path.read_bytes())
             self.services.validate()
             state['services'] = self.services.capture()
+            if (any(r['path'] in ClusterUpgrade.targets for r in state['changes'])
+                    and ClusterUpgrade.unit not in state['services']['services']):
+                raise ValueError('Служба адаптера не была запущена')
             state.update(state='applying',deadline=time.time()+timeout)
             self.save(identifier,state)  # Durable journal BEFORE first live write.
             try:
@@ -426,6 +547,7 @@ class Updater:
                         atomic(path,(folder/'candidate'/row['source']).read_bytes(),row['mode'],row['uid'],row['gid'])
                     elif path.exists(): path.unlink()
                 self.services.activate(state['services'])
+                ClusterUpgrade(self,state).check()
                 self.services.validate()
                 if not self.protected_matches(state): raise ValueError('Protected configuration changed')
                 WarpUpgrade(self,state).apply()
@@ -454,6 +576,7 @@ class Updater:
                     atomic(path,(folder/'backup'/row['path'].lstrip('/')).read_bytes(),row['mode'],row['uid'],row['gid'])
                 elif path.exists(): path.unlink()
             self.services.activate(state['services']); self.services.validate()
+            ClusterUpgrade(self,state).check(restoring=True)
             if not self.protected_matches(state): raise ValueError('Protected configuration drift needs review')
             if 'warp' in state: WarpUpgrade(self,state).finish_restore()
             state.update(state='rolled_back',restored=time.time()); self.save(identifier,state)
@@ -535,6 +658,7 @@ class Updater:
                 # The previous public updater runs apply() from its old process.
                 # accept() is the first invocation of the newly installed code.
                 WarpUpgrade(self,state).apply()
+                ClusterUpgrade(self,state).accept()
                 self.install_quick_unit(state)
                 self.adopt_slot_timer(state)
                 if time.time()>=state['deadline']: raise TimeoutError('Истекло время проверки обновления')
@@ -570,6 +694,26 @@ class Updater:
 
 
 class Services:
+    def adapter(self, expected):
+        import urllib.request
+        unit = ClusterUpgrade.unit
+        cfg = json.loads(Path('/etc/dkbox2/cluster-console.json').read_bytes())
+        key = Path('/etc/dkbox2/cluster-health.key').read_text().strip()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        request = urllib.request.Request('http://127.0.0.1:2098/_dkbox/replica-health',
+                                         headers={'Authorization':'Bearer '+key})
+        for attempt in range(10):
+            try:
+                pid = int(self.run('systemctl','show',unit,'-p','MainPID','--value'))
+                if pid>1 and sha(Path('/proc')/str(pid)/'exe')==expected:
+                    with opener.open(request,timeout=2) as response:
+                        if json.load(response)['node']==cfg['node']:
+                            return
+            except (OSError,ValueError,KeyError,subprocess.SubprocessError):
+                pass
+            time.sleep(.5)
+        raise RuntimeError('Адаптер подписок не подтвердил версию и готовность')
+
     def sync_recovery(self):
         source=Path('/opt/dkbox2/scripts/runtime_update.py')
         target=Path('/usr/local/lib/dkbox2-updater/runtime_update.py')
@@ -669,7 +813,7 @@ def main():
                                  Path('/etc/dkbox2-update/release.pub'),Path(tmp)/'tree')
             manifest=release_bundle.metadata(manifest_path.read_bytes())
             result=(updater.enrol(Path(tmp)/'tree',manifest,args.allow_local_baseline) if args.action=='enrol'
-                    else updater.prepare(Path(tmp)/'tree',manifest))
+                    else updater.prepare(Path(tmp)/'tree',manifest,package))
     elif args.action=='status':
         result={'installed':json.loads(updater.receipt.read_text())['version'] if updater.receipt.exists() else None,
                 'sequence':json.loads(updater.receipt.read_text())['sequence'] if updater.receipt.exists() else 0,

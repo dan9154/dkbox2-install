@@ -54,6 +54,10 @@ def sync_snapshot(c):
     return results
 
 
+class PublicationDeferred(ValueError):
+    """Only the periodic sync may treat this as a normal skipped run."""
+
+
 @guarded(coordinator=True)
 def publish(c):
     status=local(c,'status')
@@ -61,6 +65,7 @@ def publish(c):
     with tempfile.TemporaryDirectory(prefix='subscription-export-',dir=Path(c['database']).parent) as folder:
         path=Path(folder)/'bundle.json'
         p=subprocess.run(['python3',str(Path(__file__).with_name('subscription_replica_export.py')),str(path)],capture_output=True,timeout=120)
+        if p.returncode==75:raise PublicationDeferred('Экспорт отложен до завершения обновления DKBOX')
         if p.returncode:raise ValueError('Не удалось подготовить согласованную подписку')
         bundle=json.loads(path.read_text())
         from cluster_election import enabled

@@ -16,6 +16,7 @@ SESSION=Path('/var/lib/dkbox2/setup')
 UNIT='dkbox2-fresh-setup'
 RECEIPT=Path('/var/lib/dkbox2/install/transaction.json')
 STAGE_NAMES={
+ 'install_readiness.py':'Готовность Lampac и HTTPS',
  'bootstrap-fi.py':'Базовые пакеты, Xray, Lampac и сертификат',
  'bootstrap-acme-continuation.py':'Продолжение после HTTPS: Xray и списки',
  'bootstrap-policy-continuation.py':'Продолжение: проверка Xray и подписки',
@@ -258,6 +259,8 @@ def progress_data(value, now=None):
     if state=='installing' and a:
         from install_progress import LABELS
         activity.append(LABELS.get(a.get('kind'),'Подэтап'))
+        if a.get('kind')=='stable-services':
+            activity.append(f"Успешно подряд · {int(a.get('completed',0))} из 3 · интервал 5 с")
         if a.get('kind') in ('poster-retry','warp-retry','auto-retry'):
             limit=6 if a['kind']=='poster-retry' else 2
             activity.append(f"Попытка {int(a.get('attempt',1))}/{limit} · предыдущие этапы сохранены")
@@ -282,7 +285,11 @@ def progress_data(value, now=None):
 def diagnostics(value):
     """Classify the last private error; never display raw config/log payloads."""
     rows=[]
-    rules=[('NXDOMAIN','DNS-имя не существует. Проверьте записи у провайдера.'),
+    rules=[('Fresh readiness failed: waiting-packages','Обновления Ubuntu не завершились вовремя. Проверьте состояние apt и dpkg.'),
+           ('Fresh readiness failed: waiting-lampac','Lampac не отвечает на ноде. Проверьте службу lampac и порт 9118.'),
+           ('Fresh readiness failed: waiting-https','Сайт не вернул HTTP 200. Проверьте HTTPS, сертификат и nginx.'),
+           ('Fresh readiness failed','Не удалось подтвердить три стабильных ответа Lampac и HTTPS. Проверьте журнал служб.'),
+           ('NXDOMAIN','DNS-имя не существует. Проверьте записи у провайдера.'),
            ('Local Lampac checks must not redirect','Lampac вернул перенаправление вместо постера. Проверьте доступность каталога изображений.'),
            ('Lampac did not return a complete','Постер Lampac загружен не полностью. Проверьте соединение с каталогом изображений.'),
            ('DNS does not point','DNS не указывает исключительно на эту новую VPS.'),

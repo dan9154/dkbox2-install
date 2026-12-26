@@ -7,7 +7,7 @@ import json
 import os
 from pathlib import Path
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 import chain_model
 import connection_policy as policy
@@ -513,7 +513,9 @@ def handle(request):
     if action=='create' and 'warp_template' in request and 'defer_warp' in request:expected[action].add('defer_warp')
     if action not in expected or set(request) != expected[action]:
         raise ValueError('Unsupported chain entry request')
-    with locked():
+    from chain_assignments import users_lock
+    # Match the coordinator's lock order on remote entries too.
+    with (users_lock(USERS) if action=='assign-users' else nullcontext()), locked():
         if action in ('warp-label','existing-warp-label'):
             return __import__('warp_labels').entry(request)
         if action=='warp-check':

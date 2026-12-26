@@ -4,7 +4,10 @@ import os
 from pathlib import Path
 import tempfile
 import time
-LABELS={'packages-index':'Обновление индекса пакетов', 'packages':'Установка системных пакетов',
+LABELS={'waiting-packages':'Ждём завершения обновлений Ubuntu',
+ 'waiting-lampac':'Ждём ответа Lampac', 'waiting-https':'Ждём ответа сайта по HTTPS',
+ 'waiting-services':'Ждём запуска служб', 'stable-services':'Проверяем Lampac и HTTPS',
+ 'packages-index':'Обновление индекса пакетов', 'packages':'Установка системных пакетов',
  'poster-retry':'Повтор загрузки постера Lampac', 'warp-retry':'Повтор проверки WARP без новой регистрации',
  'auto-retry':'Повтор проверки выхода WARP AUTO',
  'lampac':'Lampac и .NET', 'cover':'Настройка Lampac', 'tls':'Получение HTTPS-сертификата',

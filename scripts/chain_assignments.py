@@ -2,10 +2,35 @@
 import copy
 import json
 import hashlib
+import os
 import re
+import threading
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 import user_registry
+
+
+_held = threading.local()
+
+
+@contextmanager
+def users_lock(directory):
+    """Local chain acceptance can enter the same users transaction twice."""
+    import fcntl
+    with (directory/'.lock').open('a') as lock:
+        info = os.fstat(lock.fileno())
+        key = (os.getpid(), info.st_dev, info.st_ino)
+        held = getattr(_held, 'keys', ())
+        if key in held:
+            yield
+            return
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _held.keys = (*held, key)
+        try:
+            yield
+        finally:
+            _held.keys = held
 
 
 def selection(users):
@@ -31,7 +56,6 @@ def candidate(registry, config, catalog, address, profile, users):
 
 
 def publish(profile, users, expected_operation):
-    import fcntl
     import user_transaction as tx
     import connection_policy
     from node_config import load_node
@@ -40,8 +64,7 @@ def publish(profile, users, expected_operation):
     selection(users)
     if not users:return {'state':'not_requested','count':0}
     node=load_node(required=True)
-    with (tx.REGISTRY.parent/'.lock').open('a') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX)
+    with users_lock(tx.REGISTRY.parent):
         transaction_id=hashlib.sha256(('chain-users:'+expected_operation).encode()).hexdigest()[:32]
         receipt=tx.BASE/transaction_id/'state.json'
         if receipt.exists():

@@ -633,6 +633,18 @@ def describe_result(ui,row):
  elif state=='committed':
   if row.get('assignment_state') in ('pending','needs_retry'):
    ui.print('⚠ Каскад сохранён. В «Каскады → 3» повторите назначение пользователей.')
+  elif row.get('assignment_state')=='assigned' and row.get('intent')=='create':
+   from connection_policy import profile_id
+   ui.print('✅ Каскад сохранён. Назначений подтверждено · '+str(row['assignment_count']))
+   users=ui.read_payload('users-list')
+   if isinstance(users,list):
+    profile=profile_id(row['name'])
+    recipients=[u['name']+('' if u['enabled'] else ' (доступ выключен)') for u in users
+                if u.get('role')!='owner' and profile in u['profiles']]
+    if recipients:
+     ui.print('👥 Кому назначен · '+', '.join(recipients[:5]))
+     if len(recipients)>5:ui.print('Ещё · '+str(len(recipients)-5)+'. Полный список в карточке каскада.')
+   ui.print('Обновите подписку в приложении, чтобы увидеть новый профиль.')
   elif row.get('intent')=='create':
    ui.print('✅ Каскад сохранён. Теперь обновите подписку и проверьте его на устройстве.')
   else:ui.print('✅ Изменение сохранено.')

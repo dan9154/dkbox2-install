@@ -31,11 +31,12 @@ def save(token,state):tx.atomic(folder(token)/'state.json',json.dumps(state).enc
 @contextmanager
 def locked():
     import fcntl
+    from chain_assignments import users_lock
     if json.loads(ROLE.read_text())['role']!='primary':raise ValueError('Primary node required')
     BASE.mkdir(parents=True,exist_ok=True,mode=0o700);BASE.chmod(0o700)
     USERS.mkdir(parents=True,exist_ok=True,mode=0o750)
-    with (USERS/'.lock').open('a') as users,(BASE/'.lock').open('a') as operation:
-        fcntl.flock(users,fcntl.LOCK_EX);fcntl.flock(operation,fcntl.LOCK_EX);yield
+    with users_lock(USERS),(BASE/'.lock').open('a') as operation:
+        fcntl.flock(operation,fcntl.LOCK_EX);yield
 
 
 def peers():

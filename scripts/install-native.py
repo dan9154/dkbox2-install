@@ -218,6 +218,8 @@ def main():
             raise ValueError('Standalone TorrServer choice and dedicated hostname must agree')
         if a.mode=='fresh' and node.get('cover_website'):
             plan.append([sys.executable,str(ROOT/'scripts/configure-fresh-website.py')])
+    if a.mode=='fresh':
+        plan.append([sys.executable,str(ROOT/'scripts/install_readiness.py')])
     print(json.dumps({'mode':a.mode,'commands':plan,'coordinator':coordinator,'external_acceptance_required':a.mode=='fresh',
                      'guard':{'existing':'preserved','fresh_choice':a.guard_mode or 'observe','external_source_and_transport_tests':'required before acceptance'},
                      'dns':{'install_own':a.dns=='yes' and a.mode=='fresh','system':a.system_dns or 'keep','xray':a.xray_dns or 'keep','subscriptions':a.client_dns or 'keep','future_users':'public reserves; own mode requires personal keys'},

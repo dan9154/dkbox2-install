@@ -92,6 +92,13 @@ def accept(external_tested,telegram_tested=False,torrserver_tested=False):
         receipt=json.loads((safety.RECEIPT.parent/'torrserver.json').read_text())
         if receipt['state']!='awaiting_external_acceptance':raise ValueError('Standalone TorrServer stage is incomplete')
         https.check(node['ipv4'],443,node['torrserver_site'],value['owner'],value['users'][value['owner']])
+    if any(s['script']=='install_readiness.py' for s in state['stages']):
+        from install_readiness import sample
+        node=json.loads((safety.RECEIPT.parent/'node.json').read_text())
+        kind,ready=sample(node['site'])
+        if not ready:
+            raise ValueError('Ubuntu обновляет пакеты. Дождитесь окончания и повторите подтверждение.'
+                             if kind=='waiting-packages' else 'Службы ещё не готовы. Проверьте Lampac и HTTPS перед подтверждением.')
     if safety.acceptance_deadline(state)<time.time() or state['deadline']<=time.time():raise ValueError('Acceptance deadline expired during checks')
     if safety.fingerprint()!=state['fingerprint']:raise ValueError('Configuration changed during acceptance checks')
     # Root's explicit external-test attestation is distinct from local checks.

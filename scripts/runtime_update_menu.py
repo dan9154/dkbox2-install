@@ -98,6 +98,8 @@ def view(ui):
                     import runtime_update
                     state=runtime_update.Updater().read(identifier)
                     ui.print('Версия: '+state['version']+'; файлов: '+str(len(state['changes'])))
+                    if any(r['path'] in runtime_update.ClusterUpgrade.targets for r in state['changes']):
+                        ui.print('Обновится адаптер подписок. Оба файла будут сохранены для отката.')
                     for row in state['changes'][:12]:ui.print(('Удалить: ' if row['after'] is None else 'Обновить: ')+row['path'])
                     if len(state['changes'])>12:ui.print('Полный список: /var/lib/dkbox2/runtime-updates/'+identifier+'/state.json')
                     if Path('/var/lib/dkbox-warp-tests/warp-egress.json').is_file():
@@ -112,6 +114,9 @@ def view(ui):
                     if ui.prompt('Вернуть резервную копию? Введите ВЕРНУТЬ: ').strip().upper()!='ВЕРНУТЬ':continue
                     result=command('rollback','--id',identifier)
                 ui.print(LABELS.get(result['state'],result['state']))
+                if any(r['path']=='/opt/dkbox2/bin/dkbox-cluster' for r in result.get('changes',[])):
+                    ui.print('Адаптер подписок восстановлен.' if result['state']=='rolled_back' else
+                             'Адаптер подписок обновлён. Проверены оба файла и ответ службы.')
                 if result.get('warp',{}).get('phase')=='verified':
                     ui.print('WARP перенесён на AUTO. HTTPS и UDP проверены.')
                 elif result.get('warp',{}).get('phase')=='restored':

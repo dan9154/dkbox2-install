@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Opt-in periodic publication. Never enable on current production nodes yet."""
 import json
-from cluster_menu import settings, local, publish, sync
+from cluster_menu import PublicationDeferred, settings, local, publish, sync
 
 
 def main():
@@ -10,7 +10,10 @@ def main():
         return {'published':False,'reason':'not-active-coordinator'}
     from cluster_users import DB,recover
     if DB.exists():recover()
-    results=publish(c)
+    try:
+        results=publish(c)
+    except PublicationDeferred:
+        return {'published':False,'reason':'runtime-update-pending','retry':'next-timer'}
     if results is None:results=sync(c)
     return {'published':True,'confirmed':sum(ok for _,ok in results),'unconfirmed':[n for n,ok in results if not ok]}
 

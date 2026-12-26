@@ -220,5 +220,7 @@ def main(destination):
 
 if __name__=='__main__':
     import sys
+    from native_core_update import RuntimeUpdatePending
     try:main(sys.argv[1])
+    except RuntimeUpdatePending:raise SystemExit(75) from None
     except Exception:raise SystemExit('Экспорт не выполнен. Данные подписок не выводятся в журнал.') from None
