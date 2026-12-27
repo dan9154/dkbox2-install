@@ -2,8 +2,6 @@
 Description=DKBOX confirmed device cache and ingress history
 After=network-online.target
 ConditionPathExists=/etc/dkbox2/cluster-console.json
-ConditionPathExists=|/etc/dkbox2/device-group.json
-ConditionPathExists=|/var/lib/dkbox2-ingress-observation/observed.db
 
 [Service]
 Type=oneshot

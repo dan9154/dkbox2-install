@@ -101,7 +101,7 @@ def changes(old,new,catalog):
         for user in (a,b):
             if user:
                 for key in user['assignments']:
-                    if key not in catalog or not catalog[key].get('cascade'):raise ValueError('Assigned cascade is unavailable')
+                    if key not in catalog or not registry.assignable(key,catalog[key]):raise ValueError('Assigned profile is unavailable')
                     addresses.add(catalog[key]['address'])
         pairs.append({'before':a,'after':b})
     return pairs,addresses
@@ -192,9 +192,18 @@ class Entry:
             if self.root==Path('/'):
                 from native_core_update import ensure_idle
                 ensure_idle(check_cluster_users=False)
-            catalog={Path(n).stem:json.loads((self.root/'etc/dkbox-xray'/n).read_text()) for n in [key+'.json' for key in request['catalog']] if re.fullmatch(r'[a-z0-9-]+\.json',n)}
             from node_config import explicit_profile_address
             node=json.loads((self.root/'opt/dkbox2/config/node.json').read_text())
+            catalog={}
+            for key in request['catalog']:
+                if not re.fullmatch(r'[a-z0-9-]+',key):raise ValueError('Invalid template name')
+                path=self.root/'etc/dkbox-xray'/(key+'.json')
+                # Direct enrollment names the remote RAW profile by node.
+                # The original entry stores this exact credential as pilot-client.
+                if not path.exists() and key=='direct-'+node['node']+'-raw-client':
+                    path=self.root/'etc/dkbox-xray/pilot-client.json'
+                if path.is_symlink():raise ValueError('Unsafe template')
+                catalog[key]=json.loads(path.read_text())
             # The coordinator may have materialized the former local default
             # during handover. Compare the same explicit endpoint on both ends.
             if catalog!=request['catalog'] and ({k:explicit_profile_address(v,node) for k,v in catalog.items()} !=
@@ -204,6 +213,8 @@ class Entry:
             rekey=False
             enrollment=None
             seen=set()
+            revoked=set()
+            added={}
             for pair in request['pairs']:
                 if set(pair)!={'before','after'}:raise ValueError('Invalid user delta')
                 a,b=pair['before'],pair['after'];user=b or a
@@ -216,13 +227,19 @@ class Entry:
                     value['assignments']={k:v for k,v in value['assignments'].items() if k in catalog}
                     return value
                 old=local(a);new=local(b)
+                if self.root==Path('/') and old['enabled'] and new['enabled']:
+                    from ingress_meter import digest
+                    previous=set(old['assignments'].values())
+                    desired=set(new['assignments'].values())
+                    revoked.update(digest(v) for v in previous-desired)
+                    added.update({digest(v):digest(new['id']) for v in desired-previous})
                 if request.get('online_only') and self.root!=Path('/') and self.live is None:
                     raise ValueError('Isolated entry needs its own API')
                 if live_enrollment.toggle(old,new) and (self.root==Path('/') or self.live is not None):
                     if len(request['pairs'])!=1:
                         raise ValueError('One activation per entry transaction')
                     enrollment=live_enrollment.operation(old,new,catalog)
-                if any(c['address']!=address or not c.get('cascade') for c in catalog.values()):raise ValueError('Not a local entry template')
+                if any(c['address']!=address or not registry.assignable(k,c) for k,c in catalog.items()):raise ValueError('Not a local entry template')
                 if a and b and a['path']!=b['path'] and a['assignments']!=b['assignments']:
                     if not old['assignments'] and not new['assignments']:continue
                     rekey=True
@@ -240,7 +257,11 @@ class Entry:
                 self.online().sync(json.loads(before),configured,prepare=True)
             if enrollment:
                 live_enrollment.sync(self.online(),enrollment,prepare=True)
-            self.save(ident,{'epoch':epoch,'request':request,'before':sha(before),'after':sha(data),'state':'prepared','hot':hot,'enrollment':enrollment})
+            receipt=None
+            if self.root==Path('/') and not hot and not enrollment and before!=data:
+                import ingress_transition as accounting
+                receipt=accounting.stage(folder,json.loads(before),configured,revoked=revoked,added=added)
+            self.save(ident,{'epoch':epoch,'request':request,'before':sha(before),'after':sha(data),'state':'prepared','hot':hot,'enrollment':enrollment,'meter':receipt})
             return 'prepared'
     def online(self):
         if self.live is None:
@@ -273,6 +294,14 @@ class Entry:
             target='before' if action=='rollback' else 'after';data=(self.folder(ident)/(target+'.json')).read_bytes()
             if sha(data)!=s[target]:raise ValueError('Damaged user backup/candidate')
             self.validate(self.folder(ident)/(target+'.json'))
+            receipt=s.get('meter')
+            if receipt:
+                import ingress_transition as accounting
+                if s['state']=='prepared':
+                    accounting.check_ready(receipt)
+                    accounting.sample(receipt,'before',receipt['epoch'])
+                elif action=='rollback':
+                    accounting.close_candidate(receipt)
             # Mark intent first. Repeated apply/restore reruns readiness even
             # when the crash occurred just after the atomic file replacement.
             s['state']='restoring' if action=='rollback' else 'applying';self.save(ident,s)
@@ -290,6 +319,7 @@ class Entry:
                     tx.atomic(self.server,data,self.server.stat())
                 else:
                     tx.atomic(self.server,data,self.server.stat());self.activate()
+                    if receipt:accounting.verify(self.folder(ident),receipt,target)
             if sha(self.server.read_bytes())!=s[target]:raise ValueError('Entry verification failed')
             s['state']='rolled_back' if action=='rollback' else 'applied';self.save(ident,s);return s['state']
     def user_apply(self,ident,epoch):return self.transition(ident,epoch,'apply')

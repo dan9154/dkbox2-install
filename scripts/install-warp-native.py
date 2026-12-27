@@ -56,6 +56,27 @@ def install(with_slots=True):
 
 COMMON_ROOT=Path('/var/lib/dkbox-warp-tests')
 
+def slot_result(family,status,success):
+ ready=status.get('healthy') and not status.get('stale')
+ row={'family':family,'state':success if ready else 'requires_repair','active':status.get('active')}
+ code=((status.get('youtube') or {}).get('api') or {}).get('http_code')
+ if not ready and not status.get('stale') and status.get('transport_healthy') and code in (403,429):row['youtube_api_denied']=code
+ return row
+
+def deferred_sources(rows):
+ # Only a new installation with a working tunnel and an explicit API
+ # denial. Missing transport, stale checks and manual installs stay fatal.
+ import install_safety
+ if [r.get('family') for r in rows]!=['ipv4-only','ipv6-only']:return False
+ blocked=[r for r in rows if r.get('state')!='no_ipv6_route']
+ if (not blocked or rows[0] not in blocked or
+     not all(r.get('active') and r.get('youtube_api_denied') in (403,429) for r in blocked)):
+  return False
+ state=install_safety.active()
+ return bool(state and any(s['script']=='install-warp-native.py' and s['state']=='running'
+                           for s in state['stages']))
+
+
 def _install(with_slots=True):
  import warp_management,warp_slots,warp_health
  if os.geteuid()!=0:raise PermissionError('root required')
@@ -78,11 +99,16 @@ def _install(with_slots=True):
   if with_slots:
    for family in ('ipv4-only','ipv6-only','auto'):
     status=warp_slots.status(family)
-    if status['installed']:state['slots'].append({'family':family,'state':'preserved' if status.get('healthy') and not status.get('stale') else 'requires_repair','active':status.get('active')});continue
+    if status['installed']:state['slots'].append(slot_result(family,status,'preserved'));continue
     if family=='ipv6-only' and not warp_slots.ipv6_available():state['slots'].append({'family':family,'state':'no_ipv6_route'});continue
     try:
-     with warp_slots.locked():status=warp_slots.install(family)
-     state['slots'].append({'family':family,'state':'installed' if status.get('healthy') and not status.get('stale') else 'requires_repair','active':status.get('active')})
+     waiting=family=='auto' and fresh_slots and deferred_sources(state['slots'])
+     with warp_slots.locked():
+      status=warp_slots.install_auto(wait_for_youtube=True) if waiting else warp_slots.install(family)
+     row=slot_result(family,status,'installed')
+     if waiting and status.get('waiting_for_youtube') and row.get('active'):
+      row['state']='blocked_until_verified'
+     state['slots'].append(row)
     except Exception:state['slots'].append({'family':family,'state':'requires_repair'})
    ready={s['family'] for s in state['slots'] if s['state'] in ('preserved','installed')}
    if fresh_slots:
@@ -105,6 +131,8 @@ def _install(with_slots=True):
      except Exception:
       state['regional_search']='requires_repair'
   state.update(state='ready' if state.get('regional_search')!='requires_repair' and state['common_healthy'] and all(r['state'] in ('preserved','installed','no_ipv6_route') for r in state['slots']) else 'incomplete',existing_preserved=existing,vpn_changed=False)
+  if with_slots and fresh_slots and state['slots'][-1]['state']=='blocked_until_verified':
+   state['state']='waiting_for_youtube'
  except BaseException:
   state['state']='failed_keys_preserved';atomic(STATE,json.dumps(state).encode());raise
  atomic(STATE,json.dumps(state).encode());return state
@@ -113,6 +141,6 @@ def main():
  p=argparse.ArgumentParser();p.add_argument('--apply',action='store_true');p.add_argument('--common-only',action='store_true');a=p.parse_args()
  result=install(not a.common_only) if a.apply else plan(not a.common_only)
  print(json.dumps(result,ensure_ascii=False))
- if a.apply and result['state']!='ready':raise SystemExit(1)
+ if a.apply and result['state'] not in ('ready','waiting_for_youtube'):raise SystemExit(1)
 
 if __name__=='__main__':main()

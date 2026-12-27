@@ -164,7 +164,7 @@ def service_age(family):
 
 
 def boot_window():
-    """Only accelerate the first failed transport of this system boot."""
+    """Bound fast recovery to the first 150 seconds of the current boot."""
     try:
         boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip()
         uptime=float(Path('/proc/uptime').read_text().split()[0])
@@ -180,6 +180,7 @@ def startup_history(old,healthy):
     previous=old.get('startup') or {}
     if previous.get('boot')!=boot:previous={}
     return {'startup':{'boot':boot,'seen_ok':healthy or bool(previous.get('seen_ok')),
+                       'attempts':previous.get('attempts',0),
                        'first':previous.get('first',uptime)}}
 
 
@@ -189,10 +190,10 @@ def early_retry(state):
     # Two distinct failed rounds, no established tunnel this boot. The
     # per-hour and minimum-distance restart limits still apply.
     return bool(boot and first.get('boot')==boot and first.get('seen_ok') is False
-                and 12<=uptime-first.get('first',uptime)<150)
+                and first.get('attempts',0)<3 and 12<=uptime-first.get('first',uptime)<150)
 
 
-def write_health(folder,healthy,failures=0,*,force_api=False):
+def write_health(folder,healthy,failures=0,*,force_api=False,allow_restart=True):
     old=json.loads((folder/'health.json').read_text()) if (folder/'health.json').exists() else {}
     check=warp_health.youtube(PORTS[folder.name]) if healthy else None
     if check:
@@ -203,12 +204,12 @@ def write_health(folder,healthy,failures=0,*,force_api=False):
         if sample is None or recovered:sample=warp_health.youtube_api(PORTS[folder.name])
         check=warp_health.with_api(check,sample)
     age=service_age(folder.name) if healthy and check and not check.get('ok') else None
-    application,restart=warp_health.application_recovery(old,check or {},time.time(),eligible=age is not None and age>=180)
+    application,restart=warp_health.application_recovery(old,check or {},time.time(),eligible=allow_restart and age is not None and age>=180)
     state={**{k:old[k] for k in ('transport_restarts','recovery_wait') if k in old},'checked_at':time.time(),'healthy':healthy,'failures':failures,'youtube':check,**application,**startup_history(old,healthy)}
     if healthy:state['recovery_wait']=None
     # Persist the budget before restarting, including failed/lost-reply paths.
     atomic(folder/'health.json',json.dumps(state).encode())
-    if healthy and restart:
+    if healthy and restart and allow_restart:
         run(['systemctl','restart',unit(folder.name)])
         state['healthy']=probe(folder.name)
         state['youtube']=warp_health.youtube(PORTS[folder.name],api=True) if state['healthy'] else None;state['checked_at']=time.time()
@@ -243,6 +244,31 @@ def rejected(status):
                 ((status.get('youtube') or {}).get('api') or {}).get('http_code') in (403,429))
 
 
+def recheck_new_slot(family,folder,result):
+    """Retry a transient application refusal once, only inside the fresh stage."""
+    api=(result.get('youtube') or {}).get('api') or {}
+    if (not rejected(result) or api.get('http_code')!=403 or
+            api.get('rejection')!='automated_queries' or
+            not install_progress.fresh_retry('youtube-retry',2,60)):
+        return result
+    current=status(family)
+    latest=(current.get('youtube') or {}).get('api') or {}
+    # Do not repeat a concurrent observer's newer decision, especially a 429.
+    if current.get('healthy') or latest.get('http_code')==429 or (
+            latest.get('checked_at',0)>api.get('checked_at',0) and rejected(current)):
+        return current
+    if family=='auto':
+        # The installation lock blocked the watcher for longer than the 45s
+        # transport TTL. Refresh the sources without discarding API backoff.
+        for source in warp_auto.SOURCES:
+            peer=folder.parent/source
+            if (peer/'config.json').is_file() and (peer/'health.json').is_file():
+                write_health(peer,probe(source),allow_restart=False)
+        warp_auto.tick(folder)
+    write_health(folder,probe(family),force_api=True,allow_restart=False)
+    return status(family)
+
+
 def check_new_transport(family,folder,candidate,options):
     """The first endpoint was just enabled. Only change this new unit."""
     for cycle in range(2):
@@ -256,7 +282,7 @@ def check_new_transport(family,folder,candidate,options):
                 if probe(family):
                     write_health(folder,True,force_api=True)
                     result=status(family)
-                    if result['healthy'] or rejected(result):return result
+                    if result['healthy'] or rejected(result):return recheck_new_slot(family,folder,result)
                 if attempt<2:time.sleep(1)
     return None
 
@@ -295,12 +321,12 @@ def verify_new_auto(folder):
         warp_auto.tick(folder)
         write_health(folder,probe('auto'),force_api=True)
         result=status('auto')
-        if result['healthy'] or rejected(result):return result
+        if result['healthy'] or rejected(result):return recheck_new_slot('auto',folder,result)
         if attempt%3<2:time.sleep(1)
     raise ValueError('AUTO не прошёл прикладную проверку')
 
 
-def install_auto():
+def install_auto(*, wait_for_youtube=False):
     """Fresh AUTO: independent IPv4/IPv6 sources, no duplicate WARP identity."""
     folder=ROOT/'auto';name=unit('auto');unit_path=Path('/etc/systemd/system')/name
     if (folder/'config.json').exists() or unit_path.exists():raise ValueError('AUTO уже установлен; требуется отдельный переход')
@@ -310,7 +336,8 @@ def install_auto():
     if ipv6_available() and not status('ipv6-only')['installed']:
         try:install('ipv6-only')
         except (OSError,RuntimeError,ValueError,subprocess.SubprocessError):pass
-    if not any(warp_health.fresh_api(s) and s.get('ok') for s in warp_auto.source_samples().values()):
+    ready=any(warp_health.fresh_api(s) and s.get('ok') for s in warp_auto.source_samples().values())
+    if not ready and not wait_for_youtube:
         raise ValueError('Нет проверенного WARP-выхода для AUTO')
     watcher();folder.mkdir(mode=0o700,parents=True,exist_ok=True)
     cfg=warp_auto.build() if Path('/var/lib/dkbox-warp-tests/warp-egress.json').exists() else warp_auto.node_config()
@@ -325,6 +352,17 @@ def install_auto():
                     with socket.create_connection(('127.0.0.1',port),timeout=.1):break
                 except OSError:time.sleep(.1)
             else:raise ValueError('AUTO не открыл служебный порт')
+        if wait_for_youtube and not ready:
+            # No assigned traffic during a fresh installation. Both AUTO
+            # listeners must be closed until the existing watcher verifies a source.
+            decision=warp_auto.tick(folder)
+            if (decision.get('applied') and decision.get('selected')=='blocked'
+                    and decision.get('node_selected')=='blocked'):
+                write_health(folder,False)
+                sample=status('auto')
+                if sample.get('active') and not sample.get('healthy'):
+                    return dict(sample,waiting_for_youtube=True)
+                raise ValueError('Не подтверждён запуск закрытого AUTO')
         return verify_new_auto(folder)
     except Exception:
         run(['systemctl','disable','--now',name]);raise
@@ -398,6 +436,8 @@ def observe(family):
         peer['endpoint']=endpoint
     budget,restart=warp_health.transport_restart_budget(state,time.time(),service_age(family),cold_retry=early)
     current=json.loads((folder/'health.json').read_text());current.update(budget)
+    if early and restart:
+        current['startup']['attempts']+=1
     atomic(folder/'health.json',json.dumps(current).encode())
     if not restart:return status(family)
     atomic(folder/'last-config.json',previous)

@@ -65,6 +65,10 @@ def expected(before, after, running):
     def ssh(cfg):
         return ssh_routes.apply(cfg, extra)
 
+    import warp_names
+    names = warp_names.ROOT/'choices.json'
+    choices = warp_names.read(names) if names.exists() else {}
+
     for pipeline in ((server_routing.compile_routes, paired, existing_overlay), (paired, existing_overlay),
                      (server_routing.compile_routes, paired, overlay), (paired, overlay)):
         base = before
@@ -73,13 +77,21 @@ def expected(before, after, running):
                 base = transform(base)
             except (ValueError, KeyError):
                 break
-            with_ssh = fingerprint(base) != approved
-            if with_ssh and (not extra or fingerprint(ssh(deepcopy(base))) != approved):
-                continue
-            result = after
-            for step in pipeline[:i+1]:
-                result = step(result)
-            return ssh(result) if with_ssh else result
+            for with_ssh in ((False, True) if extra else (False,)):
+                old = ssh(deepcopy(base)) if with_ssh else base
+                with_video = fingerprint(old) != approved
+                if with_video:
+                    if not choices:continue
+                    try:
+                        matched = warp_names.render(deepcopy(old), choices)
+                    except (ValueError, KeyError):
+                        continue
+                    if fingerprint(matched) != approved:continue
+                result = after
+                for step in pipeline[:i+1]:
+                    result = step(result)
+                if with_ssh:result = ssh(result)
+                return warp_names.render(result, choices) if with_video else result
     raise ValueError('Запущенная конфигурация не соответствует исходной. Проверьте запуск Xray')
 
 
@@ -90,7 +102,64 @@ def bindings(config, plan):
             if meter.digest(c['id']) in plan}
 
 
-def stage(folder, before, after):
+def reconcile_projection(path, manifest, epoch, current):
+    """Reconcile known startup projections even when no SSH routes are published.
+
+    Only the installed primary meter may do this. Require a full reconstruction
+    of the previously approved JSON, not just a matching subscriber inventory.
+    Never change the Xray configuration or collect against an unapproved plan.
+    """
+    import fcntl
+    import native_core_update
+    import ssh_routes_manager as manager
+    if path != APPROVED or manifest.get('previous_handler_epoch'):
+        raise ValueError('Recheck ingress configuration')
+    tx.BASE.mkdir(mode=0o700,parents=True,exist_ok=True)
+    with (tx.BASE/'.lock').open('a') as lock:
+        # A transaction may itself be waiting for this sample.
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        native_core_update.ensure_idle()
+        raw, info = read_pin()
+        if json.loads(raw) != manifest:
+            raise ValueError('Meter changed during projection check')
+        source = manager.PRIMARY_SOURCE
+        runtime = manager.routes.RUNTIME
+        routed = manager.ROUTED
+        if runtime.is_symlink() or routed.is_symlink() or json.loads(runtime.read_bytes()) != current:
+            raise ValueError('Unexpected projection inputs')
+        original = manager.trusted(source)
+        projection = routed.read_bytes()
+        prior = manager.previous_projection(current,json.loads(projection),manifest['config'],fingerprint)
+        if (fingerprint(prior) != manifest['config'] or
+                bindings(prior,manifest['plan']) != bindings(current,manifest['plan'])):
+            raise ValueError('Meter bindings changed')
+        if (meter.running() != (epoch,current) or manager.trusted(source) != original or
+                routed.read_bytes() != projection or read_pin()[0] != raw):
+            raise ValueError('Projection changed during verification')
+        updated = dict(manifest,config=fingerprint(current))
+        tx.atomic(path,json.dumps(updated).encode(),info)
+        return updated
+
+
+def changed_plan(running, proposed, plan, revoked, added):
+    """Only retire explicit credentials and enroll named personal clients."""
+    old = bindings(running, plan)
+    remaining = {key: value for key, value in plan.items() if key not in revoked}
+    if set(added) & (set(plan) | set(revoked)):
+        raise ValueError('Повторное назначение ключа учёта')
+    if any(meter.digest(c['id']) in revoked for _, c in meter.clients(proposed)):
+        raise ValueError('Отзываемый доступ остался в конфигурации')
+    result = {**remaining, **added}
+    new = bindings(proposed, result)
+    if any(new[key] != old[key] for key in remaining):
+        raise ValueError('Изменились привязки сохраняемых пользователей')
+    for key, subject in added.items():
+        if not new[key][1].startswith('user-'+subject[:24]+'-'):
+            raise ValueError('Не подтверждён владелец нового входа')
+    return result
+
+
+def stage(folder, before, after, *, revoked=(), added=None):
     try:
         raw, _ = read_pin()
     except FileNotFoundError:
@@ -102,9 +171,8 @@ def stage(folder, before, after):
     if not epoch or fingerprint(running) != pin['config']:
         raise ValueError('Конфигурация Xray уже расходится с учётом. Изменения остановлены')
     proposed = expected(before, after, running)
-    if bindings(running, pin['plan']) != bindings(proposed, pin['plan']):
-        raise ValueError('Изменились привязки пользователей. Требуется отдельное обновление учёта')
-    updated = dict(pin, config=fingerprint(proposed))
+    plan = changed_plan(running, proposed, pin['plan'], revoked, added or {})
+    updated = dict(pin, config=fingerprint(proposed), plan=plan)
     updated.pop('previous_handler_epoch', None)
     data = json.dumps(updated).encode() if updated != pin else raw
     tx.atomic(folder/'meter-before.json', raw)
@@ -180,9 +248,21 @@ def sample(receipt, side, epoch):
         raise RuntimeError('Нет подтверждения записи свежего замера для всех пользователей')
 
 
+def after_restart():
+    # Type=simple can report active before execve has installed Xray's argv.
+    # Retry only reading a snapshot. A readable but wrong identity or config
+    # must still fail immediately, without publishing or retrying activation.
+    for delay in (0.05, 0.1, 0.2, 0.4):
+        try:
+            return meter.running()
+        except (FileNotFoundError, ProcessLookupError, ValueError):
+            time.sleep(delay)
+    return meter.running()
+
+
 def verify(folder, receipt, side):
     pin = json.loads(backup(folder, receipt, side))
-    epoch, cfg = meter.running()
+    epoch, cfg = after_restart()
     if epoch == receipt['epoch'] or fingerprint(cfg) != pin['config']:
         raise RuntimeError('После запуска Xray не подтверждена ожидаемая конфигурация')
     bindings(cfg, pin['plan'])

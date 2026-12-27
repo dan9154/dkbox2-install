@@ -16,6 +16,8 @@ from native_transaction import atomic
 ROOT = Path('/etc/dkbox2')
 LOCAL = Path('/opt/dkbox2/config/node.json')
 STATE = Path('/var/lib/dkbox2/ssh-routes')
+ROUTED = Path('/run/dkbox-xray-routing/server.json')
+PRIMARY_SOURCE = Path('/etc/dkbox-xray/server.json')
 
 
 def trusted(path):
@@ -184,8 +186,54 @@ def matches(routing,live):
         (r.get('ruleTag',''),r.get('tag','')) for r in live]
 
 
+def previous_projection(current, routed, approved, fingerprint):
+    # Reconstruct the *entire* pinned JSON. Neither runtime file is trusted
+    # to identify subscribers or to authorize additional routing changes.
+    import dual_links
+    try:
+        prior = dual_links.unshared_probes(current, routed)
+    except ValueError:
+        prior = None
+    if prior is not None and fingerprint(prior) == approved:
+        return prior
+
+    # rc.45 projects terminal AUTO video to the existing regional pool.
+    # Older installs can also have the original unshared probe layout.
+    import server_routing
+    if not PRIMARY_SOURCE.is_file():
+        raise ValueError('Не найдена исходная конфигурация Xray')
+    source = json.loads(trusted(PRIMARY_SOURCE))
+    if server_routing.compile_routes(source) != routed:
+        raise ValueError('Не подтверждена проекция правил YouTube')
+    legacy = server_routing.compile_routes(source, terminal_pool=False)
+    before = legacy['routing']['rules']
+    after = routed['routing']['rules']
+    if len(before) != len(after):
+        raise ValueError('Изменилось число правил YouTube')
+    # Preserve IP accounting overlays, SSH exclusions and any inter-node
+    # selectors verbatim. Each projected rule must have a unique match.
+    for candidate in (current, prior):
+        if candidate is None:
+            continue
+        result = copy.deepcopy(candidate)
+        rows = result['routing']['rules']
+        for old, new in zip(before, after):
+            if old == new:
+                continue
+            if (old.get('outboundTag') != 'dkbox-warp-slot-auto'
+                    or old.get('domain') != list(server_routing.YOUTUBE)
+                    or new != dict({k:v for k,v in old.items() if k != 'outboundTag'},
+                                   balancerTag=server_routing.VIDEO_GROUP)
+                    or rows.count(new) != 1):
+                raise ValueError('Неоднозначная замена выхода YouTube')
+            rows[rows.index(new)] = old
+        if fingerprint(result) == approved:
+            return result
+    raise ValueError('Не удалось подтвердить предыдущую конфигурацию учёта.')
+
+
 def meter_update(path,base,cfg,manifest):
-    """Rebind only an exact SSH projection. Never adopt unrelated edits."""
+    """Require a complete replay of the approved startup and SSH rules."""
     import hashlib
     import ingress_meter
     def fingerprint(c):
@@ -200,7 +248,14 @@ def meter_update(path,base,cfg,manifest):
     if data['config']==fingerprint(cfg):return None
     old=routes.apply(copy.deepcopy(base),[])
     expected=routes.apply(copy.deepcopy(old),routes.read())
-    if expected!=cfg or data['config'] not in (fingerprint(base),fingerprint(old)):
+    approved = data['config']
+    if expected == cfg and approved not in (fingerprint(base), fingerprint(old)) and path == routes.RUNTIME and ROUTED.is_file() and not ROUTED.is_symlink():
+        prior = previous_projection(base, json.loads(ROUTED.read_bytes()), approved, fingerprint)
+        ingress_meter.inventory(prior)
+        if ingress_meter.bind(prior, data['plan']) != ingress_meter.bind(cfg, data['plan']):
+            raise ValueError('Изменились привязки учёта.')
+        old = prior
+    if expected!=cfg or approved not in (fingerprint(base),fingerprint(old)):
         raise ValueError('Помимо SSH изменились настройки Xray. Требуется отдельная проверка.')
     ingress_meter.bind(cfg,data['plan'])
     data['config']=fingerprint(cfg)

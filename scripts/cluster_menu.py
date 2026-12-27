@@ -58,22 +58,26 @@ class PublicationDeferred(ValueError):
     """Only the periodic sync may treat this as a normal skipped run."""
 
 
-@guarded(coordinator=True)
-def publish(c):
-    status=local(c,'status')
-    if status['frozen'] or status['state']['primary']!=c['node']:raise ValueError('Подготовку запустите на координаторе')
+def export_bundle(c):
     with tempfile.TemporaryDirectory(prefix='subscription-export-',dir=Path(c['database']).parent) as folder:
         path=Path(folder)/'bundle.json'
         p=subprocess.run(['python3',str(Path(__file__).with_name('subscription_replica_export.py')),str(path)],capture_output=True,timeout=120)
         if p.returncode==75:raise PublicationDeferred('Экспорт отложен до завершения обновления DKBOX')
         if p.returncode:raise ValueError('Не удалось подготовить согласованную подписку')
-        bundle=json.loads(path.read_text())
-        from cluster_election import enabled
-        if enabled(c):
-            from cluster_election import recent
-            if recent(c) and local(c,'export')['bundle']==bundle:return
-        local(c,'publish',{'id':uuid.uuid4().hex,'expected':status['state'],'bundle':bundle})
-        if enabled(c):return sync_snapshot(c)
+        return json.loads(path.read_text())
+
+
+@guarded(coordinator=True)
+def publish(c):
+    status=local(c,'status')
+    if status['frozen'] or status['state']['primary']!=c['node']:raise ValueError('Подготовку запустите на координаторе')
+    bundle=export_bundle(c)
+    from cluster_election import enabled
+    if enabled(c):
+        from cluster_election import recent
+        if recent(c) and local(c,'export')['bundle']==bundle:return
+    local(c,'publish',{'id':uuid.uuid4().hex,'expected':status['state'],'bundle':bundle})
+    if enabled(c):return sync_snapshot(c)
 
 
 def open_section(section):
@@ -153,7 +157,7 @@ def view(ui):
         except (ValueError,OSError,KeyError,TypeError,subprocess.SubprocessError):
             print('⚠ Не удалось проверить текущего координатора.')
         console_label='Вернуться в главное меню' if here else 'Открыть консоль координатора'
-        ui.menu('1. 📊 Координатор и версия данных\n2. 🖥️ '+console_label+'\n3. 📤 Разослать копии подписок\n4. 📋 История передачи копий\n5. 📦 Собрать новые подписки\n6. 💾 Архив для переноса роли\n7. 🌐 Доступность подписок и DNS\n8. 🔀 Перенести роль координатора\n9. 🛠️ Продолжить или отменить перенос\n10. ↩️ Восстановить операции пользователей\n0. Назад · M. Главное меню')
+        ui.menu('1. 📊 Координатор и версия данных\n2. 🖥️ '+console_label+'\n3. 📤 Разослать копии подписок\n4. 📋 История передачи копий\n5. 📦 Собрать новые подписки\n6. 💾 Архив для переноса роли\n7. 🌐 Доступность подписок и DNS\n8. 🔀 Перенести роль координатора\n9. 🛠️ Продолжить или отменить перенос\n10. ↩️ Восстановить операции пользователей\n11. 🔗 Вернуть вторую ноду для подписок\n0. Назад · M. Главное меню')
         choice=ui.prompt()
         if choice=='0':return
         if choice=='1':
@@ -223,6 +227,12 @@ def view(ui):
                 print('Запись настроек будет временно приостановлена. VPN не перезапускается. Конфликты реестров остановят перенос без их перезаписи.')
                 if ui.prompt('Начать проверяемый перенос? Введите да: ').lower()=='да':
                     result=run(c,target=target);print('Управление передано ноде',result['primary'].upper())
+        elif choice=='11':
+            import cluster_rejoin
+            try:cluster_rejoin.menu(ui,c)
+            except (ValueError,OSError,subprocess.SubprocessError):
+                print('Возврат не подтверждён. Проверьте доступность второй ноды и повторите этот пункт.')
+            ui.prompt('Enter — назад: ')
         elif choice=='10':
             from cluster_users import recover
             if ui.prompt('Продолжить проверку и восстановление операций пользователей? Введите да: ').lower()=='да':

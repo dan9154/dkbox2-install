@@ -109,11 +109,16 @@ def transport_restart_budget(previous, now, age, eligible=True, *, cold_retry=Fa
     monotonic service age is fail-closed. Persist returned state before action.
     """
     times=[t for t in previous.get('transport_restarts',[]) if isinstance(t,(int,float)) and now-t<3600]
+    # Only a verified, continuously failed cold boot may shorten the gap.
+    # Preserve the hourly ceiling across service restarts and host reboots.
+    startup=previous.get('startup') or {}
+    fast=cold_retry and startup.get('seen_ok') is False and bool(startup.get('boot'))
+    gap=35 if fast else 180
     reason=None
     if not eligible:reason='ineligible'
     elif age is None or age<0:reason='unknown_start_time'
     elif age<(25 if cold_retry else 180):reason='starting'
-    elif len(times)>=4 or (times and now-max(times)<180):reason='restart_budget'
+    elif len(times)>=4 or (times and now-max(times)<gap):reason='restart_budget'
     restart=reason is None
     if restart:times.append(now)
     return {'transport_restarts':times,'recovery_wait':reason},restart

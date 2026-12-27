@@ -12,6 +12,16 @@ import secrets
 import uuid
 
 
+def assignable(key, template):
+    """Only client templates, never relay offers or server credentials."""
+    if template.get('cascade'):
+        return True
+    return bool((key=='pilot-client' or re.fullmatch(r'direct-[a-z0-9-]+-client',key))
+                and template.get('uuid') and template.get('address')
+                and not template.get('managed_route') and not template.get('experimental')
+                and template.get('transport','raw') in ('raw','xhttp','xhttp-reality','ws','grpc'))
+
+
 def validate(document):
     if set(document) != {'version', 'users'} or document['version'] != 1:
         raise ValueError('Unsupported registry schema')
@@ -74,7 +84,7 @@ def reissue(document, user_id, catalog, *, owner):
     if used & templates:
         raise ValueError('Обнаружено совпадение с ключом шаблона')
     for profile in user['assignments']:
-        if profile not in catalog or not catalog[profile].get('cascade'):
+        if profile not in catalog or not assignable(profile,catalog[profile]):
             raise ValueError('Профиль не поддерживает управляемую замену ключей')
         value = str(uuid.uuid4())
         if value in used or value in templates:

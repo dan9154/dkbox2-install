@@ -165,7 +165,7 @@ def dependent_profiles(catalog, identity):
     return sorted(found)
 
 
-def prune_core(config, identity, revoked_ids=(), extra_outbounds=()):
+def prune_core(config, identity, revoked_ids=(), extra_outbounds=(), retired_groups=()):
     """Remove a dependency closure; refuse surviving routes into that closure.
 
     In particular, never turn a removed user's rule into an unrestricted rule,
@@ -176,6 +176,16 @@ def prune_core(config, identity, revoked_ids=(), extra_outbounds=()):
     hosts = {identity[k].lower() for k in ('address', 'site', 'dns_host') if identity.get(k)}
     removed = set(extra_outbounds)
     outs = result.get('outbounds', [])
+    # These groups are derived from exact removed catalog keys. An orphaned
+    # primary would otherwise be selected as its own fallback after retirement.
+    groups = {b['tag'] for b in result.get('routing',{}).get('balancers',[])
+              if b.get('tag') in retired_groups}
+    returns = {group+'-return' for group in groups}
+    for group in groups:
+        import warp_region_pool
+        owned = {group+suffix for suffix in ('-primary','-fallback','-closed')}
+        owned.update(o['tag'] for o in warp_region_pool.attached(result,group).values())
+        removed.update(o['tag'] for o in outs if o.get('tag') in owned)
     for out in outs:
         settings = out.get('settings', {})
         endpoints = [s.get('address') for key in ('vnext', 'servers') for s in settings.get(key, [])]
@@ -202,17 +212,23 @@ def prune_core(config, identity, revoked_ids=(), extra_outbounds=()):
         raise ValueError('Общий email сохраняемого и удаляемого доступа')
     rules = []
     for rule in result.get('routing', {}).get('rules', []):
+        if rule.get('ruleTag') in returns and (
+                rule.get('inboundTag')==[rule['ruleTag']] and not rule.get('user')):
+            continue
         if 'user' in rule:
             rule['user'] = [email for email in rule['user'] if email not in emails]
             if not rule['user']: continue
         if rule.get('outboundTag') in removed:
             raise ValueError('Сохраняемое правило ссылается на удаляемый выход')
+        if rule.get('balancerTag') in groups:
+            raise ValueError('Сохраняемое правило использует резерв удаляемого профиля')
         rules.append(rule)
     # Keep only previously selected exits: retirement must never broaden an
     # AUTO group or turn it into DIRECT. Xray selectors are prefixes, so an
     # exact retained tag which also matches an unrelated tag is ambiguous.
     balancers=[]
     for balancer in result.get('routing', {}).get('balancers', []):
+        if balancer.get('tag') in groups:continue
         selectors=balancer.get('selector', [])
         affected=balancer.get('fallbackTag') in removed or any(
             tag.startswith(prefix) for tag in removed for prefix in selectors)

@@ -61,7 +61,7 @@ LABELS={'prepared':'Подготовлено','applying':'Применяется
         'rolling_back':'Восстановление','recovery_needed':'Нужно восстановление', 'cancelled':'Отменено'}
 
 
-def view(ui):
+def view(ui, package=None):
     while True:
         ui.title('⬆ Обновление всего DKBOX · эта нода',section='runtime_update')
         status=command('status')
@@ -81,7 +81,7 @@ def view(ui):
                 if ui.prompt('Введите СОХРАНИТЬ: ').strip().upper()=='СОХРАНИТЬ':
                     result=check(enrol=True);ui.print('Зарегистрировано файлов: '+str(result['owned_files'])+'; отличий: '+str(len(result['local_changes'])))
             elif choice=='1':
-                result=check()
+                result=command('prepare','--package',str(package)) if package else check()
                 ui.print('Установлена опубликованная версия '+result['version'] if result.get('current') else
                          'Подготовлено '+result['version']+'; изменяемых файлов: '+str(len(result['changes'])))
             elif choice in ('2','3','4'):
@@ -104,6 +104,12 @@ def view(ui):
                     if len(state['changes'])>12:ui.print('Полный список: /var/lib/dkbox2/runtime-updates/'+identifier+'/state.json')
                     if Path('/var/lib/dkbox-warp-tests/warp-egress.json').is_file():
                         ui.print('При активном старом WARP обновление перенесёт его на AUTO. Возможен краткий обрыв WARP. При ошибке — откат.')
+                    if Path('/etc/systemd/system/dkbox2-warp-links.service').exists():
+                        if any(r['path'] in ('/opt/dkbox2/scripts/warp_link_bridge.py',
+                                             '/etc/systemd/system/dkbox2-warp-links.service') for r in state['changes']):
+                            ui.print('Меняется мост WARP. Его перезапуск прервёт соединения через мост.')
+                        else:
+                            ui.print('У работающего моста WARP проверим файлы и сохраним процесс без перезапуска.')
                     ui.print('Будут перезапущены затронутые службы DKBOX. Резервная копия создаётся до изменения.\nЗа 10 минут проверьте подписку, VPN, DNS и услуги. Без подтверждения — автоматический откат, в том числе после перезагрузки.')
                     if ui.prompt('Введите ПРИМЕНИТЬ для продолжения: ').strip().upper()!='ПРИМЕНИТЬ':continue
                     result=command('apply','--id',identifier)

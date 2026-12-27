@@ -3,6 +3,10 @@ Description=DKBOX read verified Xray counters
 ConditionPathExists=/var/lib/dkbox2-ingress-observation/approved.json
 ConditionPathExists=/var/lib/dkbox2-ingress-observation/ingress_recorder.py
 After=dkbox-xray.service
+# A checked change and rollback require four samples. Leave room for
+# adjacent operations, a timer tick and retries, but keep a finite limit.
+StartLimitIntervalSec=10s
+StartLimitBurst=16
 
 [Service]
 Type=oneshot

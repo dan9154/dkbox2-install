@@ -81,6 +81,9 @@ def local_participant(c,sender):
 
 
 def dispatch(c,sender,request):
+    from node_retirement_target import MARKER
+    if os.path.lexists(MARKER) and request.get('method')!='user_rekey_policy':
+        raise ValueError('The retired node only accepts subscription key updates')
     if set(request)!={'method','args','kwargs'} or request['method'] not in METHODS:raise ValueError('Unknown handover request')
     method=request['method'];args=request['args'];kwargs=request['kwargs']
     if not isinstance(args,list) or not isinstance(kwargs,dict):raise ValueError('Invalid arguments')

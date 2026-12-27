@@ -12,8 +12,16 @@ from cluster_menu import settings, local
 
 
 def main(purpose,sender):
+    from node_retirement_target import MARKER
     if os.geteuid()!=0 or purpose not in ('replica','console','handover') or not re.fullmatch('[a-z][a-z0-9-]{0,20}',sender):raise ValueError('Denied')
     original=os.environ.get('SSH_ORIGINAL_COMMAND')
+    if os.path.lexists(MARKER):
+        import cluster_rejoin
+        c=settings()
+        if purpose=='handover' and original==cluster_rejoin.COMMAND:
+            cluster_rejoin.serve(c,sender)
+            return 0
+        if not cluster_rejoin.permitted(c,sender,purpose,original):raise ValueError('Node retired')
     if purpose=='handover' and original=='handover-ip-seats':
         from ingress_seats import serve
         serve(sender)

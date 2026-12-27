@@ -53,6 +53,12 @@ def units():
     return sorted(names)
 
 
+def stop_order(names):
+    # IP seats releases account rules through the still running Xray API in
+    # ExecStopPost. Keep the archived unit inventory stable for older journals.
+    return sorted(names,key=lambda unit:unit=='dkbox-xray.service')
+
+
 def prepare():
     node=secondary();BASE.mkdir(parents=True,exist_ok=True,mode=0o700)
     if MARKER.exists():raise ValueError('Нода уже выводится; продолжите сохранённую операцию')
@@ -99,7 +105,7 @@ def fence(operation):
             path.parent.mkdir(parents=True,exist_ok=True,mode=0o755)
             tx.atomic(path,content);path.chmod(0o644)
         tx.atomic(MARKER,operation.encode());tx.run(['systemctl','daemon-reload'])
-        for unit in state['units']:tx.run(['systemctl','stop',unit])
+        for unit in stop_order(state['units']):tx.run(['systemctl','stop',unit])
         state['state']='fenced';save(operation,state);verify(operation)
     except BaseException:
         restore(operation);raise
@@ -124,7 +130,8 @@ def restore(operation):
         if MARKER.read_text()!=operation:raise ValueError('Другая операция вывода')
         MARKER.unlink()
     tx.run(['systemctl','daemon-reload'])
-    for unit in state['active']:tx.run(['systemctl','start',unit])
+    for unit in sorted(state['active'],key=lambda name:name!='dkbox-xray.service'):
+        tx.run(['systemctl','start',unit])
     state['state']='restored';save(operation,state);return state
 
 
@@ -132,6 +139,11 @@ def control(request):
     op=request.get('operation')
     if op=='prepare' and set(request)=={'operation'}:return prepare()
     if op=='chunk' and set(request)=={'operation','id','offset'}:return chunk(request['id'],request['offset'])
+    if op=='hold' and set(request)=={'operation','id','pair'} and request['pair'] is True:
+        from cluster_membership import held
+        state=control({'operation':'hold','id':request['id']})
+        state['pair']=held(state['node'])
+        return state
     if set(request)!={'operation','id'}:raise ValueError('Invalid retirement request')
     identifier=request['id'];folder(identifier)
     if op=='fence':return fence(identifier)

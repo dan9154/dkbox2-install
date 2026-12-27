@@ -39,7 +39,9 @@ PACKET_LIMIT=256*1024
 def members(c):
     if ROSTER.is_symlink() or ROSTER.stat().st_mode&0o077:raise ValueError('Unsafe roster')
     roster=json.loads(ROSTER.read_bytes())
-    return sorted(probe(c)[0]['members']) if roster=='cluster' else roster
+    if roster!='cluster':return roster
+    from cluster_rejoin import entries
+    return sorted(entries(c,probe(c)[0]))
 
 
 def setup(c,nodes):

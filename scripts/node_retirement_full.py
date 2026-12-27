@@ -14,6 +14,7 @@ import time
 import uuid
 import native_transaction as tx
 import node_retirement as retirement
+import cluster_membership as membership
 import node_retirement_batch as batch
 import node_retirement_dns as dns
 
@@ -63,25 +64,28 @@ def download(node, receipt, directory):
     return {'path':str(destination),'sha256':digest.hexdigest(),'bytes':size,'verified':True}
 
 
-def prepare(node,client):
+def prepare(node,client,*,manual_dns=False):
     if any(s['state'] not in ('complete','rolled_back','preparation_failed','cancelled') for s in history()):
         raise ValueError('Сначала завершите предыдущий полный вывод')
     # This verifies the primary role and caches a checked target identity.
     retirement.plan(node,retiring=True)
+    pair=membership.plan(node)
+    if not pair:batch.replica_config(node)
     from orbit_authority import retirement_check
     handoff=retirement_check(node)
     identity=json.loads((retirement.ARCHIVE/'identities'/(node+'.json')).read_text())['identity']
     operation=uuid.uuid4().hex;folder(operation).mkdir(parents=True,mode=0o700)
-    state={'id':operation,'node':node,'state':'preparing','orbit_handoff':handoff,'identity':identity,'created':time.time()};save(state)
+    state={'id':operation,'node':node,'state':'preparing','orbit_handoff':handoff,'identity':identity,'created':time.time(),'pair':pair};save(state)
     try:
         receipt=target(node,{'operation':'prepare'})
         if receipt['node']!=node:raise ValueError('Идентичность архива не совпала')
         state['target']=receipt;save(state)
         state['archive']=download(node,receipt,folder(operation));save(state)
-        if not receipt['zones']:raise ValueError('Не указан проверяемый список собственных DNS-зон')
+        if not manual_dns and not receipt['zones']:raise ValueError('Не указан проверяемый список собственных DNS-зон')
         from orbit_manual import membership_note
         state['subscription_dns_note']=membership_note(node,leaving=True)
-        state['dns']=dns.inventory(client,identity,receipt['zones']);save(state)
+        state['manual_dns']=manual_dns
+        state['dns']=[] if manual_dns else dns.inventory(client,identity,receipt['zones']);save(state)
         state['batch']=batch.prepare(node,service_retirement=True)['id']
         state['state']='prepared';save(state)
     except BaseException:
@@ -97,6 +101,9 @@ def rollback(operation,client):
     try:
         if state.get('dns'):dns.rollback(client,state['dns'],lambda rows:save(state))
     except Exception:errors.append('DNS')
+    if state.get('pair'):
+        try:membership.rollback(state)
+        except Exception:errors.append('состав кластера и лимиты')
     try:
         if state.get('batch') and batch.read(state['batch'])['state']!='prepared':batch.rollback(state['batch'])
     except Exception:errors.append('конфигурации сохраняемых нод')
@@ -112,6 +119,12 @@ def rollback(operation,client):
 def apply(operation,client):
     state=read(operation)
     if state['state']!='prepared':raise ValueError('Нужен подготовленный план')
+    if state.get('pair'):
+        if membership.plan(state['node'])!=state['pair']:raise ValueError('Повторите предпросмотр состава группы')
+        import cluster_menu as cluster
+        if cluster.sync(cluster.settings())!=[(state['node'],True)]:
+            raise ValueError('Уходящая нода не подтвердила подписки')
+    else:batch.replica_config(state['node'])
     with Path(state['archive']['path']).open('rb') as f:
         if hashlib.file_digest(f,'sha256').hexdigest()!=state['archive']['sha256']:raise ValueError('Архив на главной ноде повреждён')
     state['state']='applying';save(state)
@@ -119,17 +132,30 @@ def apply(operation,client):
         target(state['node'],{'operation':'fence','id':state['target']['id']})
         proof=target(state['node'],{'operation':'verify','id':state['target']['id']})
         if proof.get('stopped') is not True or proof.get('node')!=state['node']:raise ValueError('Сервисные доступы ещё работают')
-        batch.apply(state['batch'],services_stopped=True)
+        if state.get('pair'):
+            receipt=target(state['node'],{'operation':'hold','id':state['target']['id'],'pair':True})
+            state['held']={k:receipt[k] for k in ('node','id','state','pair')}
+            save(state)
+            batch.apply(state['batch'],services_stopped=True,pair=state)
+            membership.stage(state,state['held'])
+        else:
+            batch.apply(state['batch'],services_stopped=True)
         batch.verify(state['batch'])
-        dns.apply(client,state['dns'],lambda rows:save(state))
+        if state.get('manual_dns'):
+            if state['dns']:raise ValueError('План ручного DNS содержит удаление записей')
+        else:dns.apply(client,state['dns'],lambda rows:save(state))
         # Refresh after DNS changes. The node's original addresses must no
         # longer be needed by any survivor or client subscription.
         batch.verify(state['batch'])
         report=retirement.plan(state['node'],retiring=True)
         if report['blocked']:raise ValueError('Перед завершением найдены зависимости')
-        for node,plan in batch.read(state['batch'])['plans'].items():
-            batch.call(node,{'operation':'hold','id':plan['operation']})
-        target(state['node'],{'operation':'hold','id':state['target']['id']})
+        if state.get('pair'):
+            membership.prepare_snapshot(state)
+            membership.hold_cleanup(state,batch.read(state['batch']))
+        else:
+            for node,plan in batch.read(state['batch'])['plans'].items():
+                batch.call(node,{'operation':'hold','id':plan['operation']})
+            target(state['node'],{'operation':'hold','id':state['target']['id']})
         state['state']='committing';save(state)
     except BaseException:
         rollback(operation,client);raise
@@ -141,10 +167,13 @@ def finish(operation):
     if state['state']=='complete':return state
     if state['state']!='committing':raise ValueError('Нет решения о завершении')
     # Never reapply, recreate a user, or repeat a destructive DELETE on resume.
-    if batch.read(state['batch'])['state']!='accepted':batch.accept(state['batch'])
+    if not state.get('pair') and batch.read(state['batch'])['state']!='accepted':batch.accept(state['batch'])
     if not state.get('target_accepted'):
         target(state['node'],{'operation':'accept','id':state['target']['id']})
         state['target_accepted']=True;save(state)
+    if state.get('pair'):
+        membership.commit(state)
+        if batch.read(state['batch'])['state']!='accepted':batch.accept(state['batch'])
     if state['node'] in retirement.aliases(retirement.peer.SSH_CONFIG.read_bytes()):
         report=retirement.plan(state['node'],retiring=True)
         if report['blocked']:raise ValueError('Завершение остановлено новыми зависимостями')
@@ -154,6 +183,11 @@ def finish(operation):
         activate_handoff(state['orbit_handoff'])
     state['state']='complete';state['completed']=time.time();save(state)
     return state
+
+
+def client_for(state):
+    if state.get('manual_dns') and not state.get('dns'):return None
+    return configured_client()
 
 
 def configured_client():
@@ -174,10 +208,17 @@ def install_recovery():
 
 def recover():
     results=[]
+    try:
+        import cluster_rejoin
+        cluster_rejoin.recover()
+    except Exception:
+        results.append({'id':'replica-return','recovered':False})
     for state in history():
         try:
-            if state['state']=='committing':finish(state['id'])
-            elif state['state'] in ('applying','needs_recovery'):rollback(state['id'],configured_client())
+            if state['state']=='committing':
+                with membership.transition():finish(state['id'])
+            elif state['state'] in ('applying','needs_recovery'):
+                with membership.transition():rollback(state['id'],client_for(state))
             else:continue
             results.append({'id':state['id'],'recovered':True})
         except Exception:
@@ -206,9 +247,12 @@ def menu(ui,node=None):
             selected=ui.select_items('Незавершённый полный вывод',[{'id':s['id'],'label':s['node'].upper()+' · '+labels.get(s['state'],'требует проверки')} for s in unfinished])
             if not selected:return
             state=read(selected)
-            if state['state']=='committing':finish(selected);ui.print('✅ Вывод завершён.');return
+            if state['state']=='committing':
+                with membership.transition():finish(selected)
+                ui.print('✅ Вывод завершён.');return
             if state['state'] in ('applying','needs_recovery'):
-                rollback(selected,configured_client());ui.print('✅ Выполнено восстановление.');return
+                with membership.transition():rollback(selected,client_for(state))
+                ui.print('✅ Выполнено восстановление.');return
             if state['state']=='preparing':
                 state['state']='preparation_failed';save(state)
                 ui.print('Подготовка была прервана до изменений. Повторите создание плана.');return
@@ -222,15 +266,25 @@ def menu(ui,node=None):
             from orbit_manual import membership_note
             note=membership_note(selected,leaving=True)
             if note:ui.print(note)
-            if not TOKEN.exists():
+            mode=ui.select_items('Кто уберёт адреса уходящей ноды из внешней DNS-зоны?',[
+                {'id':'provider','label':'☁ DKBOX проверит и удалит записи через Cloudflare'},
+                {'id':'manual','label':'👤 Управляю DNS отдельно · не менять внешнюю зону'}])
+            if mode not in ('manual','provider'):return
+            if mode=='manual':
+                ui.print('Внешние записи и делегирование DNS не проверяются и не меняются. До отключения убедитесь, что адреса подписки и сайтов не ведут на эту ноду.')
+                if not ui.confirm_operation('Внешний DNS проверен отдельно'):return
+            if mode=='provider' and not TOKEN.exists():
                 ui.print('Для очистки и восстановления записей сервисов выводимой ноды нужен Cloudflare Zone Read/DNS Write. Токен хранится только на главной ноде, root:0600.')
                 token=getpass.getpass('Cloudflare API token (пусто — назад): ').strip()
                 if not token:return
                 from cloudflare_dns import Client
                 Client(token);TOKEN.parent.mkdir(parents=True,exist_ok=True,mode=0o700);tx.atomic(TOKEN,token.encode());TOKEN.chmod(0o600)
             ui.print('Создаю архив, переношу его на главную ноду и проверяю все данные. Рабочие службы пока не меняются.')
-            state=prepare(selected,configured_client())
+            state=prepare(selected,None,manual_dns=True) if mode=='manual' else prepare(selected,configured_client())
         plans=batch.read(state['batch'])['plans']
+        if state.get('manual_dns'):ui.print('⚠ Внешние записи DNS остаются под вашим управлением.')
+        if state.get('pair'):
+            ui.print('После вывода останется одна нода. Она сама выдаёт подписки и учитывает устройства и IP. Занятые места сохранятся. Резервной копии на второй ноде больше не будет.')
         ui.print('Архив проверен: '+str(state['archive']['bytes'])+' байт. DNS-записей удалить: '+str(len(state['dns'])))
         ui.print('На уходящей ноде будут остановлены: '+', '.join(state['target']['units']))
         for peer,plan in plans.items():
@@ -238,8 +292,10 @@ def menu(ui,node=None):
             ui.print('Перезапуски: '+(', '.join(plan['services']) or 'нет'))
         ui.print('Доступы Lampac/TS/Telegram на этой ноде будут прекращены. Люди, их ссылки и доступы других нод сохраняются. SSH и архивы не удаляются.')
         if not ui.confirm_operation('Полностью вывести '+state['node'].upper()+'; возможны переподключения VPN'):return
-        install_recovery();apply(state['id'],configured_client())
-        ui.print('✅ Нода выведена. Архив сохранён, сервисы остановлены, записи сервисов по плану очищены, подписки проверены.')
+        install_recovery()
+        with membership.transition():apply(state['id'],client_for(state))
+        ui.print('✅ Нода выведена. Архив сохранён, сервисы остановлены, подписки проверены.')
+        if state.get('manual_dns'):ui.print('Внешние записи DNS не менялись.')
         if state.get('subscription_dns_note'):
             ui.print(state['subscription_dns_note'].replace('Сейчас записи не удаляйте.', 'Проверьте оставшиеся ноды перед изменением записей.'))
 

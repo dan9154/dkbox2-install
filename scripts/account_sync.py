@@ -163,9 +163,17 @@ def export(c, state, remote=False):
 
 def serve(c, sender, status):
     if (status['frozen'] or sender not in status['state']['members'] or sender==c['node']
-            or sys.stdin.isatty() or sys.stdout.isatty() or sys.stdin.buffer.read(1)):
+            or sys.stdin.isatty() or sys.stdout.isatty()):
         raise ValueError('Denied')
-    body = json.dumps(export(c,status['state'],remote=True), separators=(',',':')).encode()
+    request = sys.stdin.buffer.read(9)
+    if request == b'meter-v1':
+        from meter_enrollment import report
+        response = report(c, status['state'])
+    elif not request:
+        response = export(c,status['state'],remote=True)
+    else:
+        raise ValueError('Denied')
+    body = json.dumps(response, separators=(',',':')).encode()
     if len(body)>MAX_BYTES:
         raise ValueError('Oversize')
     sys.stdout.buffer.write(body)
@@ -239,10 +247,22 @@ def sync():
                 device_receipts.merge(db,policy(),state,deliveries)
         except (ImportError,OSError,sqlite3.Error,ValueError,TypeError,KeyError):
             result[c['node']]['deliveries']='incomplete'
+    if not any('error' in row for row in result.values()):
+        try:
+            import meter_enrollment
+            status = meter_enrollment.enroll(c, state)
+            if status:
+                result[c['node']]['enrollment'] = status
+        except Exception as exc:
+            # A pending enrollment must never interrupt registration or history.
+            result[c['node']]['enrollment'] = 'deferred:' + type(exc).__name__
     print(json.dumps(result))
     return int(any('error' in row for row in result.values()))
 
 
 if __name__ == '__main__':
     os.umask(0o077)
-    raise SystemExit(sync())
+    from cluster_membership import transition
+    with transition(periodic=True) as ready:
+        if ready:raise SystemExit(sync())
+        print(json.dumps({'reason':'membership-change','retry':'next-timer'}))

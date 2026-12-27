@@ -104,6 +104,15 @@ def regional_groups(config,rows,root=Path('/var/lib/dkbox2/relay-exit')):
   if custom:
    row.update(region='local',country=custom[1])
    continue
+  # Legacy entry-first templates have readable or hashed names. Only
+  # AUTO, the exact owner and a video-only binding may borrow search slots.
+  legacy=re.fullmatch(r'managed-chain-(warp-(?:[a-z0-9]+(?:-[a-z0-9]+)+|[a-f0-9]{20}|[a-f0-9]{26})-t[13])-hop-1',row['fallback'])
+  if (legacy and row.get('port')==19680 and not row.get('region')
+      and row['tag']==warp_reserve.marker('cascade-managed-'+legacy[1]+'-client')
+      and video_group_only(config['routing'],row['tag'])):
+   row.update(region='entry',country='RU',entry_search=True,template_spare=True)
+   v6=entry_ipv6(config)
+   if v6:row.setdefault('extras',{})[19660]=v6
   match=re.fullmatch(r'managed-chain-(warp-[a-f0-9]{20}-t8)-hop-1',row['fallback'])
   if match and row['tag']==warp_reserve.marker('cascade-managed-'+match[1]+'-client'):
    row['region']='remote'

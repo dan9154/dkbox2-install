@@ -36,7 +36,7 @@ def prepare_fresh_ru(config):
     row.update(domain=list(YOUTUBE),balancerTag=VIDEO_GROUP)
 
 
-def _video_rules(result, rows, russian, standalone):
+def _video_rules(result, rows, russian, standalone, *, terminal_pool=True):
     # Project only recognized video. A generic selector for one cascade must
     # keep its user scope, and must precede the node-wide RU direct default.
     scoped, defaults = [], []
@@ -45,6 +45,24 @@ def _video_rules(result, rows, russian, standalone):
              any(s.get('address')=='127.0.0.1' and s.get('port') in (19640,19660,19680)
                  for s in o.get('settings',{}).get('servers',[]))}
     managed = local and not standalone and 'RoutingService' in result.get('api',{}).get('services',[])
+    # A terminal AUTO stage can use the monitored local WARP pool for
+    # YouTube only. Match both sides of the generated relay binding. Never
+    # replace an intermediate hop, a pinned family or the general rule.
+    auto=dict(tag='dkbox-warp-slot-auto',protocol='socks',
+              settings=dict(servers=[dict(address='127.0.0.1',port=19680)]))
+    terminal=set()
+    if terminal_pool and managed and not russian and auto in outs:
+        for route in rows:
+            match=re.fullmatch(r'dkbox-warp-stage-([0-9a-f]{32})-next',route.get('ruleTag',''))
+            if match and route==dict(type='field',ruleTag=match[0],user=['relay-'+match[1]+'@dkbox'],
+                                     network='tcp,udp',outboundTag='direct'):
+                terminal.add(match[1])
+    def terminal_auto(row):
+        match=re.fullmatch(r'dkbox-warp-stage-([0-9a-f]{32})-warp',row.get('ruleTag',''))
+        if not match or match[1] not in terminal:return False
+        expected=dict(type='field',ruleTag=match[0],user=['relay-'+match[1]+'@dkbox'],
+                      network='tcp,udp',outboundTag=auto['tag'])
+        return row==expected or row==dict(expected,domain=list(YOUTUBE))
     def warp(rule):
         rule.pop('outboundTag',None)
         if managed:
@@ -79,7 +97,7 @@ def _video_rules(result, rows, russian, standalone):
         if default:
             # One node-wide decision is synthesized after every scoped rule.
             continue
-        if russian and (out=='direct' or (out in local and managed)):
+        if (russian and (out=='direct' or (out in local and managed))) or (terminal and terminal_auto(row)):
             warp(projected)
         scoped.append(projected)
     if managed or russian:
@@ -236,7 +254,7 @@ def _video6(result,users):
     return result
 
 
-def compile_routes(source):
+def compile_routes(source, *, terminal_pool=True):
     result = copy.deepcopy(source)
     routing = result['routing']
     rules = routing['rules']
@@ -258,7 +276,7 @@ def compile_routes(source):
             or not any('geoip:private' in r.get('ip', []) and r.get('outboundTag') == 'block'
                        for r in rules[:pos])):
         raise ValueError('Не найдены исключение DNS или защита локальных сетей')
-    return _video6(_finish(result,pos),users)
+    return _video6(_finish(result,pos,terminal_pool=terminal_pool),users)
 
 
 def compile_auxiliary(source, own_zones):
@@ -295,11 +313,11 @@ def compile_auxiliary(source, own_zones):
     return _finish(result,private+5,standalone=True)
 
 
-def _finish(result,pos,standalone=False):
+def _finish(result,pos,standalone=False,*,terminal_pool=True):
     routing=result['routing']
     rules=routing['rules']
     russian=rules[pos].get('outboundTag')=='direct'
-    priority=_video_rules(result,rules[pos+1:],russian,standalone)
+    priority=_video_rules(result,rules[pos+1:],russian,standalone,terminal_pool=terminal_pool)
     # Keep private networks, own names and system denies intact. Route
     # recognized YouTube before both the domestic site list and GeoIP.
     before=pos

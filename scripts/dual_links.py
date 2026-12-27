@@ -107,7 +107,7 @@ def share_warp_checks(config):
             subjects.remove(tag)
 
 
-def compile_links(source, inventory=None):
+def compile_links(source, inventory=None, *, share_probes=True):
     config = copy.deepcopy(source)
     routing = config['routing']
     outs = config['outbounds']
@@ -169,8 +169,28 @@ def compile_links(source, inventory=None):
         obs['subjectSelector'].append(primary)
         count('prefer'+str(ip.version))
     tune_observer(config)
-    share_warp_checks(config)
+    if share_probes:
+        share_warp_checks(config)
     return config,counts
+
+
+def unshared_probes(current, routed):
+    """Reconstruct only the observer and selectors, then require an exact replay."""
+    pre = compile_links(routed, share_probes=False)[0]
+    before = copy.deepcopy(current)
+    groups = {g['tag']: g for g in pre['routing'].get('balancers', [])}
+    if 'observatory' not in pre or 'observatory' not in before:
+        raise ValueError('Missing probe inventory')
+    before['observatory'] = pre['observatory']
+    for group in before['routing'].get('balancers', []):
+        name = group['tag']
+        if name in groups and name.startswith('dkbox-warp-profile-') and name.endswith('-reserve'):
+            group['selector'] = groups[name]['selector']
+    replay = copy.deepcopy(before)
+    share_warp_checks(replay)
+    if before == current or replay != current:
+        raise ValueError('Cannot reproduce shared WARP probes')
+    return before
 
 
 def render(src,dst):

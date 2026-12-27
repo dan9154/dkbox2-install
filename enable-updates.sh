@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
-RELEASE_VERSION='0.1.4-rc.40'
+RELEASE_VERSION='0.1.4-rc.65'
 REPOSITORY='dan9154/dkbox2-install'
 VERIFIER_SHA256='ee14be396e7691abe0fb4430cc00f78a220efc8482f6ba55778308655e996938'
 VERIFY_ONLY=0
+UPDATE=0
 case "${1:-}" in
   --verify-only) VERIFY_ONLY=1 ;;
+  --update) UPDATE=1 ;;
   --help|-h)
+    printf 'Для уже подключённой ноды --update откроет меню из проверенного выпуска. Применение только после подтверждения.\n'
     printf 'Подключение обновлений к существующему native DKBOX без переустановки.\n'
     printf 'Конфигурации и доступы не заменяются; пакет обновляется отдельно через dkbox2-update.\n'
     exit 0 ;;
@@ -60,6 +63,19 @@ print('Подпись и состав проверены: '+str(result['files'])
 PY
 if [[ "$VERIFY_ONLY" == 1 ]]; then
   printf 'Проверка завершена. Установка и службы не изменялись.\n'
+  exit 0
+fi
+if [[ "$UPDATE" == 1 ]]; then
+  cmp -s /etc/dkbox2-update/release.pub "$temp_dir/release.pub" || {
+    printf 'Не совпадает ключ обновлений ноды.\n' >&2; exit 1;
+  }
+  python3 -I - "$temp_dir/release.json" <<'PY'
+import json,sys
+with open('/var/lib/dkbox2/runtime-updates/installed.json') as f: installed=json.load(f)
+with open(sys.argv[1]) as f: candidate=json.load(f)
+if candidate['sequence'] < installed['sequence']: raise SystemExit('Понижение версии запрещено')
+PY
+  python3 -EBs "$temp_dir/tree/scripts/runtime_update_entry.py" --verified-package "$temp_dir"
   exit 0
 fi
 python3 "$temp_dir/tree/scripts/runtime_update_onboard.py" --package "$temp_dir" --trusted-key "$temp_dir/release.pub" --repository "$REPOSITORY"

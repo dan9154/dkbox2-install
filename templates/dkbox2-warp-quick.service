@@ -1,7 +1,8 @@
 [Unit]
 Description=DKBOX active YouTube cascade transport checks
 After=dkbox-xray.service
-ConditionPathExistsGlob=/etc/dkbox-xray/cascade-managed-warp-*-t8-client.json
+ConditionPathExistsGlob=|/etc/dkbox-xray/cascade-managed-warp-*-t8-client.json
+ConditionPathExists=|/var/lib/dkbox2/region-entry.json
 
 [Service]
 Type=simple

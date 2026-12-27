@@ -5,7 +5,7 @@ can block election until recovery. Losing connectivity never expires a hold.
 Only peer identities authenticated by the existing handover channel are used.
 """
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, closing
+from contextlib import contextmanager, closing, ExitStack
 from pathlib import Path
 import json
 import os
@@ -475,7 +475,9 @@ def inventory(c,p,s):
 
 
 def selected_entries(c,state,addresses):
-    if not enabled(c):return state['members']
+    if not enabled(c):
+        from cluster_rejoin import entries
+        return entries(c,state)
     with tx(c) as (_,s,log,frozen,_bundle):
         if frozen or s!=state:raise ValueError('Управление изменилось')
         entries=log.get('entries')
@@ -485,14 +487,29 @@ def selected_entries(c,state,addresses):
         return [n for n in state['members'] if entries[n] in addresses]
 
 
+class PollChanged(ValueError):
+    """No election work has started and the stale transaction must roll back."""
+
+
+def poll_snapshot(c,p):
+    # A replica may advance between the participant read and the SQLite
+    # snapshot. Retry only these initial reads, never a recovery or vote.
+    for attempt in range(2):
+        s=p.go('status')['state']
+        try:
+            with tx(c) as (_,current,log,frozen,_bundle):
+                if current!=s:raise PollChanged('Changed during poll')
+                return s,log,frozen
+        except PollChanged:
+            if attempt:raise
+
+
 def step(c,p,boot,now):
     """Run under the local exclusive write lock, with independently sampled voters."""
     node=c['node']
-    s=p.go('status')['state']
-    with tx(c) as (_,current,log,frozen,_bundle):
-        if current!=s:raise ValueError('Changed during poll')
-        pending=log.get('installing')
-        done=log.get('committed')
+    s,log,frozen=poll_snapshot(c,p)
+    pending=log.get('installing')
+    done=log.get('committed')
     marker=Path(c['database']).parent/'native-handover.pending'
     if pending:
         finish(c,pending,p)
@@ -624,10 +641,16 @@ def healthy_round(c):
 
 def tick(c):
     from cluster_transfer_rpc import local_participant
-    from cluster_fence import access
+    from cluster_fence import access,WriterBusy
     if not enabled(c):raise ValueError('Not enrolled')
     if healthy_round(c):return 'observing'
-    with access(exclusive=True):
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(access(exclusive=True))
+        except WriterBusy:
+            # A local publication may still hold durable reservations.
+            # Let the timer retry without ever treating this as a heartbeat.
+            return 'deferred-writer-busy'
         return step(c,local_participant(c,c['node']),Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
                     time.clock_gettime(time.CLOCK_BOOTTIME))
 

@@ -9,6 +9,7 @@ LABELS={'waiting-packages':'Ждём завершения обновлений U
  'waiting-services':'Ждём запуска служб', 'stable-services':'Проверяем Lampac и HTTPS',
  'packages-index':'Обновление индекса пакетов', 'packages':'Установка системных пакетов',
  'poster-retry':'Повтор загрузки постера Lampac', 'warp-retry':'Повтор проверки WARP без новой регистрации',
+ 'youtube-retry':'YouTube API вернул 403 · через минуту повторим проверку WARP',
  'auto-retry':'Повтор проверки выхода WARP AUTO',
  'lampac':'Lampac и .NET', 'cover':'Настройка Lampac', 'tls':'Получение HTTPS-сертификата',
  'xray':'Подготовка Xray', 'geodata':'Загрузка и проверка списков', 'policy':'Маршрутизация и подписка',
@@ -19,7 +20,7 @@ def fresh_retry(kind,attempt,delay):
     """Wait inside a live stage only. Never replay a command or extend its deadline."""
     import install_safety
     script={'poster-retry':'configure-lampac-posters.py','warp-retry':'install-warp-native.py',
-            'auto-retry':'install-warp-native.py'}[kind]
+            'youtube-retry':'install-warp-native.py','auto-retry':'install-warp-native.py'}[kind]
     def allowed(wait):
         state=install_safety.active()
         return bool(state and state['deadline']>time.time()+wait+30 and

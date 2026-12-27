@@ -19,6 +19,7 @@ ARCHIVE = Path('/var/lib/dkbox2/node-retirement')
 PATTERNS = (
     'etc/dkbox-xray/*.json', 'etc/dkbox2/*.json',
     'etc/dkbox2-*/*.json', 'var/lib/dkbox2/users/*.json',
+    'var/lib/dkbox2/users/catalog/*client.json',
     'var/lib/dkbox2/chain-management/*/state.json',
     'var/lib/dkbox2/relay-management/*/state.json',
     'var/lib/dkbox2/warp*/*.json', 'var/lib/dkbox-warp*/*.json',
@@ -36,8 +37,11 @@ def validate_identity(value):
     peer.identifier(value['node'])
     import ipaddress
     ipaddress.IPv4Address(value['ipv4'])
-    if set(value) - {'node', 'ipv4', 'site', 'address', 'dns_host', 'role', 'primary', 'backend', 'ipv6'}:
+    if set(value) - {'node', 'ipv4', 'site', 'address', 'dns_host', 'role', 'primary', 'backend', 'ipv6', 'country_code'}:
         raise ValueError('Неизвестные поля идентичности')
+    if 'country_code' in value and (not isinstance(value['country_code'], str)
+                                    or not re.fullmatch('[A-Z]{2}', value['country_code'])):
+        raise ValueError('Некорректный код страны')
     if not isinstance(value.get('ipv6', []), list) or len(value.get('ipv6', [])) > 32:
         raise ValueError('Некорректный список IPv6')
     for address in value.get('ipv6', []):

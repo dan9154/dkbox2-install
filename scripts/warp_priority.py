@@ -474,7 +474,7 @@ def video_choice(row,previous,value,target,checks,paths,now):
                     and paths.get(k,{}).get('v4',{}).get('reason') in ('login_required','redirect'))
         backups=[k for k in probes if eligible(k)]
         if (not backups and not base and value.get('status')=='both_unhealthy'
-                and row.get('region')=='remote'):
+                and (row.get('region')=='remote' or row.get('template_spare'))):
             # Both normal paths have failed. A confirmed non-RU WARP is
             # preferable to a broken route. Never displace a healthy peer.
             backups=[k for k in probes if k.isdigit() and int(k) in pool.UNITS

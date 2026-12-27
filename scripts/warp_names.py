@@ -567,6 +567,7 @@ def handle(request, seats):
     choices, states = read(path), read(stats)
     action = request['action']
     if action=='tick':
+        states = {key:value for key,value in states.items() if key in choices}
         failures = []
         for key,spec in choices.items():
             try:

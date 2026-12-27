@@ -299,10 +299,16 @@ class ClusterUpgrade:
             old = self.folder/'backup'/self.meta.lstrip('/')
         prior = self.metadata(old,before)
         info = self.metadata(self.folder/'candidate/config/cluster-release.defaults.json',s['new_receipt'])
-        values = {sha(p) for p in targets}
-        if values == {info['sha256']}:
+        initial = {name:sha(path) for name,path in zip(self.targets,targets)}
+        if set(initial.values()) == {info['sha256']}:
             return []
-        if values != {prior['sha256']}:
+        # A reviewed legacy installation can have two independent builds. The
+        # exact per-path pair must be pinned in the pre-update receipt, never
+        # inferred from the live files during apply or supplied by the release.
+        approved = before.get('reviewed_rc11_pair')
+        split = (before.get('version') == '0.1.4-rc.11' and before.get('sequence') == 22
+                 and approved == initial and len(set(initial.values())) == 2)
+        if set(initial.values()) != {prior['sha256']} and not split:
             raise ValueError('Обнаружена локальная версия адаптера. Автозамена отменена')
         source = self.asset
         data = self.fetch(info,package)
@@ -310,17 +316,19 @@ class ClusterUpgrade:
         rows = []
         for name,path in zip(self.targets,targets):
             st = path.stat()
-            rows.append(dict(path=name,before=prior['sha256'],after=info['sha256'],
+            rows.append(dict(path=name,before=initial[name],after=info['sha256'],
                              mode=stat.S_IMODE(st.st_mode),uid=st.st_uid,gid=st.st_gid,source=source))
         return rows
 
     def check(self, restoring=False):
         rows = [r for r in self.state['changes'] if r['path'] in self.targets]
         if not rows:return
-        digest = rows[0]['before' if restoring else 'after']
-        if any(sha(self.u.safe(name))!=digest for name in self.targets):
+        expected = {r['path']:r['before' if restoring else 'after'] for r in rows}
+        if (set(expected)!=set(self.targets) or
+                (not restoring and len(set(expected.values()))!=1) or
+                any(sha(self.u.safe(name))!=expected[name] for name in self.targets)):
             raise ValueError('Версии обработчиков подписок различаются')
-        self.u.services.adapter(digest)
+        self.u.services.adapter(expected[self.targets[0]])
 
     def accept(self):
         s = self.state
@@ -349,6 +357,9 @@ class ClusterUpgrade:
 
 
 class Updater:
+    rotation_source = 'templates/dkbox2-logrotate-order.conf'
+    rotation_dest = '/etc/systemd/system/logrotate.service.d/dkbox2-logrotate-order.conf'
+
     def __init__(self, prefix=Path('/'), services=None):
         self.prefix = Path(prefix).resolve()
         self.root = self.path('/opt/dkbox2')
@@ -404,6 +415,8 @@ class Updater:
     def external(self, tree, files):
         """Fixed destinations; map exact source copies, never import an installer."""
         mapping = {}
+        if self.rotation_source in files and self.safe(self.rotation_dest).exists():
+            mapping[self.rotation_dest] = self.rotation_source
         for target in self.path('/usr/local/lib/dkbox-guard').glob('*.py'):
             name = 'dkbox-tui.py' if target.name == 'dkbox-guard-ui.py' else target.name
             source = 'vendor/dkbox-guard/scripts/'+name
@@ -533,6 +546,7 @@ class Updater:
                 if row['before']: atomic(folder/'backup'/row['path'].lstrip('/'), path.read_bytes())
             self.services.validate()
             state['services'] = self.services.capture()
+            self.preserve_bridge(state)
             if (any(r['path'] in ClusterUpgrade.targets for r in state['changes'])
                     and ClusterUpgrade.unit not in state['services']['services']):
                 raise ValueError('Служба адаптера не была запущена')
@@ -547,6 +561,7 @@ class Updater:
                         atomic(path,(folder/'candidate'/row['source']).read_bytes(),row['mode'],row['uid'],row['gid'])
                     elif path.exists(): path.unlink()
                 self.services.activate(state['services'])
+                self.check_bridge(state)
                 ClusterUpgrade(self,state).check()
                 self.services.validate()
                 if not self.protected_matches(state): raise ValueError('Protected configuration changed')
@@ -556,6 +571,35 @@ class Updater:
                 self._rollback(identifier)
                 raise
             return state
+
+    def preserve_bridge(self, state):
+        # This loopback forwarder only loads stdlib and its own file. Its ACL
+        # is consulted per connection. Never generalise to other Python units.
+        unit = 'dkbox2-warp-links.service'
+        script = '/opt/dkbox2/scripts/warp_link_bridge.py'
+        fragment = '/etc/systemd/system/'+unit
+        services = state['services']
+        if unit not in services['services']:
+            return
+        if any(c['path'] in (script, fragment) for c in state['changes']):
+            return
+        expected = state['new_receipt']['files'].get(script,{}).get('sha256')
+        path, definition = self.safe(script), self.path(fragment)
+        if not expected or path.is_symlink() or sha(path)!=expected or definition.is_symlink():
+            raise ValueError('Не подтверждён файл моста WARP')
+        tree = ast.parse(path.read_bytes())
+        constants = [a.value for a in tree.body if isinstance(a,ast.Assign)
+                     and any(isinstance(x,ast.Name) and x.id=='SERVICE' for x in a.targets)]
+        if len(constants)!=1 or definition.read_text()!=ast.literal_eval(constants[0]):
+            raise ValueError('Изменена служба моста WARP')
+        # Older recovery engines restart only the list under services.
+        services['bridge'] = self.services.bridge_identity()
+        services['services'].remove(unit)
+
+    def check_bridge(self, state):
+        kept = state['services'].get('bridge')
+        if kept and self.services.bridge_identity()!=kept:
+            raise ValueError('Мост WARP перезапустился во время обновления')
 
     def _rollback(self, identifier):
         state = self.read(identifier); folder = self.state(identifier)
@@ -587,6 +631,34 @@ class Updater:
 
     def rollback(self, identifier):
         with self.lock(): return self._rollback(identifier)
+
+    def install_rotation_order(self, state=None):
+        """Install the same drop-in on fresh hosts and at upgrade acceptance."""
+        source, dest = self.rotation_source, self.rotation_dest
+        if state is not None:
+            files = state['new_receipt']['files']
+            signed = files.get('/opt/dkbox2/'+source)
+            if not signed or dest in files:
+                return
+        target = self.safe(dest)
+        digest = sha(self.root/source)
+        if state is not None and digest != signed['sha256']:
+            raise ValueError('Rotation template changed')
+        if target.exists() and (not target.is_file() or sha(target) != digest):
+            raise ValueError('Unowned logrotate drop-in: '+dest)
+        if not target.exists():
+            target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            if state is not None:
+                state['changes'].append(dict(path=dest,before=None,after=digest,source=source,
+                                             mode=0o644,uid=0,gid=0))
+                self.save(state['id'],state)
+            atomic(target,(self.root/source).read_bytes(),0o644)
+        if sha(target) != digest:
+            raise ValueError('Installed rotation order differs from template')
+        if state is not None:
+            files[dest] = dict(source=source,sha256=digest)
+            self.save(state['id'],state)
+        self.services.run('systemctl','daemon-reload')
 
     def install_quick_unit(self, state):
         # Older updaters only copied units already present in the receipt.
@@ -661,6 +733,8 @@ class Updater:
                 ClusterUpgrade(self,state).accept()
                 self.install_quick_unit(state)
                 self.adopt_slot_timer(state)
+                self.install_rotation_order(state)
+                self.check_bridge(state)
                 if time.time()>=state['deadline']: raise TimeoutError('Истекло время проверки обновления')
                 if not self.protected_matches(state): raise ValueError('Изменились защищённые настройки')
             except BaseException:
@@ -773,11 +847,27 @@ class Services:
                     result['services'].append(name)
         return result
 
+    def bridge_identity(self):
+        name='dkbox2-warp-links.service'
+        fields='FragmentPath,DropInPaths,NeedDaemonReload,ActiveState,MainPID,InvocationID'
+        raw=self.run('systemctl','show',name,'-p',fields)
+        props=dict(line.split('=',1) for line in raw.splitlines() if '=' in line)
+        if (props.get('FragmentPath')!='/etc/systemd/system/'+name or props.get('DropInPaths')!=''
+                or props.get('NeedDaemonReload')!='no' or props.get('ActiveState')!='active'
+                or int(props.get('MainPID','0'))<=1 or not props.get('InvocationID')):
+            raise ValueError('Проверьте состояние и настройки моста WARP')
+        return [props['MainPID'],props['InvocationID']]
+
     def pause(self,state):
         for name in state['timers']: self.run('systemctl','stop',name)
         # A newly started managed job must finish before changing its modules.
         current=self.capture()
-        if set(current['services'])-set(state['services']):raise ValueError('Service set changed during preparation')
+        extra=set(current['services'])-set(state['services'])
+        if state.get('bridge'):
+            if 'dkbox2-warp-links.service' not in extra or self.bridge_identity()!=state['bridge']:
+                raise ValueError('Состояние моста WARP изменилось')
+            extra.remove('dkbox2-warp-links.service')
+        if extra:raise ValueError('Service set changed during preparation')
         for name in state['services']:self.run('systemctl','stop',name)
 
     def activate(self,state):

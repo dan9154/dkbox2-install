@@ -20,5 +20,8 @@ def main():
 
 if __name__=='__main__':
     try:
-        result=main();print(json.dumps(result));raise SystemExit(1 if result.get('unconfirmed') else 0)
+        from cluster_membership import transition
+        with transition(periodic=True) as ready:
+            result=main() if ready else {'published':False,'reason':'membership-change','retry':'next-timer'}
+        print(json.dumps(result));raise SystemExit(1 if result.get('unconfirmed') else 0)
     except Exception:raise SystemExit('Синхронизация не завершена; секретные данные не записаны в журнал.') from None

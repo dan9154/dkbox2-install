@@ -219,12 +219,26 @@ def status():
         value['updater']=result.get('updater')
         if result['exit_code'] and value['state'] not in ('accepted','expired'):value['state']='failed'
     elif value['state'] in ('running','launching','installing') and platform.system()=='Linux':
-        p=subprocess.run(['systemctl','is-active','--quiet',UNIT],capture_output=True,timeout=5)
-        # A tiny launch window is not a failed installation.
+        try:
+            code=subprocess.run(['systemctl','is-active','--quiet',UNIT],capture_output=True,timeout=5).returncode
+        except (subprocess.TimeoutExpired,OSError):
+            code=None
+        # A delayed manager or a transport error does not prove a stopped worker.
         launch=SESSION/'launched.json'
-        if p.returncode and launch.exists() and time.time()-launch.stat().st_mtime>15:value['state']='interrupted'
+        if code not in (0,3,4):
+            value['worker_status_unknown']=True
+        elif code and launch.exists() and time.time()-launch.stat().st_mtime>15:
+            if (SESSION/'result.json').exists():return status()
+            value['state']='interrupted'
     from install_progress import read
     if value['state']=='installing':value['activity']=read(RECEIPT.parent/'progress.json')
+    if any(s.get('script')=='install-warp-native.py' and s.get('state')=='complete'
+           for s in value.get('stages',[])):
+        try:
+            event=json.loads((RECEIPT.parent.parent/'warp-install.json').read_bytes())
+            if event.get('state')=='waiting_for_youtube':
+                value['warp_waiting']=True
+        except (OSError,ValueError,AttributeError):pass
     return value
 
 
@@ -261,13 +275,17 @@ def progress_data(value, now=None):
         activity.append(LABELS.get(a.get('kind'),'Подэтап'))
         if a.get('kind')=='stable-services':
             activity.append(f"Успешно подряд · {int(a.get('completed',0))} из 3 · интервал 5 с")
-        if a.get('kind') in ('poster-retry','warp-retry','auto-retry'):
+        if a.get('kind') in ('poster-retry','warp-retry','auto-retry','youtube-retry'):
             limit=6 if a['kind']=='poster-retry' else 2
             activity.append(f"Попытка {int(a.get('attempt',1))}/{limit} · предыдущие этапы сохранены")
         if a.get('total') and 0<=a.get('completed',0)<a['total']:fraction=a.get('completed',0)/a['total']
         if 'bytes' in a:activity.append(f"Получено {a['bytes']/1048576:.1f} МиБ · {a.get('rate',0)/1024:.0f} КиБ/с · попытка {int(a.get('attempt',1))}/3")
         if a.get('at') and now-a['at']>10:activity.append('Обновлено '+duration(now-a['at'])+' назад; ожидается ответ процесса')
     messages=[]
+    if value.get('warp_waiting'):
+        messages.append('При установке YouTube отклонил WARP. AUTO закрыт до успешной проверки. Статус в меню WARP.')
+    if value.get('worker_status_unknown'):
+        messages.append('Статус службы пока недоступен. Показан последний записанный этап. Не запускайте установку повторно.')
     if state=='awaiting_external_acceptance':
         left=max(0,int(min(value['deadline'],value['finished']+value.get('acceptance_seconds',900))-now))
         messages.append('До подтверждения: '+duration(left)+'. Проверьте VPN, HTTPS и новый вход SSH. Затем A — подтвердить. Без приёмки VPN остановится.')
@@ -314,6 +332,10 @@ def diagnostics(value):
         matches=[message for needle,message in rules if needle.lower() in tail.lower()]
         if s['script']=='install-warp-native.py' and '"state": "incomplete"' in tail:
             matches.insert(0,'Не все выходы WARP прошли проверку. Автоматическая установка остановлена.')
+            for code in (403,429):
+                if f'"youtube_api_denied": {code}' in tail:
+                    matches.insert(0,f'Туннель WARP отвечает, но YouTube API вернул HTTP {code}. Этот выход не прошёл проверку. Регистрация сохранена.')
+                    break
         rows+=matches[:3]
     if value.get('state')=='expired':
         reason='Установка остановлена после ошибки этапа.' if any(s.get('state')=='failed' for s in value.get('stages',[])) else 'Приёмка закрыта по сроку или после перезагрузки.'

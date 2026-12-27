@@ -36,7 +36,7 @@ def main():
     atomic(backup/'subscription.before',source.read_bytes());st=source.stat()
     created=[users/'registry.json',users/'dns-keys.json',users/'client-dns.json',mode,drop]
     recovery=backup/'restore.py'
-    recovery.write_text('from pathlib import Path\nimport subprocess,sys\nsys.path.insert(0,"/opt/dkbox2/scripts")\nfrom native_transaction import atomic\np=Path('+repr(str(source))+')\natomic(p,Path('+repr(str(backup/'subscription.before'))+').read_bytes(),p.stat())\nfor path in '+repr([str(p) for p in created])+':Path(path).unlink(missing_ok=True)\ntry:Path('+repr(str(users))+').rmdir()\nexcept OSError:pass\nsubprocess.run(["systemctl","daemon-reload"],check=True)\nsubprocess.run(["systemctl","restart","dkbox2-subscription"],check=True)\n')
+    recovery.write_text('from pathlib import Path\nimport subprocess,sys\nsys.path.insert(0,"/opt/dkbox2/scripts")\nfrom native_transaction import atomic\nimport fresh_meter\nfresh_meter.rollback(Path('+repr(str(backup))+'))\np=Path('+repr(str(source))+')\natomic(p,Path('+repr(str(backup/'subscription.before'))+').read_bytes(),p.stat())\nfor path in '+repr([str(p) for p in created])+':Path(path).unlink(missing_ok=True)\ntry:Path('+repr(str(users))+').rmdir()\nexcept OSError:pass\nsubprocess.run(["systemctl","daemon-reload"],check=True)\nsubprocess.run(["systemctl","restart","dkbox2-subscription"],check=True)\n')
     unit='dkbox2-fresh-subscriptions';window=safety.rollback_window(unit)
     subprocess.run(['systemd-run','--unit='+unit,'--on-active='+window,'--timer-property=AccuracySec=1s',*safety.timer_command(unit,['/usr/bin/python3',str(recovery)])],check=True,capture_output=True)
     try:
@@ -72,6 +72,8 @@ def main():
             test=backup/'candidate.json';atomic(test,json.dumps(config).encode())
             subprocess.run(['/usr/local/lib/dkbox-xray/xray','run','-test','-c',str(test)],check=True,capture_output=True,env=dict(os.environ,XRAY_LOCATION_ASSET='/var/lib/dkbox2/geo/current'))
         (backup/'candidate.json').unlink(missing_ok=True)
+        import fresh_meter
+        fresh_meter.bootstrap(node['node'], configs, backup, ROOT)
     except BaseException:
         subprocess.run(['/usr/bin/python3',str(recovery)],check=True,capture_output=True)
         raise

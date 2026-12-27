@@ -9,6 +9,10 @@ import os
 from pathlib import Path
 
 
+class WriterBusy(ValueError):
+    """Local advisory lock contention, before any write has been admitted."""
+
+
 @contextmanager
 def access(coordinator=False, exclusive=False):
     import cluster_menu
@@ -23,7 +27,7 @@ def access(coordinator=False, exclusive=False):
     fd=os.open(path,os.O_CREAT|os.O_RDWR|getattr(os,'O_NOFOLLOW',0),0o600)
     try:
         try:fcntl.flock(fd,(fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)|fcntl.LOCK_NB)
-        except BlockingIOError:raise ValueError('Есть выполняющаяся операция или открытый раздел управления; вернитесь в главное меню') from None
+        except BlockingIOError:raise WriterBusy('Есть выполняющаяся операция или открытый раздел управления; вернитесь в главное меню') from None
         # A transfer may have left a pending marker just before we locked.
         # Only the exclusive recovery path can proceed in that situation.
         if not exclusive and (pending.exists() or pending.is_symlink()):raise ValueError('Перенос управления ещё не завершён; запись временно закрыта')

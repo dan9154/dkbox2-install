@@ -105,6 +105,32 @@ def review(rows,uid,state,snapshot,now):
     return covered,missing
 
 
+def replica_owner(db, snapshot):
+    """A replica's local bootstrap URL can differ from the shared owner URL.
+
+    Only accept a unique response whose complete credential set is attested
+    by the current owner inventory. Never guess from a title or a list size.
+    """
+    expected = {key for key, subject in validate(snapshot['plan']).items() if subject == digest('owner')}
+    if not expected:
+        raise ValueError('Missing owner inventory')
+    found = None
+    for raw, in db.execute('SELECT response FROM subscription_responses'):
+        rows = json.loads(json.loads(raw)['variants']['json']['body'])
+        keys = set()
+        for row in rows:
+            peer, = row['outbounds'][0]['settings']['vnext']
+            client, = peer['users']
+            keys.add(digest(client['id']))
+        if keys & expected:
+            if found is not None or len(keys) != len(rows) or keys != expected:
+                raise ValueError('Ambiguous owner inventory')
+            found = rows
+    if found is None:
+        raise ValueError('Owner response unavailable')
+    return found
+
+
 def inspect(uid):
     from cluster_menu import settings
     from cluster_election import probe
@@ -120,8 +146,13 @@ def inspect(uid):
         path,=[r['path'] for r in registry['users'] if r['enabled'] and r['id']==uid]
     snapshot=json.loads((BASE/'coverage.json').read_bytes())
     with closing(sqlite3.connect(Path(cfg['database']).as_uri()+'?mode=ro',uri=True,timeout=.5)) as db:
-        raw,=db.execute('SELECT response FROM subscription_responses WHERE path_hash=?',(digest(path),)).fetchone()
-    rows=json.loads(json.loads(raw)['variants']['json']['body'])
+        match=db.execute('SELECT response FROM subscription_responses WHERE path_hash=?',(digest(path),)).fetchone()
+        if match:
+            rows=json.loads(json.loads(match[0])['variants']['json']['body'])
+        elif uid=='owner' and cfg['node']!=state['primary']:
+            rows=replica_owner(db,snapshot)
+        else:
+            raise ValueError('Subscription unavailable')
     return review(rows,uid,state,snapshot,time.time()),snapshot['at']
 
 

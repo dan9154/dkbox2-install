@@ -16,6 +16,8 @@ import tempfile
 import time
 
 NEW = ('node_retirement.py', 'node_retirement_menu.py', 'node_retirement_policy.py',
+       'cluster_membership.py', 'cluster_rejoin.py', 'cluster_menu.py', 'cluster-peer.py',
+       'cluster_transfer_rpc.py', 'cluster_election.py', 'ingress_seats.py',
        'node_retirement_cleanup.py', 'node_retirement_batch.py', 'dns_policy.py',
        'node_retirement_full.py','node_retirement_target.py','node_retirement_records.py','node_retirement_dns.py',
        'management_jobs.py','user_service_links.py','cloudflare_dns.py','manage-native-backups.py')

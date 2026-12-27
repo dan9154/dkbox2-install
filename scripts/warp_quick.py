@@ -1,4 +1,4 @@
-"""Traffic-triggered transport failover for enrolled scheme 7 YouTube groups.
+"""Traffic-triggered transport failover for enrolled entry-first and peer-first YouTube groups.
 
 No journal content is persisted. Ordinary health checks remain authoritative
 for region, comments, recovery, rate limits and admission of new exits.
@@ -36,7 +36,7 @@ def plans(cfg):
     health.regional_groups(cfg,rows)
     health.video_rows(cfg,rows)
     for row in rows:
-        if not (row.get('entry_search') and row.get('video_check') and row.get('region')=='remote'):
+        if not (row.get('entry_search') and row.get('video_check') and row.get('region') in ('remote','entry')):
             continue
         key='cascade-managed-'+row['fallback'][len('managed-chain-'):-len('-hop-1')]+'-client'
         binding=warp_names.mapping(cfg,row['tag'])

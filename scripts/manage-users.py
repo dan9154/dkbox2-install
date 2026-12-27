@@ -6,6 +6,7 @@ actual entry nodes. Expiry, quotas and device limits are not claimed here.
 Apply replaces personal credentials, preserving template users.
 """
 import argparse
+from user_registry import assignable
 import copy
 import fcntl
 import grp
@@ -57,8 +58,8 @@ def apply(old, new, user_id, catalog, address, group):
     configured = candidate(previous, target, catalog, address)
     # Disabled assignments must also be local and available, not silently ignored.
     for profile_id in target['assignments']:
-        if profile_id not in catalog or catalog[profile_id]['address'] != address or not catalog[profile_id].get('cascade'):
-            raise ValueError('Only existing local-entry cascades can be assigned')
+        if profile_id not in catalog or catalog[profile_id]['address'] != address or not assignable(profile_id,catalog[profile_id]):
+            raise ValueError('Only existing local client profiles can be assigned')
     from user_transaction import publish
     import live_enrollment
     prior=next((u for u in old['users'] if u['id']==user_id),None)
@@ -97,7 +98,7 @@ def main():
     if a.action=='catalog':
         from assignment_menu import metadata
         from cluster_users import enabled as clustered
-        local=[(key,value) for key,value in catalog.items() if (clustered() or value['address']==node['address']) and value.get('cascade')]
+        local=[(key,value) for key,value in catalog.items() if (clustered() or value['address']==node['address']) and assignable(key,value)]
         print(json.dumps({'local_profiles':[key for key,_ in local],
                           'profiles':[{'id':key,'title':profile_title(value),'menu':metadata(value)} for key,value in local],
                           'display_profiles':[{'id':key,'title':profile_title(value)} for key,value in catalog.items()]},ensure_ascii=False));return

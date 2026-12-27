@@ -36,9 +36,33 @@ def encoded(value): return (json.dumps(value, ensure_ascii=False, indent=2)+'\n'
 def digest(value): return hashlib.sha256(value).hexdigest() if value is not None else None
 
 
+def profile_catalog(root, load):
+    """Include both local credentials and the catalog used by replica exports."""
+    from node_config import explicit_profile_address
+    catalog, paths = {}, {}
+    for folder in ('etc/dkbox-xray', 'var/lib/dkbox2/users/catalog'):
+        directory = root/folder
+        if directory.is_symlink() or any(p.is_symlink() for p in directory.parents if p != root):
+            raise ValueError('Недопустимая ссылка на каталог подключений')
+        for path in sorted(directory.glob('*client.json')):
+            if path.is_symlink() or not path.is_file():
+                raise ValueError('Недопустимый файл подключения')
+            name = path.relative_to(root).as_posix()
+            profile = load(name)
+            if path.stem in catalog and catalog[path.stem] != profile:
+                # The replica export pins the local implicit dial address.
+                # Only the node's verified default may explain this difference.
+                node = load('opt/dkbox2/config/node.json')
+                if explicit_profile_address(catalog[path.stem], node) != explicit_profile_address(profile, node):
+                    raise ValueError('Разные профили с одним именем в локальном и общем каталогах')
+            catalog[path.stem] = profile
+            paths.setdefault(path.stem, []).append(name)
+    return catalog, paths
+
+
 def dependencies(identity):
     identity=validate_identity(identity)
-    catalog={p.stem:json.loads(p.read_text()) for p in Path('/etc/dkbox-xray').glob('*client.json')}
+    catalog,_=profile_catalog(ROOT,lambda name: json.loads((ROOT/name).read_bytes()))
     removed=policy.dependent_profiles(catalog,identity)
     chains=[catalog[k]['managed_route'] for k in removed if catalog[k].get('managed_route',{}).get('chain')]
     return {'profiles':removed,'chains':[{'id':c['id'],'hops':[
@@ -84,11 +108,15 @@ def build(request, root=Path('/')):
         if old is not None and value is not None and name.endswith('.json'):
             if json.loads(old) == value: return
         if old != new: changes[name] = new
-    catalog = {}
-    for path in sorted((root/'etc/dkbox-xray').glob('*client.json')):
-        name = str(path.relative_to(root)).replace('\\', '/')
-        catalog[path.stem] = load(name)
+    catalog, profile_paths = profile_catalog(root, load)
     removed = policy.dependent_profiles(catalog, identity)
+    import warp_priority, warp_reserve
+    retired_groups={f(key) for key in removed for f in (warp_priority.group,warp_reserve.marker)}
+    choices_path='var/lib/dkbox2/video-names/choices.json'
+    choices=load(choices_path)
+    if choices is not None:
+        if not isinstance(choices,dict):raise ValueError('Неизвестная карта оптимизации YouTube')
+        put(choices_path,{k:v for k,v in choices.items() if k not in removed})
     registry_path = 'var/lib/dkbox2/users/registry.json'
     registry = load(registry_path, {'version':1, 'users':[]})
     updated, users, stranded = policy.remove_profile_assignments(registry, removed)
@@ -105,7 +133,8 @@ def build(request, root=Path('/')):
         chain = catalog[key].get('managed_route', {}).get('chain', {})
         extra_outbounds.update(h['tag'] for h in chain.get('hops', []))
         if chain: names.add(catalog[key]['managed_route']['id'])
-        put('etc/dkbox-xray/'+key+'.json', None)
+        for name in profile_paths[key]:
+            put(name, None)
     # Explicit, catalog-derived relay lease IDs; never infer by UUID/name prefix.
     for operation in request.get('relay_operations', []):
         if not re.fullmatch('[a-f0-9]{32}', operation): raise ValueError('Invalid relay lease')
@@ -154,7 +183,7 @@ def build(request, root=Path('/')):
             from warp_chain_model import detach
             for operation, expected in forward_leases.items():
                 candidate = detach(candidate, operation, expected)
-        candidate = policy.prune_core(candidate, identity, revoked, extra_outbounds)
+        candidate = policy.prune_core(candidate, identity, revoked, extra_outbounds, retired_groups)
         put(name, candidate)
         if name in changes: services.append(service)
     if forward_leases and readset.get('etc/dkbox-xray/server.json') is None:
@@ -164,7 +193,7 @@ def build(request, root=Path('/')):
     # later manual activation cannot resurrect removed users/outbounds/DNS.
     name = 'etc/dkbox2-dns/xray-candidate.json'
     candidate = load(name)
-    if candidate is not None and policy.prune_core(candidate, identity, revoked, extra_outbounds) != candidate:
+    if candidate is not None and policy.prune_core(candidate, identity, revoked, extra_outbounds, retired_groups) != candidate:
         put(name, None)
     hosts_name = 'etc/dkbox2/dns-hosts.json'
     dns_name = 'var/lib/dkbox2/users/client-dns.json'
@@ -233,7 +262,9 @@ def build(request, root=Path('/')):
         if new != old: changes[name] = new
     if any(n.endswith('/dkbox-direct-'+node+'.conf') for n in changes) or removed or hosts_name in changes or dns_name in changes or 'opt/dkbox2/scripts/dns_policy.py' in changes:
         services.append('dkbox2-subscription.service')
+    import ingress_meter
     return {'node':local['node'], 'target':node, 'identity':identity, 'records':rows, 'changes':changes, 'readset':readset,
+            'revoked_inputs':sorted(ingress_meter.digest(v) for v in revoked),
             'services':list(dict.fromkeys(services)), 'removed_profiles':removed,
             'changed_users':[{'user':u['user'],'removed':len(u['profiles'])} for u in users],
             'dns_users':len(dns_users)}
@@ -269,6 +300,9 @@ def prepare(request):
         for suffix,raw in [('before',original),('after',data)]:
             if raw is not None: tx.atomic(dest/(str(index)+'.'+suffix+'.json'), raw)
         if name in CORES and data is not None: tx.validate('xray',dest/(str(index)+'.after.json'))
+        if name=='etc/dkbox-xray/server.json' and ROOT==Path('/'):
+            import ingress_transition as accounting
+            plan['meter']=accounting.stage(dest,json.loads(original),json.loads(data),revoked=plan['revoked_inputs'])
         records.append(record)
     state = {**plan, 'files':records,'state':'prepared'}
     state['fingerprint'] = digest(encoded(state))
@@ -319,11 +353,15 @@ def rollback(operation, due=False):
         path = ROOT/item['path']
         if digest(path.read_bytes() if path.exists() else None) not in (item['before'],item['after']):
             raise ValueError('Внешнее изменение; автоматический откат остановлен: '+item['path'])
+    if state.get('meter'):
+        import ingress_transition as accounting
+        accounting.close_candidate(state['meter'])
     restore_files(operation,state,'before')
     if state.get('records'):
         from node_retirement_records import rollback as restore_records
         restore_records(ROOT,operation)
     activate(state); verify_files(state,'before')
+    if state.get('meter'):accounting.verify(folder(operation),state['meter'],'before')
     state['state']='rolled_back'; save(operation,state)
     return public(operation,state)
 
@@ -340,6 +378,10 @@ def apply(operation, fingerprint, services_stopped=False):
     for name,expected in state['readset'].items():
         path = ROOT/name
         if digest(path.read_bytes() if path.exists() else None) != expected: raise ValueError('Источники изменились: '+name)
+    if state.get('meter'):
+        import ingress_transition as accounting
+        accounting.check_ready(state['meter'])
+        accounting.sample(state['meter'],'before',state['meter']['epoch'])
     state['deadline']=time.time()+480
     unit='dkbox2-node-cleanup-'+operation
     tx.run(['systemd-run','--unit='+unit,'--on-active=8m','--timer-property=AccuracySec=1s',
@@ -351,6 +393,7 @@ def apply(operation, fingerprint, services_stopped=False):
             from node_retirement_records import apply as apply_records
             apply_records(ROOT,state['records'],operation,services_stopped=services_stopped)
         restore_files(operation,state,'after'); activate(state); verify_files(state,'after')
+        if state.get('meter'):accounting.verify(folder(operation),state['meter'],'after')
         state['state']='awaiting_acceptance'; save(operation,state)
     except BaseException:
         rollback(operation)
@@ -367,8 +410,9 @@ def accept(operation):
             raise ValueError('Сначала выполните свежую автоматическую проверку подписок и зависимостей')
     verify_files(state,'after')
     for service in state['services']: tx.run(['systemctl','is-active','--quiet',service])
+    held=state['state']=='held'
     state['state']='accepted'; state['accepted_at']=time.time(); save(operation,state)
-    tx.run(['systemctl','stop','dkbox2-node-cleanup-'+operation+'.timer'])
+    if not held:tx.run(['systemctl','stop','dkbox2-node-cleanup-'+operation+'.timer'])
     return public(operation,state)
 
 
@@ -393,7 +437,17 @@ def verify(operation):
     node=json.loads((ROOT/'opt/dkbox2/config/node.json').read_text())
     path=ROOT/'var/lib/dkbox2/users/registry.json'
     registry=json.loads(path.read_text()) if path.exists() else {'version':1,'users':[]}
-    checked=run(creds,registry,node,load_catalog(creds),load(ROOT/'opt/dkbox2'))
+    args=(creds,registry,node,load_catalog(creds),load(ROOT/'opt/dkbox2'))
+    checked=run(*args)
+    # A newly started adapter may still be binding its socket behind nginx.
+    # Retry only temporary gateway/transport failures, never the mutation.
+    for delay in (0.5,1,2):
+        failures=[row.get('error') for row in checked.get('results',[]) if row.get('status')=='error']
+        if not failures or len(failures)!=checked['errors'] or any(
+                error not in ('HTTP 502','HTTP 503','HTTP 504','HTTPS-ответ не получен; проверьте DNS, TLS и доступность')
+                for error in failures):break
+        time.sleep(delay)
+        checked=run(*args)
     if checked['errors'] or checked['checked']==0:
         raise ValueError('Подписки после очистки не прошли HTTPS-проверку')
     result={'verified':True,'node':state['node'],'at':time.time(),

@@ -45,6 +45,31 @@ def save(operation,state):tx.atomic(folder(operation)/'state.json',json.dumps(st
 def history():return [json.loads(p.read_text()) for p in sorted(BASE.glob('*/state.json'))]
 
 
+def replica_config(target):
+    import cluster_menu as cluster
+    if not cluster.CONFIG.exists():
+        return None
+    cfg=cluster.settings()
+    status=cluster.local(cfg,'status')
+    if status['frozen'] or status['state']['primary']!=cfg['node']:
+        raise ValueError('Нужен действующий координатор без незавершённого переноса')
+    if target in status['state']['members']:
+        raise ValueError('Нода ещё участвует в обмене подписками и голосовании. '
+                         'Сначала требуется согласованное изменение состава кластера.')
+    return cfg
+
+
+def refresh_subscriptions(target):
+    import cluster_menu as cluster
+    cfg=replica_config(target)
+    if cfg is None:
+        raise ValueError('Не найдена конфигурация реплик подписок')
+    cluster.publish(cfg)
+    results=cluster.sync(cfg)
+    if not all(ok for _,ok in results):
+        raise ValueError('Не все реплики подтвердили обновление подписок')
+
+
 def prepare(node,service_retirement=False):
     from node_config import load_node
     local=load_node(required=True)['node']
@@ -77,9 +102,19 @@ def prepare(node,service_retirement=False):
     return state
 
 
-def apply(operation,services_stopped=False):
+def apply(operation,services_stopped=False,pair=None):
     state=read(operation)
     if state['state']!='prepared':raise ValueError('Повторите подготовку')
+    if pair:
+        import cluster_membership as membership
+        if (not services_stopped or pair['batch']!=operation or pair['node']!=state['node']
+                or pair['pair']!=membership.plan(state['node']) or not pair['pair']):
+            raise ValueError('Не подтверждён вывод второй ноды')
+        membership.compare(pair,pair['held'])
+        # The new subscription bundle must be published with the new roster.
+        replicas=None
+    else:
+        replicas=replica_config(state['node'])
     state['state']='applying';state['started']=[];save(operation,state)
     try:
         for node,plan in state['plans'].items():
@@ -88,6 +123,12 @@ def apply(operation,services_stopped=False):
             if services_stopped:request['services_stopped']=True
             result=call(node,request)
             if result['state']!='awaiting_acceptance':raise ValueError('Изменение не ожидает проверки')
+        if replicas:
+            # Record the intent before publishing. A lost reply can still mean
+            # that the remote copy was replaced and needs compensation.
+            state['sync_requested']=True
+            save(operation,state)
+            refresh_subscriptions(state['node'])
         state['state']='awaiting_acceptance';save(operation,state)
     except BaseException:
         state['state']='needs_recovery';save(operation,state)
@@ -105,6 +146,9 @@ def rollback(operation):
             result=call(node,{'operation':'rollback','id':state['plans'][node]['operation']})
             if result['state'] not in ('rolled_back','prepared'):errors.append(node)
         except Exception:errors.append(node)
+    if not errors and state.get('sync_requested'):
+        try:refresh_subscriptions(state['node'])
+        except Exception:errors.append('подписки')
     state['state']='needs_recovery' if errors else 'rolled_back';state['recovery_nodes']=errors;save(operation,state)
     if errors:raise ValueError('Нужна проверка восстановления: '+', '.join(errors))
     return state
