@@ -1,5 +1,6 @@
 """Opt-in cluster console. Nothing is enabled without an explicit lab config."""
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import re
 import subprocess
@@ -35,23 +36,29 @@ def sync(c):
     return sync_snapshot(c)
 
 
-def sync_snapshot(c):
+def sync_snapshot(c,*,exported=None):
     status=local(c,'status');state=status['state']
     if status['frozen'] or state['primary']!=c['node']:raise ValueError('Синхронизацию запускает действующий координатор')
-    snapshot=local(c,'export');operation=uuid.uuid4().hex;results=[]
-    for node in snapshot['state']['members']:
-        if node==c['node']:continue
+    snapshot=local(c,'export') if exported is None else exported
+    if snapshot['state']!=state:raise ValueError('Состав или версия изменились во время рассылки')
+    peers=[node for node in state['members'] if node!=c['node']]
+    if not peers:return []
+    request=json.dumps({'id':uuid.uuid4().hex,'snapshot':snapshot},separators=(',',':')).encode()
+    def send(node):
         # Reuse the same operation ID when the receiver committed but
         # its acknowledgement was lost. Go rejects conflicting replays.
-        request=json.dumps({'id':operation,'snapshot':snapshot})
-        for attempt in range(2):
+        args=remote_args(c,node,'replica')
+        for _ in range(2):
             try:
-                p=subprocess.run(remote_args(c,node,'replica'),input=request,text=True,capture_output=True,timeout=90)
-                ok=p.returncode==0 and json.loads(p.stdout).get('ok') is True
-            except (ValueError,subprocess.SubprocessError):ok=False
-            if ok:break
-        results.append((node,ok))
-    return results
+                p=subprocess.run(args,input=request,capture_output=True,timeout=90)
+                reply=json.loads(p.stdout) if p.returncode==0 else None
+                if isinstance(reply,dict) and reply.get('ok') is True:return node,True
+            except (OSError,ValueError,subprocess.SubprocessError):pass
+        return node,False
+    # Keep the writer reservation until every acknowledgement or retry finishes.
+    # Bound SSH compression and memory on small hosts. map preserves member order.
+    with ThreadPoolExecutor(max_workers=min(4,len(peers))) as pool:
+        return list(pool.map(send,peers))
 
 
 class PublicationDeferred(ValueError):
@@ -68,16 +75,22 @@ def export_bundle(c):
 
 
 @guarded(coordinator=True)
-def publish(c):
+def publish(c,*,refresh=False):
     status=local(c,'status')
     if status['frozen'] or status['state']['primary']!=c['node']:raise ValueError('Подготовку запустите на координаторе')
     bundle=export_bundle(c)
     from cluster_election import enabled
-    if enabled(c):
+    automatic=enabled(c)
+    if automatic:
         from cluster_election import recent
-        if recent(c) and local(c,'export')['bundle']==bundle:return
+        if recent(c):
+            exported=local(c,'export')
+            if exported['bundle']==bundle:
+                # Revalidate the revision in sync_snapshot even on a cache hit.
+                return sync_snapshot(c,exported=exported) if refresh else None
+            del exported
     local(c,'publish',{'id':uuid.uuid4().hex,'expected':status['state'],'bundle':bundle})
-    if enabled(c):return sync_snapshot(c)
+    if automatic or refresh:return sync_snapshot(c)
 
 
 def open_section(section):

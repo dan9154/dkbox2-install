@@ -56,6 +56,18 @@ def pending(path=None):
         return db.execute("select 1 from user_operations where state not in ('committed','rolled_back') limit 1").fetchone() is not None
 
 
+def recovery_needed():
+    """Skip an empty recovery pass without skipping management reconciliation."""
+    if not DB.exists():return False
+    with closing(sqlite3.connect(DB.resolve().as_uri()+'?mode=ro',uri=True)) as db:
+        # A crash can also leave a committed operation without its menu receipt.
+        if not db.execute("select 1 from sqlite_master where type='table' and name='user_operations'").fetchone():
+            return True
+        return db.execute("""select 1 from user_operations
+            where state not in ('committed','rolled_back')
+               or json_extract(plan,'$.management_token') is not null limit 1""").fetchone() is not None
+
+
 class Journal:
     def __init__(self,path):
         self.path=Path(path);self.path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)

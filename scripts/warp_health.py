@@ -114,6 +114,14 @@ def transport_restart_budget(previous, now, age, eligible=True, *, cold_retry=Fa
     startup=previous.get('startup') or {}
     fast=cold_retry and startup.get('seen_ok') is False and bool(startup.get('boot'))
     gap=35 if fast else 180
+    # A long outage on both ports used to spend all four attempts in
+    # about ten minutes. Space the last two out only for the SAME outage.
+    # A recovered tunnel starts a fresh outage, never a fresh hourly budget.
+    since=previous.get('transport_down_since')
+    if not fast and isinstance(since,(float,int)) and 0<since<=now:
+        attempts=sum(t>=since for t in times)
+        if attempts>=3:gap=1200
+        elif attempts==2:gap=900
     reason=None
     if not eligible:reason='ineligible'
     elif age is None or age<0:reason='unknown_start_time'

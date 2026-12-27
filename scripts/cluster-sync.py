@@ -1,20 +1,19 @@
 #!/usr/bin/env python3
-"""Opt-in periodic publication. Never enable on current production nodes yet."""
+"""Refresh replicas inside a single coordinator writer reservation."""
 import json
-from cluster_menu import PublicationDeferred, settings, local, publish, sync
+from cluster_menu import PublicationDeferred, settings, local, publish
 
 
 def main():
     c=settings();state=local(c,'status')
     if state['frozen'] or state['state']['primary']!=c['node']:
         return {'published':False,'reason':'not-active-coordinator'}
-    from cluster_users import DB,recover
-    if DB.exists():recover()
+    from cluster_users import recovery_needed,recover
+    if recovery_needed():recover()
     try:
-        results=publish(c)
+        results=publish(c,refresh=True)
     except PublicationDeferred:
         return {'published':False,'reason':'runtime-update-pending','retry':'next-timer'}
-    if results is None:results=sync(c)
     return {'published':True,'confirmed':sum(ok for _,ok in results),'unconfirmed':[n for n,ok in results if not ok]}
 
 

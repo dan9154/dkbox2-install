@@ -46,12 +46,18 @@ def ipv6_available():
 
 def probe(family):
     validate(family)
-    try:
-        p=run(['curl','--noproxy','','-fsS','--connect-timeout','2','--max-time','4',
-               '--proxy','socks5h://127.0.0.1:'+str(PORTS[family]),'https://1.1.1.1/cdn-cgi/trace'],timeout=6)
-        values=dict(line.split('=',1) for line in p.stdout.decode().splitlines() if '=' in line)
-        return values.get('warp') in ('on','plus')
-    except (RuntimeError,subprocess.TimeoutExpired):return False
+    proxy='socks5h://127.0.0.1:'+str(PORTS[family])
+    # A single unavailable trace server is not evidence of a dead peer.
+    # Never overrule an explicit negative result or leave the selected slot.
+    for host in ('1.1.1.1','1.0.0.1'):
+        try:
+            p=run(['curl','-q','--noproxy','','-fsS','--connect-timeout','2','--max-time','4',
+                   '--proxy',proxy,'https://'+host+'/cdn-cgi/trace'],timeout=6)
+        except (RuntimeError,subprocess.TimeoutExpired):
+            continue
+        values=dict(line.split(b'=',1) for line in p.stdout.splitlines() if b'=' in line)
+        if b'warp' in values:return values[b'warp'] in (b'on',b'plus')
+    return False
 
 
 def config(profile, family, endpoint):
@@ -206,6 +212,8 @@ def write_health(folder,healthy,failures=0,*,force_api=False,allow_restart=True)
     age=service_age(folder.name) if healthy and check and not check.get('ok') else None
     application,restart=warp_health.application_recovery(old,check or {},time.time(),eligible=allow_restart and age is not None and age>=180)
     state={**{k:old[k] for k in ('transport_restarts','recovery_wait') if k in old},'checked_at':time.time(),'healthy':healthy,'failures':failures,'youtube':check,**application,**startup_history(old,healthy)}
+    if not healthy and failures:
+        state['transport_down_since']=old.get('transport_down_since',state['checked_at'])
     if healthy:state['recovery_wait']=None
     # Persist the budget before restarting, including failed/lost-reply paths.
     atomic(folder/'health.json',json.dumps(state).encode())
@@ -430,7 +438,10 @@ def observe(family):
     else:
         peer=outbound['settings']['peers'][0]
         early=outbound.get('protocol')=='wireguard' and early_retry(state)
-        endpoint=warp_settings.next_endpoint({'outer_mode':family},peer['endpoint'],max(3,failures) if early else failures,ipv6_available())
+        # Two complete rounds already failed. Spend a scarce restart on
+        # the alternate IPv4 peer, not another attempt on the same port.
+        rotate=early or (family=='ipv4-only' and outbound.get('protocol')=='wireguard')
+        endpoint=warp_settings.next_endpoint({'outer_mode':family},peer['endpoint'],max(3,failures) if rotate else failures,ipv6_available())
         early=early and endpoint!=peer['endpoint']
         if endpoint is None:return status(family)
         peer['endpoint']=endpoint
